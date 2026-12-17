@@ -10,6 +10,7 @@
 import { atCheckpointEnd, type IoContext } from "../io/io-context";
 import type { CriticalSection } from "../io/io-gate";
 import { deserializeValue, serializeValue } from "./actor-state";
+import { platformWebSocket } from "./platform";
 import { observeWorkerOperation } from "./cloudflare-workers";
 
 export interface RawWebSocket {
@@ -1034,11 +1035,24 @@ export function markWebSocketUsed(socket: RawWebSocket): void {
   if (socket instanceof AcceptedWebSocket) socket.markUsedInResponse();
 }
 
+// Agents wraps each connection's close method and calls the Workers prototype
+// to reach the original. A native close rejects pair halves as illegal receivers.
+// Give actor scopes their own prototype and leave the host transport untouched.
+export class ActorWebSocket extends platformWebSocket {
+  override close(code?: number, reason?: string): void {
+    if (this instanceof AcceptedWebSocket) {
+      AcceptedWebSocket.prototype.close.call(this, code, reason);
+    } else {
+      super.close(code, reason);
+    }
+  }
+}
+
 export function installWebSocketGlobals(
   target: object,
   pairConstructor: WebSocketPairConstructor,
 ): void {
-  const constructor = globalThis.WebSocket;
+  const constructor = ActorWebSocket;
   for (const [name, value] of Object.entries(WEB_SOCKET_READY_STATES)) {
     defineValue(constructor, name, value);
     defineValue(constructor.prototype, name, value);

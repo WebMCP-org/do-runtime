@@ -1435,6 +1435,14 @@ export class Probe extends DurableObject<ProbeEnv> {
     if (closeOnConnect !== undefined) {
       // A handler that rejects the socket it just accepted: own close before the 101 goes out.
       await this.ctx.storage.delete("wsCloseOnConnect");
+      // Agents wraps close() to track host rejection, then invokes the platform
+      // method on the pair half. The prototype call must bypass the wrapper.
+      Object.defineProperty(server, "close", {
+        configurable: true,
+        value(code: number, reason: string) {
+          WebSocket.prototype.close.call(server, code, reason);
+        },
+      });
       server.close(closeOnConnect.code, closeOnConnect.reason);
     }
     return new Response(null, { status: 101, webSocket: client });

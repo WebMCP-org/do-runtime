@@ -56,6 +56,7 @@ import { ACTOR_SCOPE_GLOBALS } from "./actor-scope-globals";
 import { gateResponseBody } from "./http";
 import { platform } from "./platform";
 import {
+  ActorWebSocket,
   installWebSocketGlobals,
   WebSocketRequestResponsePair,
   type HibernatableWebSocketRegistry,
@@ -566,7 +567,7 @@ export function actorScopeBindings(resolve: () => ActorGlobalScope): ActorScopeB
     },
     fetch: (input, init) => resolve().fetch(input, init),
     crypto: scopeCrypto(resolve),
-    WebSocket: new Proxy(globalThis.WebSocket, {
+    WebSocket: new Proxy(ActorWebSocket, {
       construct: (_target, args) => Reflect.construct(resolve().WebSocket, args),
     }),
     WebSocketPair: BoundWebSocketPair,

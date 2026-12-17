@@ -88,6 +88,12 @@ sockets dispatch `webSocketMessage`, `webSocketClose`, and `webSocketError`
 through fresh entries on the owning container. Handler promises may overlap;
 `blockConcurrencyWhile()` is the explicit serialization boundary.
 
+Actor scopes expose a WebSocket prototype whose `close` accepts a pair half.
+Agents wraps `close` on each managed connection to remember host rejection
+and calls the prototype method to reach the original. A native browser or
+Node method rejects a pair half as an illegal receiver. The actor prototype
+keeps these methods separate from the host's network sockets.
+
 The runtime owns `WebSocketPair`, tags, attachments, auto-responses, timeouts,
 and the live per-container registry. A host that may evict a container mirrors
 accepted sockets through `ports.hibernation` and passes them back through
