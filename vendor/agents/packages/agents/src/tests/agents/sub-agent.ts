@@ -48,6 +48,14 @@ export class CounterSubAgent extends Agent {
     `;
   }
 
+  seedWaitingTask(nextAt: number) {
+    // A cold child owns the task row. Only the root may hold the wake.
+    const now = Date.now();
+    this.sql`INSERT INTO cf_agents_task_runs
+      (run_id, definition, state, attempt, next_at, retain, cancel_requested, created_at, updated_at)
+      VALUES ('waiting-child', 'probe', 'waiting', 0, ${nextAt}, 1, 0, ${now}, ${now})`;
+  }
+
   private _releaseHeldFiber?: () => void;
 
   protected override async _handleInternalFiberRecovery(
@@ -1801,6 +1809,20 @@ export class TestSubAgentParent extends Agent {
   async backdateSchedule(id: string): Promise<void> {
     const past = Date.now() - 1_000;
     this.sql`UPDATE cf_agents_jobs SET time = ${past} WHERE id = ${id}`;
+  }
+
+  async seedChildTask(name: string, nextAt: number) {
+    const child = await this.subAgent(CounterSubAgent, name);
+    await child.seedWaitingTask(nextAt);
+  }
+
+  async readChildWake(dropAlarm: boolean) {
+    const wakes = this.sql<{ time: number }>`
+      SELECT time FROM cf_agents_jobs WHERE capability = 'tasks' AND fn = 'wake'
+    `;
+    const alarm = await this.ctx.storage.getAlarm();
+    if (dropAlarm) await this.ctx.storage.deleteAlarm();
+    return { alarm, wakes };
   }
 
   /** Drive a routed Task wake for a facet that is not in the registry. */

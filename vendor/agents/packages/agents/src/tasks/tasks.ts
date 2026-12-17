@@ -179,6 +179,7 @@ type TaskRouteMessage =
       readonly type: "syncWake";
       readonly runId: string;
       readonly next: number | null;
+      readonly rearmIfUnchanged?: boolean;
     }
   | { readonly type: "dispatch"; readonly runId: string }
   | {
@@ -722,7 +723,7 @@ export class Tasks<
    * @returns False when the queue already carried exactly this wake and
    * nothing was written — a same-values upsert is still a billed row write.
    */
-  async #syncWake(runId: string): Promise<boolean> {
+  async #syncWake(runId: string, rearmIfUnchanged = false): Promise<boolean> {
     const rows = this.#store.sql<{ next_at: number | null }>`
       SELECT next_at FROM cf_agents_task_runs
       WHERE run_id = ${runId}
@@ -736,7 +737,8 @@ export class Tasks<
       return (await this.lifecycle.routes.toRoot({
         type: "syncWake",
         runId,
-        next
+        next,
+        rearmIfUnchanged
       } satisfies TaskRouteMessage)) as boolean;
     }
 
@@ -770,7 +772,14 @@ export class Tasks<
       case "syncWake": {
         const owner = context.source;
         if (!owner) throw new Error("Routed Tasks message missing source");
-        return this.#syncRoutedWake(owner, message.runId, message.next);
+        const changed = await this.#syncRoutedWake(
+          owner,
+          message.runId,
+          message.next
+        );
+        if (!changed && message.rearmIfUnchanged)
+          await this.lifecycle.jobs.rearm();
+        return changed;
       }
       case "dispatch":
         return this.#dispatchRoutedRun(message.runId);
@@ -858,12 +867,15 @@ export class Tasks<
     // storage), so most rows write nothing; wakes from before the one-attempt
     // policy are rewritten once.
     let pushed = false;
-    for (const { run_id } of rows) {
-      if (await this.#syncWake(run_id)) pushed = true;
+    // A push re-arms the physical alarm. If the last mirror also matches,
+    // recover a lost alarm once on its owner, even when the root is warm.
+    for (const [i, { run_id }] of rows.entries()) {
+      if (await this.#syncWake(run_id, !pushed && i === rows.length - 1))
+        pushed = true;
     }
-    // Pushes re-arm the physical alarm as a side effect; a reconcile that
-    // wrote nothing must recover a lost alarm explicitly.
-    if (rows.length > 0 && !pushed) await this.lifecycle.jobs.rearm();
+    if (rows.length > 0 && !pushed && !this.lifecycle.routes.source) {
+      await this.lifecycle.jobs.rearm();
+    }
   }
 
   // ── Inspection and control ───────────────────────────────────────────────

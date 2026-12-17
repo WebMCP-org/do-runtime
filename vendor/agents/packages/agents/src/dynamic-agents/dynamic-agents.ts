@@ -119,14 +119,14 @@ export function rejectSubAgentWebSocket(response: Response): Response {
  * (`capabilityId: "dynamic-agents"`); the host port documents exactly
  * which Agent internals it touches.
  *
- * The capability claims no runner hooks — four integration points are
+ * The startup hook restores routing identity. Four integration points are
  * deliberately wired directly through the Agent composition root
  * instead, because the runner's dispatch contract cannot express them:
  * the `/sub/` upgrade path rewrites the request and *continues* into
  * `lifecycle.fetch` (onRequest can only claim), forwarded WS frames run
  * inside the host's onMessage wrapper *after* the WebSockets capability
  * has claimed the wake, this module *implements* the lifecycle route
- * transport rather than consuming it, and facet-context restore has
+ * transport rather than consuming it, and virtual connection hydration has
  * load-bearing startup ordering inside the host's startup span.
  *
  * Nothing here renames any wire- or storage-visible identifier: the
@@ -1713,12 +1713,8 @@ export class DynamicAgentsInternal extends LifecycleCapability {
     });
   }
 
-  /**
-   * Restore the facet identity persisted by `init` (wake after
-   * hibernation), then best-effort hydrate the virtual connections
-   * from the root's WebSocket state.
-   */
-  async restoreFacetContext(): Promise<void> {
+  /** Recover the route before Tasks reconciles wakes on a cold facet. */
+  override async onStart(): Promise<void> {
     const isFacet =
       await this.#host.ctx.storage.get<boolean>("cf_agents_is_facet");
     if (isFacet) this.#host._isFacet = true;
@@ -1736,7 +1732,10 @@ export class DynamicAgentsInternal extends LifecycleCapability {
     if (isValidParentPath(storedParentPath)) {
       this.#host._parentPath = storedParentPath;
     }
+  }
 
+  /** Hydrate virtual connections inside the host's startup span. */
+  async restoreFacetContext(): Promise<void> {
     try {
       await this.hydrateConnectionsFromRoot();
     } catch (error) {

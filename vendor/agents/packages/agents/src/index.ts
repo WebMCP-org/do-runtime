@@ -2102,10 +2102,10 @@ export class Agent<
       .use(this.mcp)
       .use(this._state)
       .use(this._webSockets)
-      .use(this.tasks)
-      // Registered for capability identity/services; its hot paths are
-      // wired directly (see the DynamicAgentsInternal class doc).
-      .use(this._dynamicAgents);
+      // Tasks reconciles pending wakes on startup. Restore the route first
+      // so a cold child delegates its alarm to the root.
+      .use(this._dynamicAgents)
+      .use(this.tasks);
 
     // MCP starts before Agent restores facet routing state. Defer its initial
     // publication until broadcasts can be routed to the correct owner.

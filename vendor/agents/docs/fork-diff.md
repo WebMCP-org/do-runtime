@@ -219,6 +219,14 @@ the elapsed queue wait and the status of the durable submission.
 
 ## Platform and integration seams
 
+Rook's child agents must route task deadlines to the root on cold startup.
+Dynamic Agents restores identity before Tasks inspects waiting runs. When
+every wake already matches, the last routed check asks the root to restore
+a lost alarm. The host cannot infer the task deadline from the child's
+alarm slot because facets have none. Retire this change when upstream passes
+the cold child case in `sub-agent.test.ts` and the 0.32 upgrade rehearsal
+with one root wake and no local wake on the child.
+
 Think carries [#4019](https://github.com/cloudflare/agents/pull/4019)
 early. The producer chooses filenames for evicted messages and fetched
 images before the host sees them. Ordinary IDs keep their paths. Other IDs

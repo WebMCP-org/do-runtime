@@ -1039,6 +1039,20 @@ describe("SubAgent", () => {
     expect(row).toBeUndefined();
   });
 
+  it("restores a cold child's task wake on the root even when the job already matches", async () => {
+    const agent = await getAgentByName(env.TestSubAgentParent, uniqueName());
+    const nextAt = Date.now() + 3_600_000;
+    await agent.seedChildTask("waiting", nextAt);
+    for (const dropAlarm of [true, false]) {
+      await agent.subAgentAbort("waiting");
+      await agent.subAgentGet("waiting", "unused");
+      expect(await agent.readChildWake(dropAlarm)).toEqual({
+        alarm: nextAt,
+        wakes: [{ time: nextAt }]
+      });
+    }
+  });
+
   it("returns no outcome for a routed Task wake whose owner facet is gone", async () => {
     const name = uniqueName();
     const agent = await getAgentByName(env.TestSubAgentParent, name);
