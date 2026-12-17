@@ -1,7 +1,7 @@
 /**
  * ← workerd `src/workerd/io/actor-sqlite-test.c++`.
  *
- * 97 `KJ_TEST` cases, 96 of them distinct — "check put multiple wraps operations
+ * The original 97 `KJ_TEST` cases, 96 of them distinct — "check put multiple wraps operations
  * in a transaction" appears twice, byte for byte, and is ported once. Every one
  * of the 96 is ported, and each keeps upstream's title so a failure names the
  * upstream case to read.
@@ -2096,6 +2096,291 @@ actorTest("multiple sync() calls for same commit", async (test) => {
   await syncPromise3;
 });
 
+// ← workerd b55dcfa6, actor-sqlite-test.c++. The scheduler and database can finish
+// independently. Hold each acknowledgement until its order has been checked.
+async function seedAlarm(test: ActorSqliteTest, time = oneMs): Promise<void> {
+  test.setAlarm(time);
+  (await test.pollAndExpectCalls([describeScheduleRun(time)]))[0]?.fulfill();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  await test.pollAndExpectCalls([]);
+}
+
+async function moveLater(test: ActorSqliteTest, time = twoMs): Promise<Call> {
+  test.setAlarm(time);
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  const [request] = await test.pollAndExpectCalls([describeScheduleRun(time)]);
+  if (!request) throw new Error("expected a move-later request");
+  return request;
+}
+
+actorTest("shutdown discards a parked alarm deletion before a new placement can lose its wake", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  test.setAlarm(null);
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  await test.sync();
+  test.actor.shutdown();
+  // A replacement can already have armed a new alarm. The old placement
+  // must not send scheduleRun(null) when the scheduler finally replies.
+  request.fulfill();
+  await test.pollAndExpectCalls([]);
+});
+
+actorTest("a commit completing after shutdown cannot issue a move-later request", async (test) => {
+  await seedAlarm(test);
+  test.setAlarm(twoMs);
+  const [commit] = await test.pollAndExpectCalls(["commit"]);
+  test.actor.shutdown();
+  commit?.fulfill();
+  await test.pollAndExpectCalls([]);
+});
+
+actorTest(
+  "shutdown prevents a merged precommit from rescheduling an earlier alarm",
+  async (test) => {
+    await seedAlarm(test, fiveMs);
+    test.setAlarm(twoMs);
+    const [request] = await test.pollAndExpectCalls(["scheduleRun(2ms)"]);
+    test.setAlarm(oneMs);
+    await test.pollAndExpectCalls([]);
+    const stopped = new Error("placement stopped");
+    test.actor.shutdown(stopped);
+    request?.fulfill();
+    await test.pollAndExpectCalls([]);
+    await expect(test.gateBroken).rejects.toBe(stopped);
+  },
+  { monitorOutputGate: false },
+);
+
+actorTest("commit doesn't schedule an alarm that an open transaction then rolls back", async (test) => {
+  await seedAlarm(test, twoMs);
+  test.setAlarm(oneMs);
+  const [earlier] = await test.pollAndExpectCalls(["scheduleRun(1ms)"]);
+  const txn = test.actor.startTransaction();
+  txn.setAlarm(threeMs, {});
+  earlier?.fulfill();
+  const [commit] = await test.pollAndExpectCalls(["commit"]);
+  txn.rollback();
+  txn.drop();
+  commit?.fulfill();
+  await test.pollAndExpectCalls([]);
+  expect(test.getAlarm()).toBe(oneMs);
+});
+
+actorTest("open transaction's alarm is scheduled once the transaction's commit completes", async (test) => {
+  await seedAlarm(test, twoMs);
+  test.setAlarm(oneMs);
+  const [earlier] = await test.pollAndExpectCalls(["scheduleRun(1ms)"]);
+  const txn = test.actor.startTransaction();
+  txn.setAlarm(threeMs, {});
+  earlier?.fulfill();
+  const [first] = await test.pollAndExpectCalls(["commit"]);
+  txn.commit();
+  txn.drop();
+  const [second] = await test.pollAndExpectCalls(["commit"]);
+  first?.fulfill();
+  await test.pollAndExpectCalls([]);
+  second?.fulfill();
+  (await test.pollAndExpectCalls(["scheduleRun(3ms)"]))[0]?.fulfill();
+  expect(test.getAlarm()).toBe(threeMs);
+});
+
+actorTest("older commit doesn't overwrite a newer committed earlier alarm", async (test) => {
+  await seedAlarm(test, fiveMs);
+  test.setAlarm(threeMs);
+  const [earlier] = await test.pollAndExpectCalls(["scheduleRun(3ms)"]);
+  const txn = test.actor.startTransaction();
+  txn.setAlarm(oneMs, {});
+  earlier?.fulfill();
+  const [first] = await test.pollAndExpectCalls(["commit"]);
+  txn.commit();
+  txn.drop();
+  (await test.pollAndExpectCalls(["scheduleRun(1ms)"]))[0]?.fulfill();
+  const [second] = await test.pollAndExpectCalls(["commit"]);
+  first?.fulfill();
+  await test.pollAndExpectCalls([]);
+  second?.fulfill();
+  expect(test.getAlarm()).toBe(oneMs);
+});
+
+actorTest("rolled-back transaction doesn't suppress a move-later alarm request", async (test) => {
+  await seedAlarm(test);
+  test.setAlarm(twoMs);
+  const sync = test.sync();
+  const [commit] = await test.pollAndExpectCalls(["commit"]);
+  const txn = test.actor.startTransaction();
+  txn.setAlarm(threeMs, {});
+  txn.rollback();
+  txn.drop();
+  commit?.fulfill();
+  const [request] = await test.pollAndExpectCalls(["scheduleRun(2ms)"]);
+  expect(await poll(sync)).toBe(false);
+  request?.fulfill();
+  await sync;
+  expect(test.getAlarm()).toBe(twoMs);
+});
+
+actorTest("sync() waits for the alarm scheduler to get an alarm moved later", async (test) => {
+  await seedAlarm(test);
+  test.setAlarm(twoMs);
+  const sync = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  const [request] = await test.pollAndExpectCalls(["scheduleRun(2ms)"]);
+  expect(await poll(test.gate.wait())).toBe(true);
+  expect(await poll(sync)).toBe(false);
+  request?.fulfill();
+  await sync;
+});
+
+actorTest("sync() doesn't wait for the alarm scheduler to delete an alarm", async (test) => {
+  await seedAlarm(test);
+  test.setAlarm(null);
+  const sync = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  const [request] = await test.pollAndExpectCalls(["scheduleRun(none)"]);
+  expect(await poll(sync)).toBe(true);
+  await sync;
+  request?.fulfill();
+});
+
+actorTest("sync() waits for a move-later alarm request while a transaction deletes the alarm", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  const txn = test.actor.startTransaction();
+  txn.setAlarm(null, {});
+  const sync = test.sync();
+  expect(await poll(sync)).toBe(false);
+  request.fulfill();
+  await sync;
+  txn.rollback();
+  txn.drop();
+  expect(test.getAlarm()).toBe(twoMs);
+});
+
+actorTest("sync() waits for a move-later alarm request while a savepoint deletes the alarm", async (test) => {
+  await seedAlarm(test);
+  test.setAlarm(twoMs);
+  test.db.run("SAVEPOINT _cf_sync_savepoint");
+  test.setAlarm(null);
+  const sync = test.sync();
+  test.db.run("ROLLBACK TO _cf_sync_savepoint");
+  test.db.run("RELEASE _cf_sync_savepoint");
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  const [request] = await test.pollAndExpectCalls(["scheduleRun(2ms)"]);
+  expect(await poll(sync)).toBe(false);
+  request?.fulfill();
+  await sync;
+  expect(test.getAlarm()).toBe(twoMs);
+});
+
+actorTest("sync() waits for a move-later alarm request that an earlier commit started", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  const before = test.sync();
+  test.put("foo", "bar");
+  const after = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  expect(await poll(before)).toBe(false);
+  expect(await poll(after)).toBe(false);
+  request.fulfill();
+  await Promise.all([before, after]);
+});
+
+actorTest("sync() waits for a move-later alarm request after an alarm handler requests it again", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  const cancel = expectCancel(test.actor.armAlarmHandler(oneMs, testCurrentTime));
+  const sync = test.sync();
+  // This mock scheduler can acknowledge the second request first.
+  (await test.pollAndExpectCalls(["scheduleRun(2ms)"]))[0]?.fulfill();
+  await cancel.waitBeforeCancel;
+  expect(await poll(sync)).toBe(false);
+  request.fulfill();
+  await sync;
+});
+
+actorTest("sync() waits when armAlarmHandler() takes over a coalesced move-later alarm", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  test.setAlarm(threeMs);
+  const before = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  expect(await poll(before)).toBe(false);
+  const cancel = expectCancel(test.actor.armAlarmHandler(oneMs, testCurrentTime));
+  const [replacement] = await test.pollAndExpectCalls(["scheduleRun(3ms)"]);
+  const after = test.sync();
+  request.fulfill();
+  expect(await poll(before)).toBe(false);
+  expect(await poll(after)).toBe(false);
+  expect(await poll(cancel.waitBeforeCancel)).toBe(false);
+  replacement?.fulfill();
+  await Promise.all([before, after, cancel.waitBeforeCancel]);
+});
+
+actorTest("sync() waits for a coalesced move-later alarm request, but not for later ones", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  test.setAlarm(threeMs);
+  const sync = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  expect(await poll(sync)).toBe(false);
+  request.fulfill();
+  const [coalesced] = await test.pollAndExpectCalls(["scheduleRun(3ms)"]);
+  expect(await poll(sync)).toBe(false);
+  test.setAlarm(fourMs);
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  expect(await poll(sync)).toBe(false);
+  coalesced?.fulfill();
+  const [later] = await test.pollAndExpectCalls(["scheduleRun(4ms)"]);
+  expect(await poll(sync)).toBe(true);
+  await sync;
+  later?.fulfill();
+});
+
+actorTest("sync() stops waiting for a move-later alarm request that a commit moving it earlier drops", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test, fiveMs);
+  test.setAlarm(tenMs);
+  const sync = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  expect(await poll(sync)).toBe(false);
+  test.setAlarm(twoMs);
+  const [earlier] = await test.pollAndExpectCalls(["scheduleRun(2ms)"]);
+  expect(await poll(sync)).toBe(false);
+  request.fulfill();
+  expect(await poll(sync)).toBe(true);
+  await sync;
+  earlier?.fulfill();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  expect(test.getAlarm()).toBe(twoMs);
+});
+
+actorTest("sync() doesn't fail when the alarm scheduler fails to get an alarm moved later", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  const sync = test.sync();
+  expect(await poll(sync)).toBe(false);
+  request.reject(new Error("a_rejected_scheduleRun"));
+  await sync;
+});
+
+actorTest("sync() doesn't hang when the alarm scheduler throws on a move-later alarm request", async (test) => {
+  await seedAlarm(test);
+  const request = await moveLater(test);
+  test.setAlarm(threeMs);
+  const sync = test.sync();
+  (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
+  await test.pollAndExpectCalls([]);
+  test.scheduleRunHandler = () => {
+    throw new Error("a_sync_fail");
+  };
+  request.fulfill();
+  expect(await poll(sync)).toBe(true);
+  await sync;
+  test.scheduleRunHandler = undefined;
+  (await moveLater(test, fourMs)).fulfill();
+});
+
 actorTest("allowUnconfirmed setAlarm does not block output gate", async (test) => {
   expect(await poll(test.gate.wait())).toBe(true);
 
@@ -2616,6 +2901,69 @@ actorTest(
   { monitorOutputGate: false },
 );
 
+// ← workerd 7f905c44.
+actorTest(
+  "ActorSqlite abandonAlarm waits for clear commit and propagates commit failure",
+  async (test) => {
+    await seedAlarm(test);
+    const abandon = test.actor.abandonAlarm(oneMs);
+    expect(await poll(abandon)).toBe(false);
+    (await test.pollAndExpectCalls(["commit"]))[0]?.reject(new Error("clear commit failed"));
+    await expect(abandon).rejects.toThrow("clear commit failed");
+  },
+  { monitorOutputGate: false },
+);
+
+actorTest("ActorSqlite abandonAlarm waits for in-flight commit replacing alarm", async (test) => {
+  await seedAlarm(test);
+  test.setAlarm(twoMs);
+  const [commit] = await test.pollAndExpectCalls(["commit"]);
+  const abandon = test.actor.abandonAlarm(oneMs);
+  expect(await poll(abandon)).toBe(false);
+  commit?.fulfill();
+  (await test.pollAndExpectCalls(["scheduleRun(2ms)"]))[0]?.fulfill();
+  expect(await poll(abandon)).toBe(false);
+  (await test.pollAndExpectCalls(["scheduleRun(2ms)"]))[0]?.fulfill();
+  expect(await abandon).toBe(twoMs);
+  expect(test.getAlarm()).toBe(twoMs);
+});
+
+actorTest("ActorSqlite abandonAlarm reschedules overdue newer alarm after armAlarmHandler mismatch", async (test) => {
+  await seedAlarm(test);
+  (await moveLater(test)).reject(new Error("scheduler unreachable"));
+  await test.pollAndExpectCalls([]);
+  // The 1ms alarm fires after the 2ms replacement was due, so the handler runs
+  // without rescheduling. The handler then exhausts its retries.
+  const run = expectRun(test.actor.armAlarmHandler(oneMs, threeMs));
+  test.actor.cancelDeferredAlarmDeletion();
+  run.deferredDelete.drop();
+  const abandon = test.actor.abandonAlarm(oneMs);
+  (await test.pollAndExpectCalls(["scheduleRun(2ms)"]))[0]?.reject(new Error("still unreachable"));
+  await expect(abandon).rejects.toThrow("still unreachable");
+  const retry = test.actor.abandonAlarm(oneMs);
+  (await test.pollAndExpectCalls(["scheduleRun(2ms)"]))[0]?.fulfill();
+  expect(await retry).toBe(twoMs);
+  expect(test.getAlarm()).toBe(twoMs);
+});
+
+actorTest("ActorSqlite abandonAlarm throws when an explicit transaction is open", async (test) => {
+  await seedAlarm(test);
+  const txn = test.actor.startTransaction();
+  test.setAlarm(twoMs);
+  await expect(test.actor.abandonAlarm(oneMs)).rejects.toThrow(
+    "abandonAlarm() cannot run while an explicit transaction is open",
+  );
+  txn.rollback();
+  txn.drop();
+  expect(test.getAlarm()).toBe(oneMs);
+});
+
+actorTest("ActorSqlite abandonAlarm throws when actor is broken", async (test) => {
+  await seedAlarm(test);
+  test.actor.shutdown(new Error("actor broken"));
+  await expect(test.actor.abandonAlarm(oneMs)).rejects.toThrow("actor broken");
+});
+
 actorTest("ActorSqlite alarm cleared by abandonAlarm", async (test) => {
   test.setAlarm(oneMs);
   (await test.pollAndExpectCalls(["scheduleRun(1ms)"]))[0]?.fulfill();
@@ -2625,13 +2973,14 @@ actorTest("ActorSqlite alarm cleared by abandonAlarm", async (test) => {
 
   // abandonAlarm() clears the alarm from SQLite:
   // setAlarm(null) -> commit -> scheduleRun(none) (move-later path).
-  const result = await test.actor.abandonAlarm(oneMs);
+  const abandon = test.actor.abandonAlarm(oneMs);
+  expect(await poll(abandon)).toBe(false);
   (await test.pollAndExpectCalls(["commit"]))[0]?.fulfill();
   (await test.pollAndExpectCalls(["scheduleRun(none)"]))[0]?.fulfill();
   await test.pollAndExpectCalls([]);
 
   // Returns null: alarm was cleared, the scheduler should not re-register.
-  expect(result).toBe(null);
+  expect(await abandon).toBe(null);
 
   expect(test.getAlarm()).toBe(null);
 });
@@ -2662,7 +3011,7 @@ actorTest(
 );
 
 actorTest(
-  "ActorSqlite abandonAlarm is a no-op when a newer alarm has replaced the abandoned one",
+  "ActorSqlite abandonAlarm reschedules and returns a newer alarm",
   async (test) => {
     test.setAlarm(oneMs);
     (await test.pollAndExpectCalls(["scheduleRun(1ms)"]))[0]?.fulfill();
@@ -2678,9 +3027,10 @@ actorTest(
     await test.pollAndExpectCalls([]);
     expect(test.getAlarm()).toBe(twoMs);
 
-    // abandonAlarm() for the original oneMs alarm must be a no-op.
-    const result = await test.actor.abandonAlarm(oneMs);
-    await test.pollAndExpectCalls([]); // No commit or scheduleRun -- correct no-op.
+    const abandon = test.actor.abandonAlarm(oneMs);
+    expect(await poll(abandon)).toBe(false);
+    (await test.pollAndExpectCalls(["scheduleRun(2ms)"]))[0]?.fulfill();
+    const result = await abandon;
 
     expect(result).toBe(twoMs);
     expect(test.getAlarm()).toBe(twoMs);

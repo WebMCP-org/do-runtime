@@ -1841,6 +1841,85 @@ describe("alarms", () => {
     });
   });
 
+  // ← workerd 7f905c44, worker-entrypoint-test.c++.
+  test.each([false, true])("abandonAlarm waits for the input gate (abort: %s)", async (abort) => {
+    const { container, stub } = await counterContainer();
+    const scheduled = Date.now() + 60_000;
+    await stub.arm(scheduled);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holding = container.run(() =>
+      container.state.blockConcurrencyWhile(async () => {
+        started.resolve();
+        await release.promise;
+      }),
+    );
+    await started.promise;
+
+    const abandon = container.abandonAlarm(scheduled);
+    const settled = vi.fn();
+    void abandon.then(settled, settled);
+    await portHop();
+    expect(settled).not.toHaveBeenCalled();
+    if (abort) {
+      container.abort("actor evicted");
+      await expect(abandon).rejects.toThrow("actor evicted");
+      release.resolve();
+      await holding.catch(() => {});
+    } else {
+      release.resolve();
+      await holding;
+      expect(await abandon).toBe(null);
+      expect(await container.run(() => container.state.storage.getAlarm())).toBe(null);
+    }
+  });
+
+  test("aborting a stalled abandonment releases its input lock", async () => {
+    const started = Promise.withResolvers<void>();
+    const blocked = Promise.withResolvers<void>();
+    const released = vi.fn();
+    const { container, stub } = await counterContainer({
+      gateHooks: {
+        input: {
+          inputGateLocked() {},
+          inputGateReleased: released,
+          inputGateWaiterAdded() {},
+          inputGateWaiterRemoved() {},
+        },
+      },
+      ports: {
+        ...options().ports,
+        alarms: {
+          scheduleRun: vi.fn()
+            .mockResolvedValueOnce(undefined)
+            .mockImplementationOnce(() => {
+              started.resolve();
+              return blocked.promise;
+            }),
+        },
+      },
+    });
+    const scheduled = Date.now() + 60_000;
+    await stub.arm(scheduled);
+    const abandon = container.abandonAlarm(scheduled - 1);
+    await started.promise;
+    released.mockClear();
+    container.abort("actor evicted");
+    await expect(abandon).rejects.toThrow("actor evicted");
+    expect(released).toHaveBeenCalledTimes(1);
+    blocked.resolve();
+  });
+
+  test("abandonAlarm rejects when the actor input gate is broken", async () => {
+    const { container } = await counterContainer();
+    await expect(container.run(() =>
+      container.state.blockConcurrencyWhile(async () => {
+        throw new Error("gate broke");
+      }),
+    )).rejects.toThrow("gate broke");
+    await expect(container.abandonAlarm(Date.now())).rejects.toThrow("gate broke");
+  });
+
   test("abandonAlarm reaches the storage engine and reports the newer alarm", async () => {
     // ← `ActorSqlite::abandonAlarm` (`io/actor-sqlite.c++:1039-1060`), which the
     // scheduler needs when it gives up (`alarm-scheduler.c++:244`).

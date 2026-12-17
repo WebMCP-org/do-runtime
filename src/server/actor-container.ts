@@ -69,7 +69,7 @@ import {
   isExceptionFromInputGateBroken,
   tryCurrentIoContext,
 } from "../io/io-context";
-import type { InputGateHooks, OutputGateHooks } from "../io/io-gate";
+import type { InputGateHooks, Lock, OutputGateHooks } from "../io/io-gate";
 import { InputGate, OutputGate } from "../io/io-gate";
 import type { FacetManager, FacetStartInfo } from "../io/worker";
 import { asFacetStub } from "../io/worker";
@@ -544,8 +544,7 @@ export interface ActorContainer {
   deliverAlarm(scheduledTime: number, retryCount: number): Promise<AlarmResult>;
 
   /**
-   * ← `WorkerInterface::abandonAlarm` (`io/worker-interface.h:114`), forwarded to
-   * `ActorSqlite::abandonAlarm` (`io/actor-sqlite.c++:1039-1060`).
+   * ← workerd 7f905c44, `WorkerEntrypoint::abandonAlarm` and `ActorSqlite::abandonAlarm`.
    *
    * Called when the scheduler has given up retrying, so the actor clears its own
    * alarm state and `getAlarm()` stops reporting a time that will never fire.
@@ -1597,9 +1596,28 @@ class ActorContainerImpl implements ActorContainer {
     return delivery.finally(release);
   }
 
-  abandonAlarm(scheduledTime: number): Promise<number | null> {
+  async abandonAlarm(scheduledTime: number): Promise<number | null> {
+    // ← workerd 7f905c44. Hold the input gate through the entire cleanup,
+    // including the storage flush. This is not a user-code event slice.
     const release = this.acquireActivity();
-    return this.#cache.abandonAlarm(scheduledTime).finally(release);
+    const waiting = new AbortController();
+    let lock: Lock | undefined;
+    try {
+      const cleanup = this.#actor.getInputGate().wait(waiting.signal).then((granted) => {
+        // The waiter may have received a lock just as the abort won the race.
+        if (waiting.signal.aborted) {
+          granted.release();
+          return null;
+        }
+        lock = granted;
+        return this.#cache.abandonAlarm(scheduledTime);
+      });
+      return await Promise.race([cleanup, this.onBroken]);
+    } finally {
+      waiting.abort();
+      lock?.release();
+      release();
+    }
   }
 
   waitOutputLocks(): Promise<void> {

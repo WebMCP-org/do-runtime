@@ -108,6 +108,12 @@ An alarm interrupted by `ctx.abort()` reports `aborted` and normally retries.
 `ctx.abort(reason, { retryAlarm: false })` abandons that alarm; a newer queued
 alarm survives abandonment and restart.
 
+For a committed move to a later alarm, `storage.sync()` waits for the
+corresponding scheduling attempt to settle, including coalesced moves.
+Deletion can finish without that wait. Abandonment holds the input gate,
+flushes writes and either confirms a durable clear or republishes the
+replacement before returning (workerd `b55dcfa6` and `7f905c44`).
+
 ### §1.9 `waitUntil`
 
 `waitUntil` owns background tasks without using either gate as a serialized

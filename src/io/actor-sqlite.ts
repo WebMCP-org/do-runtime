@@ -247,6 +247,9 @@ export class ActorSqlite implements ActorCacheInterface {
   /** Some state only used for tracking calling invariants. */
   #inAlarmHandler = false;
 
+  /** Last local SQLite commit, independent of pending changes and durable confirmation. */
+  #committedAlarm: number | null;
+
   /** The alarm state for which we last received confirmation that the db was durably stored. */
   #lastConfirmedAlarmDbState: number | null;
 
@@ -272,6 +275,10 @@ export class ActorSqlite implements ActorCacheInterface {
   /** True when a "move alarm later" request is currently in-flight via scheduleLaterAlarm(). */
   #alarmLaterIsInFlight = false;
 
+  // sync() waits through the requests its commit needs even if later ones keep arriving.
+  #laterAlarmRequestsStarted = 0;
+  #laterAlarmRequestsFinished = 0;
+
   /**
    * When a "move alarm later" request is already in-flight and we need to
    * schedule another one, we store the desired alarm time here. When the
@@ -282,7 +289,7 @@ export class ActorSqlite implements ActorCacheInterface {
   #pendingLaterAlarmTime: number | null | undefined;
 
   /**
-   * Version counter that increments on every alarm change. Used to detect if
+   * Version counter that increments on each locally committed alarm change. Used to detect if
    * another commit modified the alarm while we were async, allowing us to skip
    * redundant post-commit alarm syncs. This provides automatic coalescing of
    * rapid alarm changes.
@@ -314,13 +321,14 @@ export class ActorSqlite implements ActorCacheInterface {
     db.onCriticalError((exception) => {
       this.#onCriticalError(exception);
     });
-    this.#lastConfirmedAlarmDbState = this.#metadata.getAlarm();
+    this.#committedAlarm = this.#metadata.getAlarm();
+    this.#lastConfirmedAlarmDbState = this.#committedAlarm;
 
     // Because we preserve an invariant that scheduled alarms are always at or earlier than
     // persisted db alarm state, it should be OK to populate our idea of the latest scheduled alarm
     // using the current db alarm state. At worst, it may perform one unnecessary scheduling
     // request in cases where a previous alarm-state-altering transaction failed.
-    this.#alarmScheduledNoLaterThan = this.#metadata.getAlarm();
+    this.#alarmScheduledNoLaterThan = this.#committedAlarm;
   }
 
   isCommitScheduled(): boolean {
@@ -458,12 +466,53 @@ export class ActorSqlite implements ActorCacheInterface {
   }
 
   /**
+   * ← workerd b55dcfa6. Count requests in issue order even if the outlet ignores
+   * priorTask and acknowledges a reschedule before the original request. A failed
+   * move-later leaves the earlier alarm in place to retry scheduling when it fires.
+   */
+  #trackLaterAlarmRequest(request: Promise<void>): void {
+    const settled = request.catch(() => {});
+    const done = this.#laterAlarmRequestsStarted === this.#laterAlarmRequestsFinished
+      ? settled
+      : Promise.all([this.#alarmLaterInFlight, settled]);
+    this.#laterAlarmRequestsStarted += 1;
+    this.#alarmLaterInFlight = done.then(() => {
+      this.#laterAlarmRequestsFinished += 1;
+    });
+  }
+
+  // ← workerd 7f905c44. The caller needs the rejection, while the tracking chain
+  // must stay usable. This request also takes over any coalesced pending time.
+  #rescheduleTrackedAlarm(targetTime: number | null): Promise<void> {
+    const request = this.#requestScheduledAlarm(targetTime, this.#alarmLaterInFlight);
+    this.#pendingLaterAlarmTime = undefined;
+    this.#trackLaterAlarmRequest(request);
+    this.commitTasks.add(this.#alarmLaterInFlight);
+    return request;
+  }
+
+  async #whenCurrentLaterAlarmRequestsFinished(): Promise<void> {
+    // A coalesced request counts once. A subsequent commit moving the alarm
+    // earlier can drop that time altogether, in which case no request follows.
+    const count = this.#laterAlarmRequestsStarted + (this.#pendingLaterAlarmTime === undefined ? 0 : 1);
+    while (
+      this.#laterAlarmRequestsFinished < count &&
+      (this.#laterAlarmRequestsFinished < this.#laterAlarmRequestsStarted || this.#alarmLaterIsInFlight)
+    ) {
+      await this.#alarmLaterInFlight;
+    }
+  }
+
+  /**
    * Schedules a "move alarm later" operation. If no move-later is currently
    * in-flight, starts one immediately. If one is already in-flight, stores the
    * desired time in `pendingLaterAlarmTime` so it will be picked up when the
    * current in-flight operation completes.
    */
   #scheduleLaterAlarm(newAlarmTime: number | null): void {
+    // A commit callback or the drain below can outlive this placement. A
+    // parked deletion in particular would erase the replacement actor's wake.
+    if (this.broken !== undefined) return;
     if (this.#alarmLaterIsInFlight) {
       // There's already a move-later request in-flight. Just store the desired time; the in-flight
       // request's completion handler will pick it up and start a new request. This overwrites any
@@ -472,15 +521,10 @@ export class ActorSqlite implements ActorCacheInterface {
       return;
     }
 
+    // A synchronous throw must not leave sync() waiting for a request that never started.
+    const request = this.#requestScheduledAlarm(newAlarmTime, this.#alarmLaterInFlight);
     this.#alarmLaterIsInFlight = true;
-    this.#alarmLaterInFlight = this.#requestScheduledAlarm(
-      newAlarmTime,
-      this.#alarmLaterInFlight,
-    ).catch(() => {
-      // If an exception occurs when scheduling the alarm later, it's OK -- the alarm will
-      // eventually fire at the earlier time, and the rescheduling will be retried.
-      // We catch here to prevent the chain from breaking on errors.
-    });
+    this.#trackLaterAlarmRequest(request);
 
     this.commitTasks.add(
       this.#alarmLaterInFlight
@@ -491,7 +535,7 @@ export class ActorSqlite implements ActorCacheInterface {
             this.#pendingLaterAlarmTime = undefined;
             // ← workerd 2093b5b1b: a commit may have stored an alarm earlier than the parked time
             // while this request was in flight; that commit schedules its own time, so drop ours.
-            if (!willFireEarlier(this.#metadata.getAlarm(), nextTime)) {
+            if (!willFireEarlier(this.#committedAlarm, nextTime)) {
               this.#scheduleLaterAlarm(nextTime);
             }
           }
@@ -509,11 +553,11 @@ export class ActorSqlite implements ActorCacheInterface {
    *
    * Upstream-private; `ExplicitTxn::commit` calls it for the root transaction.
    */
-  startPrecommitAlarmScheduling(): PrecommitAlarmState {
+  startPrecommitAlarmScheduling(alarmToCommit = this.#metadata.getAlarm()): PrecommitAlarmState {
     const state: PrecommitAlarmState = {};
     if (
       this.#pendingCommit === undefined &&
-      willFireEarlier(this.#metadata.getAlarm(), this.#alarmScheduledNoLaterThan)
+      willFireEarlier(alarmToCommit, this.#alarmScheduledNoLaterThan)
     ) {
       // We must wait on the `alarmLaterInFlight` promise here, otherwise, if there is an in-flight
       // "move later" alarm task and it fails, our "move earlier" alarm might interleave, succeed,
@@ -524,12 +568,18 @@ export class ActorSqlite implements ActorCacheInterface {
       // handler from starting a concurrent scheduleRun when it drains pendingLaterAlarmTime after
       // the current in-flight request resolves.
       this.#pendingLaterAlarmTime = undefined;
-      state.schedulingPromise = this.#requestScheduledAlarm(
-        this.#metadata.getAlarm(),
-        this.#alarmLaterInFlight,
-      );
+      state.schedulingPromise = this.#requestScheduledAlarm(alarmToCommit, this.#alarmLaterInFlight);
     }
     return state;
+  }
+
+  /** ← workerd b55dcfa6. Only a local commit or database reset supersedes an in-flight alarm. */
+  recordCommittedAlarm(): void {
+    const alarm = this.#metadata.getAlarm();
+    if (alarm !== this.#committedAlarm) {
+      this.#committedAlarm = alarm;
+      this.#alarmVersion += 1;
+    }
   }
 
   /**
@@ -578,14 +628,16 @@ export class ActorSqlite implements ActorCacheInterface {
       // Note that we do not pass alarmLaterInFlight here: we already waited for it above, and
       // `pendingCommit` was set before yielding, so no one could have started another "move-later"
       // alarm until we finish.
-      while (willFireEarlier(this.#metadata.getAlarm(), this.#alarmScheduledNoLaterThan)) {
-        await this.#requestScheduledAlarm(this.#metadata.getAlarm(), Promise.resolve());
+      while (willFireEarlier(this.#committedAlarm, this.#alarmScheduledNoLaterThan)) {
+        // A previous request may have settled after the actor shut down.
+        this.requireNotBroken();
+        await this.#requestScheduledAlarm(this.#committedAlarm, Promise.resolve());
       }
 
       // Issue the commitCallback() request to persist the db state, then synchronously clear the
       // pending commit so that the next commitImpl() invocation starts its own set of precommit
       // alarm updates and db commit.
-      const alarmStateForCommit = this.#metadata.getAlarm();
+      const alarmStateForCommit = this.#committedAlarm;
 
       // Capture the alarm version before going async to detect concurrent alarm changes. If the
       // alarmVersion changes while we are in-flight, we should skip attempting any move-later alarm
@@ -656,9 +708,7 @@ export class ActorSqlite implements ActorCacheInterface {
       // deletion attempt, and let the caller detect the gate brokenness through other means.
       if (this.broken === undefined) {
         // The safe thing to do is to require confirmation.
-        if (this.#metadata.setAlarm(null, false)) {
-          this.#alarmVersion += 1;
-        }
+        this.#metadata.setAlarm(null, false);
       }
       this.haveDeferredDelete = false;
     }
@@ -772,12 +822,7 @@ export class ActorSqlite implements ActorCacheInterface {
   setAlarm(newAlarmTime: number | null, options: WriteOptions = {}): void {
     this.requireNotBroken();
 
-    // Only increment version counter if the alarm value actually changed. This is important because
-    // if the value didn't change, no SQLite write occurs, so no implicit transaction is started,
-    // and we don't want to invalidate in-flight commits without a replacement commit.
-    if (this.#metadata.setAlarm(newAlarmTime, options.allowUnconfirmed ?? false)) {
-      this.#alarmVersion += 1;
-    }
+    this.#metadata.setAlarm(newAlarmTime, options.allowUnconfirmed ?? false);
 
     if (this.currentTxn.kind === "explicit") {
       this.currentTxn.txn.setAlarmDirty();
@@ -844,7 +889,7 @@ export class ActorSqlite implements ActorCacheInterface {
             // Use commitImpl() rather than commitCallback() so that alarm scheduling is handled.
             // This is important when deleteAll() deletes an alarm: commitImpl() detects that
             // getAlarm() moved to null and notifies the scheduler via requestScheduledAlarm(null).
-            const precommitAlarmState = this.startPrecommitAlarmScheduling();
+            const precommitAlarmState = this.startPrecommitAlarmScheduling(this.#committedAlarm);
             await this.commitImpl(precommitAlarmState);
           }),
         ),
@@ -853,18 +898,14 @@ export class ActorSqlite implements ActorCacheInterface {
     }
 
     const count = this.#kv.deleteAll();
+    this.recordCommittedAlarm();
 
     // Reset alarm state, if necessary. If no alarm is set, leave the metadata table uninitialized.
     if (localAlarmState !== null) {
       if (deleteAllOptions.deleteAlarm === true) {
-        // The reset already removed the alarm metadata. Bump the version so an in-flight commit
-        // cannot perform stale post-commit scheduling, and let this commit sync the cancellation.
-        this.#alarmVersion += 1;
         this.haveDeferredDelete = false;
-      } else if (
-        this.#metadata.setAlarm(localAlarmState, false)
-      ) {
-        this.#alarmVersion += 1;
+      } else {
+        this.#metadata.setAlarm(localAlarmState, false);
       }
     }
 
@@ -913,25 +954,10 @@ export class ActorSqlite implements ActorCacheInterface {
           // recovering from a failed db commit or scheduling request, so we need to request that
           // the alarm be rescheduled for the current db time, and tell the caller to wait for
           // successful rescheduling before cancelling the current handler invocation.
-          //
-          // Since we're requesting to move the alarm time to later, we need to update the
-          // alarmLaterInFlight promise. One branch feeds alarmLaterInFlight with error catching so
-          // the chain remains usable, and the other is the returned promise, which propagates
-          // errors to the caller. We update alarmLaterInFlight here rather than using
-          // scheduleLaterAlarm(), because we need that separate un-caught branch.
-          const schedulingPromise = this.#requestScheduledAlarm(
-            localAlarmState,
-            this.#alarmLaterInFlight,
-          );
-          // Clear any stale pending time so that when the existing completion handler fires it does
-          // not start a redundant scheduleLaterAlarm for the same time that armAlarmHandler is
-          // already scheduling.
-          this.#pendingLaterAlarmTime = undefined;
-          this.#alarmLaterInFlight = schedulingPromise.catch(() => {
-            // If an exception occurs when scheduling the alarm later, it's OK -- the alarm will
-            // eventually fire at the earlier time, and the rescheduling will be retried.
-          });
-          return { kind: "cancel", cancel: { waitBeforeCancel: schedulingPromise } };
+          return {
+            kind: "cancel",
+            cancel: { waitBeforeCancel: this.#rescheduleTrackedAlarm(localAlarmState) },
+          };
         }
 
         // We have a clean local alarm time that is earlier than the handler's scheduled time, which
@@ -964,27 +990,41 @@ export class ActorSqlite implements ActorCacheInterface {
     this.haveDeferredDelete = false;
   }
 
+  // ← workerd 7f905c44. An alarm handler owns its own deferred deletion.
+  #canAbandonAlarm(): boolean {
+    this.requireNotBroken();
+    if (this.currentTxn.kind === "explicit") {
+      throw new Error("abandonAlarm() cannot run while an explicit transaction is open");
+    }
+    return !this.#inAlarmHandler;
+  }
+
   async abandonAlarm(scheduledTime: number): Promise<number | null> {
-    // Called when the alarm scheduler has given up retrying an alarm after too many counted
-    // failures. Clear the alarm from SQLite so getAlarm() returns null instead of a stale time.
-    // Only clear if SQLite currently has the exact alarm being abandoned and we're not mid-handler.
-    // The time check guards against the race where the user set a new alarm (which always has a
-    // time >= now() > scheduledTime due to past-time clamping in setAlarm) before this call
-    // arrived.
-    if (this.#inAlarmHandler) {
-      // Shouldn't happen -- the scheduler shouldn't call abandonAlarm while a handler is running.
+    // A commit still in flight may replace this alarm. Wait for a clean view
+    // before reading SQLite, including writes that started during the flush.
+    do {
+      if (!this.#canAbandonAlarm()) return null;
+      await this.onNoPendingFlush();
+    } while (
+      this.currentTxn.kind === "implicit" ||
+      this.#deleteAllCommitScheduled ||
+      this.#committedAlarm !== this.#lastConfirmedAlarmDbState
+    );
+
+    if (!this.#canAbandonAlarm()) return null;
+    const storedTime = this.#metadata.getAlarm();
+    if (storedTime === null) return null;
+    if (storedTime === scheduledTime) {
+      this.setAlarm(null);
+      // The scheduler retries cleanup on failure, so acknowledge only a durable clear.
+      await this.onNoPendingFlush();
       return null;
     }
-    const storedTime = this.#metadata.getAlarm();
-    if (storedTime !== null) {
-      if (storedTime === scheduledTime) {
-        this.setAlarm(null, {});
-        return null;
-      }
-      // The user set a different alarm. Return it so the scheduler can re-register.
-      return storedTime;
-    }
-    return null;
+
+    // A failed move-later or an overdue delivery can leave the scheduler stuck
+    // on the abandoned time even though SQLite has committed a replacement.
+    await this.#rescheduleTrackedAlarm(storedTime);
+    return storedTime;
   }
 
   /**
@@ -998,8 +1038,18 @@ export class ActorSqlite implements ActorCacheInterface {
    * break lastCommit.
    */
   async onNoPendingFlush(): Promise<void> {
-    // ← `kj::joinPromisesFailFast`, which `Promise.all` already is.
-    await Promise.all([this.lastCommit, this.outputGate.wait()]);
+    // Our SQLite backend poisons all metadata reads after a critical error.
+    // Preserve the original broken-gate error in that case.
+    this.requireNotBroken();
+    // A move-later request starts after the commit. Deletion need not wait
+    // since a stale delivery will see the empty alarm and cancel itself.
+    let committed = this.lastCommit;
+    if (this.#committedAlarm !== null || this.#metadata.getAlarm() !== null) {
+      committed = committed.then(() => {
+        if (this.#committedAlarm !== null) return this.#whenCurrentLaterAlarmRequestsFinished();
+      });
+    }
+    await Promise.all([committed, this.outputGate.wait()]);
   }
 
   /**
@@ -1172,6 +1222,7 @@ class ImplicitTxn {
     if (!this.#committed) {
       this.#parent.db.run("COMMIT TRANSACTION");
       this.#committed = true;
+      this.#parent.recordCommittedAlarm();
     }
   }
 
@@ -1299,6 +1350,7 @@ class ExplicitTxn implements ActorCacheTransaction {
       return;
     }
 
+    actor.recordCommittedAlarm();
     if (this.#alarmDirty) {
       actor.haveDeferredDelete = false;
     }

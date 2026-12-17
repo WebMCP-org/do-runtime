@@ -815,17 +815,10 @@ export class AlarmScheduler {
    * hooks. If the notification fails, we keep the alarm in the scheduler so it is
    * not silently lost."
    *
-   * **Divergence: the returned time is not ignored** (upstream's
-   * `.ignoreResult()`, `:244`). Upstream is right that the newer alarm normally
-   * arrives on its own — `ActorSqlite` reports it through `scheduleRun`, and it
-   * lands in `queuedAlarm`, which the cleanup below then promotes. But
-   * that is a race, not an invariant: `abandonAlarm` reads the actor's committed
-   * metadata, and there is a window in which the actor's alarm is newer than
-   * anything the scheduler has been told about. In that window upstream's
-   * unconditional `deleteAlarm` removes both the row and the entry, and the alarm
-   * only comes back if a later commit happens to re-announce it. Re-registering
-   * what `abandonAlarm` reports closes the window, is a no-op whenever the
-   * queued alarm already covered it, and takes the side that preserves the alarm.
+   * workerd 7f905c44 makes ActorSqlite push any replacement through scheduleRun
+   * before returning. Keep the returned-time fallback for hosts whose alarm
+   * target only reports the newer time. An entry replaced by scheduleRun or an
+   * alarm queued during cleanup takes priority.
    * The newer row is retained while its running mark is cleared; deleting it
    * before rescheduling would make a failed replacement unrecoverable.
    */
