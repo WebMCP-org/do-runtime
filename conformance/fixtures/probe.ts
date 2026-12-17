@@ -1411,6 +1411,33 @@ export class Probe extends DurableObject<ProbeEnv> {
     await this.ctx.storage.put("wsCloseOnConnect", { code, reason });
   }
 
+  /** ← workerd 7e5a277b, websocket-handlers-test.js, handlerPosition. */
+  async socketHandlerPosition(): Promise<string[]> {
+    const [client, server] = socketPair();
+    client.accept();
+    server.accept();
+    const order: string[] = [];
+    const received = Promise.withResolvers<void>();
+    server.addEventListener("message", () => {
+      order.push("first");
+    });
+    server.onmessage = () => {
+      order.push("replaced");
+    };
+    server.addEventListener("message", () => {
+      order.push("last");
+      received.resolve();
+    });
+    server.onmessage = function (this: unknown, event: MessageEvent) {
+      order.push(`${event.data}:${this === globalThis ? "global" : String(this)}`);
+    };
+    client.send("middle");
+    await received.promise;
+    client.close(1000);
+    server.close(1000);
+    return order;
+  }
+
   acceptanceSemantics(): Record<string, unknown> {
     const [, twice] = socketPair();
     this.ctx.acceptWebSocket(twice);

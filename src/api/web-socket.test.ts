@@ -87,19 +87,60 @@ describe("incoming frames", () => {
     expect(seen).toEqual(["one:gated", "two:gated"]);
   });
 
-  test("both the listener and the on* handler see the frame", async () => {
-    // The reason `WebSocketFacade` does the same: a client library sets handlers, a
-    // server library listens, and both are consumers of one socket.
+  test("§1.8 socket handler attributes retain objects but only invoke functions", async () => {
+    // ← workerd 7e5a277b, websocket-handlers-test.js
     const { ctx, socket } = newFixture();
-    const seen: string[] = [];
-
     const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    for (const type of ["open", "message", "close", "error"] as const) {
+      const key = `on${type}` as const;
+      expect(Object.hasOwn(accepted, key)).toBe(false);
+      expect(accepted[key]).toBeNull();
+      let called = false;
+      const object = {
+        handleEvent() {
+          called = true;
+        },
+      };
+      Reflect.set(accepted, key, object);
+      accepted.dispatchEvent(new Event(type));
+      expect(accepted[key]).toBe(object);
+      expect(called).toBe(false);
+      Reflect.set(accepted, key, 2);
+      expect(accepted[key]).toBeNull();
+      expect(Object.hasOwn(accepted, key)).toBe(false);
+    }
+  });
+
+  test("an own handler bypassing the setter runs before ordinary listeners", async () => {
+    // ← workerd EventTarget::dispatchEventImpl's unmanaged on<event> lookup.
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    const seen: string[] = [];
     accepted.addEventListener("message", () => seen.push("listener"));
-    accepted.onmessage = () => seen.push("handler");
+    Object.defineProperty(accepted, "onmessage", {
+      value(event: MessageEvent) {
+        seen.push(event.currentTarget === accepted ? "own" : "wrong target");
+      },
+    });
 
     socket.deliver("x");
     await quiesce();
-    expect(seen.sort()).toEqual(["handler", "listener"]);
+    expect(seen).toEqual(["own", "listener"]);
+  });
+
+  test("clearing a handler frees its position without removing a matching listener", async () => {
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    const seen: string[] = [];
+    const record = () => seen.push("shared");
+    accepted.onmessage = record;
+    accepted.addEventListener("message", record);
+    accepted.addEventListener("message", () => seen.push("middle"));
+    accepted.onmessage = null;
+    accepted.onmessage = () => seen.push("new");
+    socket.deliver("x");
+    await quiesce();
+    expect(seen).toEqual(["shared", "middle", "new"]);
   });
 
   test("§1.8 a socket accepted inside a critical section delivers inside it", async () => {

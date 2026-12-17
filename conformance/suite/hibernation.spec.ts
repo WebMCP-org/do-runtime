@@ -61,6 +61,11 @@ const NOT_ACCEPTED: CapturedError = {
 };
 
 describe("acceptWebSocket and getWebSockets", () => {
+  it("§1.8 reassigning a classic WebSocket handler keeps its listener position", async () => {
+    const actor = await host.spawn("ws-handler-position");
+    expect(await actor.call("socketHandlerPosition")).toEqual(["first", "middle:global", "last"]);
+  });
+
   it("A1-A4 refuses cross-accepts, enforces pair use, and permits the client half", async () => {
     const actor = await host.spawn("ws-accept");
     expect(await actor.call("acceptanceSemantics")).toEqual({

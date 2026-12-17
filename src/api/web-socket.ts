@@ -353,10 +353,54 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   #peerClose = false;
   #binaryType: "blob" | "arraybuffer" = "blob";
 
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onclose: ((event: CloseEvent) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
+  declare onopen: WebSocket["onopen"];
+  declare onmessage: WebSocket["onmessage"];
+  declare onclose: WebSocket["onclose"];
+  declare onerror: WebSocket["onerror"];
+  #handlers?: Partial<Record<SocketEvent, object>>;
+
+  // ← workerd 7e5a277b, EventTarget::setEventHandlerAttribute. The listener
+  // owns a position, independent of the current function's identity. Replacing
+  // the function keeps that position. Clearing the attribute gives it up.
+  static {
+    for (const type of SOCKET_EVENTS) {
+      Object.defineProperty(this.prototype, `on${type}`, {
+        configurable: true,
+        enumerable: true,
+        get(this: AcceptedWebSocket) {
+          return this.#handlers?.[type] ?? null;
+        },
+        set(this: AcceptedWebSocket, value: unknown) {
+          if (typeof value === "function" || (typeof value === "object" && value !== null)) {
+            this.#handlers ??= {};
+            if (this.#handlers[type] === undefined) {
+              this.removeEventListener(type, this.#invokeHandler);
+              this.addEventListener(type, this.#invokeHandler);
+            }
+            this.#handlers[type] = value;
+          } else if (this.#handlers?.[type] !== undefined) {
+            delete this.#handlers[type];
+            this.removeEventListener(type, this.#invokeHandler);
+          }
+        },
+      });
+    }
+  }
+
+  #invokeHandler(event: Event): void {
+    try {
+      const type = event.type as SocketEvent;
+      const handler = this.#handlers?.[type] ?? this[`on${type}`];
+      if (typeof handler !== "function") return;
+      // JSG passes the global object as the receiver (socketHandlerPosition).
+      if (Reflect.apply(handler, globalThis, [event]) === true) event.preventDefault();
+    } catch (error) {
+      // EventTarget reports throws to the host. Keep actor failures on the
+      // same waitUntil channel as the rest of the gated delivery.
+      if (this.#ctx === undefined) throw error;
+      this.#ctx.addWaitUntil(Promise.reject(error));
+    }
+  }
 
   constructor(
     ctx: IoContext | undefined,
@@ -370,6 +414,10 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     this.#pairState = pairState;
     this.#receiver = receiver ?? { socket: this };
     this.#receiver.socket = this;
+    // ← EventTarget::dispatchEventImpl. An own property that bypasses the
+    // setter runs before ordinary listeners. The first assignment through
+    // the setter moves this listener to its registration position.
+    for (const type of SOCKET_EVENTS) super.addEventListener(type, this.#invokeHandler);
     if (pairState === undefined) this.#enableClassic();
     if (receiver === undefined) {
       const target = this.#receiver;
@@ -623,10 +671,7 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     criticalSection: CriticalSection | undefined,
   ): void {
     const deliver = (): void => {
-      const delivered = cloneEventFor(type, event);
-      this.dispatchEvent(delivered);
-      const handler = this[`on${type}`] as ((event: Event) => void) | null;
-      handler?.(delivered);
+      this.dispatchEvent(cloneEventFor(type, event));
     };
     const ctx = this.#ctx;
     if (ctx === undefined) queueMicrotask(deliver);
