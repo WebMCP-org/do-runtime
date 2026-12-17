@@ -159,6 +159,7 @@ export interface HostRpc {
 export type HostOp =
   | Exclude<keyof HostRpc, "prepareHibernation">
   | "sdkIncrement"
+  | "sdkRejectedCall"
   | "sdkSetLegacyState"
   | "sdkSetState"
   | "sdkState"

@@ -332,6 +332,21 @@ const ops = {
   fireAlarm: async (scheduledTime: number): Promise<WakeProjection> =>
     await host.fireAlarm(scheduledTime),
   status: async (): Promise<HostStatus> => await host.status(),
+  sdkRejectedCall: async (): Promise<number> => {
+    const socket = new AgentWebSocket("ws://actor.invalid/agents/counter/counter?reject");
+    try {
+      const closed = new Promise<number>((resolve) => {
+        socket.onclose = (event) => resolve(event.code);
+      });
+      await waitForOpen(socket);
+      socket.send(
+        JSON.stringify({ type: "rpc", id: crypto.randomUUID(), method: "increment", args: [] }),
+      );
+      return await beforeTimeout(closed, "rejected socket");
+    } finally {
+      socket.close();
+    }
+  },
   sdkIncrement: async (): Promise<number> => await (await connectedAgent()).call("increment"),
   sdkSetLegacyState: async (value: number): Promise<void> => {
     if (!Number.isSafeInteger(value)) throw new TypeError("value must be a safe integer");
@@ -433,6 +448,8 @@ async function runOp(op: HostOp, args: readonly unknown[]): Promise<unknown> {
       return await ops.fireAlarm(integerArg(args, 0));
     case "status":
       return await ops.status();
+    case "sdkRejectedCall":
+      return await ops.sdkRejectedCall();
     case "sdkIncrement":
       return await ops.sdkIncrement();
     case "sdkSetLegacyState":

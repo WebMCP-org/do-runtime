@@ -355,6 +355,9 @@ async function main() {
     const synced = await op(popup, "sdkState");
     check("the Agents client received state over a live socket", synced.value, 3);
 
+    check("a rejected socket returned the host close code", await op(popup, "sdkRejectedCall"), 4001);
+    check("its queued RPC left the counter unchanged", (await op(popup, "snapshot")).value, 3);
+
     const called = await op(popup, "sdkIncrement");
     check("the Agents client called a decorated method", called, 4);
 

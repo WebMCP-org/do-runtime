@@ -15,7 +15,7 @@
 
 import { startMcpProbe, finishMcpProbe } from "./mcp-probe";
 import { McpServer } from "@modelcontextprotocol/server";
-import { Agent, callable, type StreamingResponse } from "agents";
+import { Agent, callable, type Connection, type ConnectionContext, type StreamingResponse } from "agents";
 import type { AgentEmail } from "agents/email";
 import { createMcpHandler } from "agents/mcp/server";
 import {
@@ -58,6 +58,13 @@ export class Counter extends Agent<CounterEnv, CounterState> {
     label: "current",
     value: 0,
   };
+
+  override onConnect(connection: Connection, { request }: ConnectionContext): void {
+    // Exercise a host close while the port already has a client frame queued.
+    if (new URL(request.url).searchParams.has("reject")) {
+      connection.close(4001, "Rejected by counter");
+    }
+  }
 
   protected override migratePersistedState(state: unknown): CounterState {
     if (!isCounterState(state)) throw new TypeError("invalid persisted counter state");
