@@ -252,6 +252,7 @@ export class Probe extends DurableObject<ProbeEnv> {
   // Each method registers a reaction and returns before it runs. A failed write
   // is journaled in memory, so the reading request reports it.
   #reactionErrors: string[] = [];
+  #observedFirstWrite = false;
   #deferred: PromiseWithResolvers<string> | undefined;
   #noteReaction = (error: unknown): void => {
     this.#reactionErrors.push(String(error));
@@ -265,10 +266,15 @@ export class Probe extends DurableObject<ProbeEnv> {
     return "returned";
   }
   detachedTimerReaction(): string {
+    this.#observedFirstWrite = false;
     void this.ctx.storage
       .put("t1", "a")
       .then(async () => {
-        await scheduler.wait(20);
+        // Give the competing RPC a chance to observe the prefix even if
+        // dispatch takes longer than one timer. Always cross a real timer.
+        do {
+          await scheduler.wait(10);
+        } while (!this.#observedFirstWrite);
         await this.ctx.storage.put("t2", "b");
       })
       .catch(this.#noteReaction);
@@ -288,11 +294,14 @@ export class Probe extends DurableObject<ProbeEnv> {
     return "returned";
   }
   armDeferredReaction(): string {
+    this.#observedFirstWrite = false;
     this.#deferred = Promise.withResolvers<string>();
     void this.#deferred.promise
       .then(async (value) => {
         await this.ctx.storage.put("d1", value);
-        await scheduler.wait(10);
+        do {
+          await scheduler.wait(10);
+        } while (!this.#observedFirstWrite);
         await this.ctx.storage.put("d2", value);
       })
       .catch(this.#noteReaction);
@@ -302,8 +311,9 @@ export class Probe extends DurableObject<ProbeEnv> {
     this.#deferred?.resolve(value);
     return "fired";
   }
-  async readReactions(keys: string[]): Promise<{ values: unknown[]; errors: string[] }> {
+  async readReactions(keys: string[], releaseTimer = false): Promise<{ values: unknown[]; errors: string[] }> {
     const stored = await this.ctx.storage.get(keys);
+    if (releaseTimer) this.#observedFirstWrite = true;
     return { values: keys.map((key) => stored.get(key) ?? null), errors: this.#reactionErrors };
   }
 

@@ -10,8 +10,6 @@
 import { expect, it } from "vitest";
 import { host } from "conformance:host";
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 80));
-
 it("§1.2 a detached reaction chain on storage promises writes in order", async () => {
   const probe = await host.spawn("reaction-storage");
   const keys = ["r1", "r2", "r3"];
@@ -30,18 +28,18 @@ it("§1.2 a detached reaction chain on storage promises writes in order", async 
 it("§1.2 a detached reaction that awaits a timer releases the gate and resumes gated", async () => {
   const probe = await host.spawn("reaction-timer");
   const first = probe.post("detachedTimerReaction");
-  const read = probe.post("readReactions", ["t1", "t2"]);
+  const read = probe.post("readReactions", ["t1", "t2"], true);
   await first.settled;
   expect(await read.settled).toEqual({ values: ["a", null], errors: [] });
-  await settle();
-  expect(await probe.call("readReactions", ["t1", "t2"])).toEqual({ values: ["a", "b"], errors: [] });
+  await expect.poll(() => probe.call("readReactions", ["t1", "t2"])).toEqual({
+    values: ["a", "b"], errors: [],
+  });
 });
 
 it("§1.2 a reaction on a setTimeout promise runs gated", async () => {
   const probe = await host.spawn("reaction-set-timeout");
   await probe.call("detachedSetTimeoutReaction");
-  await settle();
-  expect(await probe.call("readReactions", ["s1"])).toEqual({ values: ["a"], errors: [] });
+  await expect.poll(() => probe.call("readReactions", ["s1"])).toEqual({ values: ["a"], errors: [] });
 });
 
 it("§1.2 detached catch and finally reactions on a rejected promise write in order", async () => {
@@ -59,9 +57,10 @@ it("§1.2 a reaction registered by one event and resolved by another runs in the
   const probe = await host.spawn("reaction-deferred");
   await probe.call("armDeferredReaction");
   const fire = probe.post("fireDeferredReaction", "v");
-  const read = probe.post("readReactions", ["d1", "d2"]);
+  const read = probe.post("readReactions", ["d1", "d2"], true);
   await fire.settled;
   expect(await read.settled).toEqual({ values: ["v", null], errors: [] });
-  await settle();
-  expect(await probe.call("readReactions", ["d1", "d2"])).toEqual({ values: ["v", "v"], errors: [] });
+  await expect.poll(() => probe.call("readReactions", ["d1", "d2"])).toEqual({
+    values: ["v", "v"], errors: [],
+  });
 });
