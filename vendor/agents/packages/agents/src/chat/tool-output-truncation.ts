@@ -1,4 +1,4 @@
-export interface TruncatedToolOutput {
+interface TruncatedToolOutput {
   output: unknown;
   truncated: boolean;
   originalLength: number;
@@ -143,6 +143,18 @@ function shrinkStringFields(
   }
 }
 
+/** Slice the first `end` UTF-16 units without splitting a surrogate pair. */
+export function sliceWellFormed(value: string, end: number): string {
+  if (end <= 0) return "";
+  if (end >= value.length) return value;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    const next = value.charCodeAt(end);
+    if (next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function truncateString(
   value: string,
   maxChars: number,
@@ -157,20 +169,7 @@ function truncateString(
     return suffix.slice(0, maxChars);
   }
 
-  // Keep a tail as well as a head: the end of a long output is where an error
-  // message lands, and a head-only cut buries exactly that. `keptChars` splits
-  // 4:1 head to tail once the marker is reserved, so the result still lands
-  // exactly on `maxChars`; too small a budget keeps the head-only shape.
-  const marker = `${suffix} ... `;
-  const keptChars = maxChars - marker.length;
-  const tailChars = Math.floor(keptChars / 5);
-  if (tailChars < 1) {
-    return `${value.slice(0, maxChars - suffix.length)}${suffix}`;
-  }
-
-  const head = value.slice(0, keptChars - tailChars);
-  const tail = value.slice(-tailChars);
-  return `${head}${marker}${tail}`;
+  return `${sliceWellFormed(value, maxChars - suffix.length)}${suffix}`;
 }
 
 function compactObjectMarker(

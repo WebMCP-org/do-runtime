@@ -1,6 +1,6 @@
 import { streamText, tool, type LanguageModel } from "ai";
 import { z } from "zod";
-import { bindInferenceContext } from "../inference-context";
+import { bindInferenceContext } from "./inference-context";
 import {
   IoContext,
   tryCurrentIoContext,

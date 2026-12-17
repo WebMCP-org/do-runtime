@@ -635,6 +635,7 @@ async function main() {
       await stopRelay(relay.process);
     }
 
+    const expectedReply = Array.from({ length: 12 }, (_, index) => `chunk${index + 1} `).join("");
     const completedThink = await op(popup, "submitThink", [
       "completed",
       "Complete one deterministic turn.",
@@ -649,8 +650,9 @@ async function main() {
       ),
     );
     check("Think completed one assistant response", completedThinkStatus.assistantMessages, 1);
+    check("Think kept the complete model output", completedThinkStatus.assistantText, expectedReply);
     check("the Think model completed once", completedThinkStatus.inferenceCompletions, 1);
-    check("the Think turn left no recovery fiber", completedThinkStatus.fiberRows, 0);
+    check("the Think turn left no open task", completedThinkStatus.openTasks, 0);
 
     const toolTurn = await op(popup, "submitThink", ["tools", "Create a checkpoint", "tool-turn"]);
     const toolStatus = await pollOp(popup, "thinkStatus", ["tools"], (status) =>
@@ -705,21 +707,24 @@ async function main() {
       ["stopped"],
       (status) =>
         status.emittedChunks >= 2 &&
-        status.fiberRows > 0 &&
+        status.openTasks > 0 &&
         status.submissions.some(
           (submission) =>
             submission.submissionId === stoppedThink.submissionId &&
             submission.status === "running",
         ),
     );
-    check("Think exposed durable work while streaming", runningThinkStatus.fiberRows > 0, true);
+    check("Think exposed durable work while streaming", runningThinkStatus.openTasks > 0, true);
     await op(popup, "stopThink", ["stopped"]);
+    // A task can already be aborted while the stream is still unwinding.
+    // Wait for Think to store the partial before checking its contents.
     const stoppedThinkStatus = await pollOp(
       popup,
       "thinkStatus",
       ["stopped"],
       (status) =>
-        status.fiberRows === 0 &&
+        status.openTasks === 0 &&
+        status.assistantMessages === 1 &&
         status.submissions.some(
           (submission) =>
             submission.submissionId === stoppedThink.submissionId &&
@@ -728,7 +733,9 @@ async function main() {
     );
     check(
       "Think Stop retained its partial assistant text",
-      stoppedThinkStatus.assistantText.length > 0,
+      stoppedThinkStatus.assistantText.length > 0 &&
+        stoppedThinkStatus.assistantText.length < expectedReply.length &&
+        expectedReply.startsWith(stoppedThinkStatus.assistantText),
       true,
     );
     check(
@@ -751,7 +758,7 @@ async function main() {
     );
     check("Think admitted work after Stop", afterStopThinkStatus.inferenceStarts, 2);
     check("the post-Stop turn completed once", afterStopThinkStatus.inferenceCompletions, 1);
-    check("the post-Stop turn left no recovery fiber", afterStopThinkStatus.fiberRows, 0);
+    check("the post-Stop turn left no open task", afterStopThinkStatus.openTasks, 0);
 
     await op(popup, "startThink", [
       "recovery",
@@ -761,9 +768,9 @@ async function main() {
       popup,
       "thinkStatus",
       ["recovery"],
-      (status) => status.emittedChunks >= 3 && status.fiberRows > 0,
+      (status) => status.emittedChunks >= 3 && status.openTasks > 0,
     );
-    check("Think persisted a recoverable in-flight fiber", beforeRecovery.fiberRows > 0, true);
+    check("Think persisted a recoverable in-flight task", beforeRecovery.openTasks > 0, true);
     await worker.evaluate(async () => chrome.offscreen.closeDocument());
     await ensureHost(popup);
     const recoveredThinkStatus = await pollOp(
@@ -771,7 +778,7 @@ async function main() {
       "thinkStatus",
       ["recovery"],
       (status) =>
-        status.fiberRows === 0 && status.recoveryCount === 1 && status.inferenceCompletions === 1,
+        status.openTasks === 0 && status.recoveryCount === 1 && status.inferenceCompletions === 1,
     );
     check(
       "Think invoked recovery once after Worker teardown",
@@ -798,8 +805,7 @@ async function main() {
     check(
       "recovery retained the exact durable prefix and complete continuation",
       recoveredThinkStatus.assistantText,
-      recoveredThinkStatus.recoveryPartial +
-        Array.from({ length: 12 }, (_, index) => `chunk${index + 1} `).join(""),
+      recoveredThinkStatus.recoveryPartial + expectedReply,
     );
 
     const finalStatus = await op(popup, "status");

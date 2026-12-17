@@ -1,5 +1,4 @@
 import { RpcTarget } from "cloudflare:workers";
-import type { FiberContext } from "agents";
 import { TextSegmentJoiner } from "agents/chat";
 import type { UIMessage } from "ai";
 import type {
@@ -7,10 +6,8 @@ import type {
   ChatStartEvent,
   StreamCallback
 } from "../think";
-import type { MessengerEvent } from "./events";
+import type { MessengerEvent, MessengerMessage } from "./events";
 import { toMessengerUserMessage } from "./events";
-
-export const MESSENGER_REPLY_FIBER_NAME = "think:messenger-reply";
 
 export const EMPTY_MESSENGER_RESPONSE =
   "I couldn't produce a text response. Please try again.";
@@ -40,7 +37,6 @@ export class TextStreamCallback extends RpcTarget implements StreamCallback {
   private readonly visibleSoftLimit?: number;
   private chatRequestId?: string;
   private closed = false;
-  private completed = false;
   private interrupted = false;
   private recoveredReplyDelivered = false;
   private error?: Error;
@@ -76,7 +72,6 @@ export class TextStreamCallback extends RpcTarget implements StreamCallback {
   }
 
   onDone(): void {
-    this.completed = true;
     this.complete();
   }
 
@@ -126,10 +121,6 @@ export class TextStreamCallback extends RpcTarget implements StreamCallback {
 
   hasText(): boolean {
     return this.text.trim().length > 0;
-  }
-
-  wasCompleted(): boolean {
-    return this.completed;
   }
 
   /**
@@ -261,83 +252,31 @@ export type MessengerReplyStage = "accepted" | "streaming" | "completed";
 export type DeliveryKind = "final" | "interim" | "notice" | "command";
 
 /**
- * Explicit delivery lifecycle tag carried on the wire/snapshot. Orthogonal to,
- * and additive on top of, {@link MessengerReplyStage}: recovery still switches
- * on `stage`, while `kind`/`turnEnded` give non-streaming-text surfaces
- * (voice/CLI) an explicit signal instead of inferring from text shape.
+ * A messenger event kept as JSON (a reply's delivery input) holds its
+ * messages' `createdAt` as strings: give them back as `Date`s.
+ *
+ * @internal
  */
-export interface DeliveryTag {
-  stage: MessengerReplyStage;
-  kind: DeliveryKind;
-  turnEnded: boolean;
-}
-
-/** Derive a sensible default tag from a reply stage. */
-export function defaultDeliveryTag(stage: MessengerReplyStage): DeliveryTag {
+export function reviveMessengerEvent(event: MessengerEvent): MessengerEvent {
+  const revive = (message: MessengerMessage): MessengerMessage =>
+    typeof message.createdAt === "string"
+      ? { ...message, createdAt: new Date(message.createdAt) }
+      : message;
   return {
-    stage,
-    kind: stage === "completed" ? "final" : "interim",
-    turnEnded: stage === "completed"
+    ...event,
+    ...(event.message && { message: revive(event.message) }),
+    ...(event.skipped && { skipped: event.skipped.map(revive) })
   };
 }
 
-export interface MessengerReplySnapshot {
-  event: MessengerEvent;
-  stage: MessengerReplyStage;
-  tag?: DeliveryTag;
-  thread?: unknown;
-  type: typeof MESSENGER_REPLY_FIBER_NAME;
-}
-
-export function messengerReplySnapshot(
-  stage: MessengerReplyStage,
-  event: MessengerEvent,
-  thread?: unknown,
-  tag?: DeliveryTag
-): MessengerReplySnapshot {
-  return {
-    event,
-    stage,
-    tag: tag ?? defaultDeliveryTag(stage),
-    thread,
-    type: MESSENGER_REPLY_FIBER_NAME
-  };
-}
-
-export function parseMessengerReplySnapshot(
-  snapshot: unknown
-): MessengerReplySnapshot | null {
-  if (snapshot === null || typeof snapshot !== "object") {
-    return null;
-  }
-
-  const candidate = snapshot as Partial<MessengerReplySnapshot>;
-  if (
-    candidate.type !== MESSENGER_REPLY_FIBER_NAME ||
-    (candidate.stage !== "accepted" &&
-      candidate.stage !== "streaming" &&
-      candidate.stage !== "completed") ||
-    candidate.event === undefined
-  ) {
-    return null;
-  }
-
-  return {
-    event: candidate.event,
-    stage: candidate.stage,
-    tag: candidate.tag ?? defaultDeliveryTag(candidate.stage),
-    thread: candidate.thread,
-    type: MESSENGER_REPLY_FIBER_NAME
-  };
-}
-
+/** What a reply cut off at `stage` does on its next attempt. */
 export function messengerReplyRecoveryMode(
-  snapshot: MessengerReplySnapshot
+  stage: MessengerReplyStage
 ): "answer" | "apologize" | null {
-  if (snapshot.stage === "accepted") {
+  if (stage === "accepted") {
     return "answer";
   }
-  if (snapshot.stage === "streaming") {
+  if (stage === "streaming") {
     return "apologize";
   }
   return null;
@@ -364,64 +303,28 @@ export interface MessengerDeliveryTarget {
     requestId: string,
     reason?: string
   ): boolean | void | Promise<boolean | void>;
-  chatWithMessengerDelivery(
+  chat(
+    userMessage: string | UIMessage,
+    callback: StreamCallback
+  ): Promise<void>;
+  chatWithMessengerContext?(
     userMessage: string | UIMessage,
     callback: StreamCallback,
-    context: MessengerEvent,
-    surface: MessengerDeliverySurface
+    context: MessengerEvent
   ): Promise<void>;
+  /**
+   * Bind the live delivery surface for the duration of the model turn so the
+   * target can reach it from `deliverNotice` while a messenger turn is active.
+   * Returns a restore function (save/restore, so nested turns are safe).
+   */
+  bindActiveDeliverySurface?(surface: MessengerDeliverySurface): () => void;
 }
 
-/**
- * A file to upload alongside a reply. Structurally the chat SDK's `FileUpload`,
- * restated here so this module keeps depending only on the delivery surface's
- * shape rather than on a chat-sdk import.
- */
-export interface MessengerDeliveryFile {
-  data: ArrayBuffer | Blob;
-  filename: string;
-  mimeType?: string;
-}
-
-export interface MessengerDeliveryPostable {
-  files?: MessengerDeliveryFile[];
-  markdown: string;
-}
-
-/**
- * The postable subset a delivery surface accepts. Every implementation is a
- * chat-sdk `Thread`, whose `post()` already takes files on each of its postable
- * shapes and hands them to the adapter's own uploader — so a host with a file
- * to deliver posts it here rather than reaching for a provider's REST API.
- * Streams stay text-only: no adapter attaches files to a streamed message.
- */
 export interface MessengerDeliverySurface {
   post(
-    message: string | MessengerDeliveryPostable | AsyncIterable<string>
+    message: string | { markdown: string } | AsyncIterable<string>
   ): Promise<unknown>;
   startTyping?(status?: string): Promise<void>;
-}
-
-/**
- * The delivery surface as seen by a conversation agent across the RPC boundary.
- *
- * A host with files to deliver can keep the bytes on the side that owns the
- * surface — `onReplyComplete` receives the live one — instead of copying an
- * attachment through the Agent RPC proxy before the adapter uploads it.
- */
-class MessengerDeliverySurfaceTarget
-  extends RpcTarget
-  implements MessengerDeliverySurface
-{
-  constructor(private readonly surface: MessengerDeliverySurface) {
-    super();
-  }
-
-  post(
-    message: string | MessengerDeliveryPostable | AsyncIterable<string>
-  ): Promise<unknown> {
-    return this.surface.post(message);
-  }
 }
 
 export interface MessengerDeliveryPolicy {
@@ -432,27 +335,6 @@ export interface MessengerDeliveryPolicy {
     error: unknown,
     callback: TextStreamCallback
   ): boolean;
-  /**
-   * Fires after a completed reply has been posted, with the full reply text,
-   * the event that produced it, and the surface it was posted to, so a host can
-   * act on the finished message from a place that can await and can address the
-   * originating thread (resolving workspace file links into provider
-   * attachments, for example). It also fires with empty text on the
-   * empty-response fallback.
-   *
-   * The surface is the live delivery surface, not the serializable event: a host
-   * follows up through the same adapter that just delivered the reply, with no
-   * provider REST client, credential, or thread-id decoding of its own.
-   *
-   * A throw never reaches the user: the reply is already posted, so the catch
-   * below reports through `isExpectedDeliveryCompletion` and still completes the
-   * turn. A host that needs its own failure to be visible must say so itself.
-   */
-  onReplyComplete?(
-    text: string,
-    event: MessengerEvent,
-    surface: MessengerDeliverySurface
-  ): Promise<void> | void;
   splitText?(text: string): string[];
   /**
    * How often, in milliseconds, the typing indicator is re-sent until the
@@ -481,12 +363,16 @@ async function settleTyping(pending: Promise<void> | undefined) {
 }
 
 export interface DeliverMessengerReplyOptions {
-  checkpoint?: (snapshot: MessengerReplySnapshot) => Promise<void> | void;
   event: MessengerEvent;
-  fiber?: FiberContext;
+  /**
+   * Records how far the reply got, for the attempt after a reset:
+   * `"streaming"` once text is visible, `"completed"` once nothing more
+   * should be posted for it.
+   */
+  onStage?: (stage: "streaming" | "completed") => Promise<void> | void;
   policy?: MessengerDeliveryPolicy;
+  /** The event in its JSON form, handed to `chatWithMessengerContext`. */
   snapshotEvent?: MessengerEvent;
-  snapshotThread?: unknown;
   surface: MessengerDeliverySurface;
   target: MessengerDeliveryTarget;
   userMessage?: UIMessage;
@@ -503,22 +389,12 @@ export async function deliverMessengerReply(
     options.policy?.interruptedResponseText ?? INTERRUPTED_MESSENGER_RESPONSE;
   let completedModelTurn = false;
   const snapshotEvent = options.snapshotEvent ?? options.event;
-  const checkpoint =
-    options.checkpoint ??
-    ((snapshot: MessengerReplySnapshot) => {
-      options.fiber?.stash(snapshot);
-    });
+  const onStage = options.onStage ?? (() => undefined);
 
   const callback = new TextStreamCallback({
     emptyText: emptyResponseText,
     onVisibleStart: async () => {
-      await checkpoint(
-        messengerReplySnapshot(
-          "streaming",
-          snapshotEvent,
-          options.snapshotThread
-        )
-      );
+      await onStage("streaming");
     },
     visibleSoftLimit: options.policy?.visibleSoftLimit
   });
@@ -582,12 +458,22 @@ export async function deliverMessengerReply(
     await settleTyping(sendTyping());
     const userMessage =
       options.userMessage ?? toMessengerUserMessage(options.event);
-    await options.target.chatWithMessengerDelivery(
-      userMessage,
-      callback,
-      snapshotEvent,
-      new MessengerDeliverySurfaceTarget(options.surface)
+    const restoreSurface = options.target.bindActiveDeliverySurface?.(
+      options.surface
     );
+    try {
+      if (options.target.chatWithMessengerContext) {
+        await options.target.chatWithMessengerContext(
+          userMessage,
+          callback,
+          snapshotEvent
+        );
+      } else {
+        await options.target.chat(userMessage, callback);
+      }
+    } finally {
+      restoreSurface?.();
+    }
     if (callback.wasInterrupted()) {
       // The model turn was interrupted and routed into bounded recovery; the
       // recovered answer is produced later by a scheduled continuation. Do NOT
@@ -601,14 +487,8 @@ export async function deliverMessengerReply(
         () => true
       );
       // Checkpoint before the post: a reset after it must not let recovery
-      // (which apologizes for a `streaming` snapshot) post a second apology.
-      await checkpoint(
-        messengerReplySnapshot(
-          "completed",
-          snapshotEvent,
-          options.snapshotThread
-        )
-      );
+      // (which apologizes for a reply cut off while streaming) post a second apology.
+      await onStage("completed");
       if (callback.targetDeliversRecoveredReply()) {
         // The target subtracts every streamed character from the recovered
         // reply, including any past `visibleSoftLimit` or in a rejected
@@ -632,42 +512,22 @@ export async function deliverMessengerReply(
       []) {
       await options.surface.post(chunk);
     }
-    // Checkpoint before the hook, not after: the hook does host I/O that can
-    // take seconds, and a fiber left at "streaming" for that long recovers as
-    // an apology posted underneath a reply the user can already read.
-    await checkpoint(
-      messengerReplySnapshot("completed", snapshotEvent, options.snapshotThread)
-    );
-    await options.policy?.onReplyComplete?.(
-      callback.textSoFar(),
-      snapshotEvent,
-      options.surface
-    );
+    await onStage("completed");
   } catch (error) {
     callback.fail(error);
     await post.catch(() => undefined);
-    const expectedDeliveryCompletion =
-      options.policy?.isExpectedDeliveryCompletion?.(error, callback) ?? false;
     const failureMode = messengerReplyFailureMode(
       callback.hasText(),
       completedModelTurn,
-      expectedDeliveryCompletion || callback.wasCompleted()
+      options.policy?.isExpectedDeliveryCompletion?.(error, callback)
     );
 
     if (failureMode === null) {
-      await checkpoint(
-        messengerReplySnapshot(
-          "completed",
-          snapshotEvent,
-          options.snapshotThread
-        )
-      );
+      await onStage("completed");
       return;
     }
 
-    await checkpoint(
-      messengerReplySnapshot("completed", snapshotEvent, options.snapshotThread)
-    );
+    await onStage("completed");
     if (failureMode === "apologize") {
       await options.surface
         .post(interruptedResponseText)

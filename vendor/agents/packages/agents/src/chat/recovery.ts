@@ -19,8 +19,6 @@ export type ChatFiberSnapshot<Kind extends string = string> = {
   version: 1;
   requestId: string;
   recoveryRootRequestId?: string;
-  /** Admission epoch; an explicit Stop invalidates older recovery work. */
-  stopEpoch?: number;
   continuation: boolean;
   latestMessageId?: string;
   latestMessageRole?: string;
@@ -30,13 +28,17 @@ export type ChatFiberSnapshot<Kind extends string = string> = {
   lastClientTools?: ClientToolSchema[];
   /** User message ids the turn's request originated from, if any. */
   originMessageIds?: string[];
+  /**
+   * For a regeneration that branches beside the reply it replaces (`Think`):
+   * the question the new branch answers.
+   */
+  branchParentId?: string;
 };
 
 export function createChatFiberSnapshot<Kind extends string>({
   kind,
   requestId,
   recoveryRootRequestId,
-  stopEpoch,
   continuation,
   messages,
   lastBody,
@@ -46,7 +48,6 @@ export function createChatFiberSnapshot<Kind extends string>({
   kind: Kind;
   requestId: string;
   recoveryRootRequestId?: string;
-  stopEpoch?: number;
   continuation: boolean;
   messages: ReadonlyArray<SnapshotMessage>;
   lastBody?: Record<string, unknown>;
@@ -69,7 +70,6 @@ export function createChatFiberSnapshot<Kind extends string>({
     version: 1,
     requestId,
     recoveryRootRequestId,
-    ...(stopEpoch !== undefined ? { stopEpoch } : {}),
     continuation,
     latestMessageId: latestMessage?.id,
     latestMessageRole: latestMessage?.role,
@@ -103,7 +103,12 @@ export function unwrapChatFiberSnapshot<Kind extends string>(
 
   const envelope = value as Record<string, unknown>;
   const snapshot = envelope[key];
-  if (typeof snapshot !== "object" || snapshot === null) {
+  // An envelope that kept the app's data but no snapshot (it could not be
+  // kept).
+  if (snapshot === null) {
+    return { snapshot: null, user: envelope.user ?? null };
+  }
+  if (typeof snapshot !== "object") {
     return { snapshot: null, user: value };
   }
   const candidate = snapshot as Record<string, unknown>;

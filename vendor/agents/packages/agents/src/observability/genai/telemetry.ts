@@ -1,4 +1,6 @@
 import { TraceAttribute } from "./attributes";
+import { normalizeProviderName, spanName } from "./names";
+export { normalizeProviderName, spanName } from "./names";
 import type { TraceAttributes } from "../tracing/tracer";
 
 /** Canonical token usage shape used by model adapters. */
@@ -43,70 +45,6 @@ export type SpanSpec = {
   readonly attributes: TraceAttributes;
   readonly name: string;
 };
-
-/**
- * Builds a semconv-formula span name (`"{operation} {target}"`), falling back
- * to the bare operation when the target is unavailable or the combined name
- * exceeds the Workers Observability 64 UTF-8-byte budget. The full target
- * remains available as an attribute; the stable query key is always
- * `gen_ai.operation.name`, never the span name.
- */
-function spanName(operation: string, target: string | undefined): string {
-  if (!target) {
-    return operation;
-  }
-
-  const name = `${operation} ${target}`;
-  return new TextEncoder().encode(name).length <= 64 ? name : operation;
-}
-
-/**
- * Normalizes an AI SDK provider identifier to the semconv
- * `gen_ai.provider.name` enum where a member exists: sub-provider suffixes
- * are stripped (`anthropic.messages` → `anthropic`) and known aliases mapped.
- * Unknown providers pass through verbatim (semconv sanctions custom values).
- */
-function normalizeProviderName(
-  provider: string | undefined
-): string | undefined {
-  if (provider === undefined) {
-    return undefined;
-  }
-
-  const lower = provider.toLowerCase();
-  const mappings: ReadonlyArray<readonly [prefix: string, value: string]> = [
-    ["google.vertex", "gcp.vertex_ai"],
-    ["google.generative-ai", "gcp.gemini"],
-    ["google-vertex", "gcp.vertex_ai"],
-    ["amazon-bedrock", "aws.bedrock"],
-    ["azure-openai", "azure.ai.openai"],
-    ["openai.compatible", "openai-compatible"],
-    ["openai-compatible", "openai-compatible"],
-    ["anthropic", "anthropic"],
-    ["openai", "openai"],
-    ["azure", "azure.ai.inference"],
-    ["google", "gcp.gemini"],
-    ["mistral", "mistral_ai"],
-    ["cohere", "cohere"],
-    ["bedrock", "aws.bedrock"],
-    ["groq", "groq"],
-    ["deepseek", "deepseek"],
-    ["perplexity", "perplexity"],
-    ["xai", "x_ai"]
-  ];
-
-  for (const [prefix, value] of mappings) {
-    if (
-      lower === prefix ||
-      lower.startsWith(`${prefix}.`) ||
-      lower.startsWith(`${prefix}-`)
-    ) {
-      return value;
-    }
-  }
-
-  return provider;
-}
 
 /**
  * Reserved telemetry-metadata keys that map to dedicated attributes on the
@@ -283,13 +221,14 @@ function requestAttributes(
 /** Builds the child span for a tool execution. */
 export function toolCallSpan(input: {
   readonly context?: SemanticContext | undefined;
+  readonly operation: string;
   readonly toolCallId?: string | undefined;
   readonly toolName: string;
 }): SpanSpec {
   return {
     attributes: {
       [TraceAttribute.Cloudflare.IntegrationName]: "ai-sdk",
-      [TraceAttribute.Cloudflare.OperationName]: "tool.execute",
+      [TraceAttribute.Cloudflare.OperationName]: input.operation,
       ...semanticContextAttributes(input.context),
       [TraceAttribute.GenAI.OperationName]:
         TraceAttribute.GenAI.OperationNameValueExecuteTool,
@@ -317,6 +256,8 @@ export function toolApprovalSpan(input: {
       [TraceAttribute.Cloudflare.OperationName]: "tool.approval",
       [TraceAttribute.Cloudflare.ToolApprovalState]: input.state,
       ...semanticContextAttributes(input.context),
+      [TraceAttribute.GenAI.OperationName]:
+        TraceAttribute.GenAI.OperationNameValueExecuteTool,
       [TraceAttribute.GenAI.ToolCallID]: input.toolCallId,
       [TraceAttribute.GenAI.ToolName]: input.toolName,
       [TraceAttribute.GenAI.ToolType]: "function"
@@ -337,13 +278,15 @@ export function finishAttributes(input: {
   return {
     [TraceAttribute.Cloudflare.AIGatewayLogID]: input.aiGatewayLogId,
     [TraceAttribute.Cloudflare.ResponseFinishReason]: input.finishReason,
+    [TraceAttribute.GenAI.ResponseFinishReasons]:
+      input.finishReason === undefined ? undefined : [input.finishReason],
     [TraceAttribute.Cloudflare.ToolCount]: input.toolCallCount,
     [TraceAttribute.Cloudflare.UsageTotalTokens]: totalTokens(input.usage),
     [TraceAttribute.GenAI.ResponseID]: input.response?.id,
     [TraceAttribute.GenAI.ResponseModel]: input.response?.model,
     [TraceAttribute.GenAI.ResponseTimeToFirstChunk]:
       input.timeToFirstChunkSeconds,
-    [TraceAttribute.GenAI.UsageCacheWriteInputTokens]:
+    [TraceAttribute.GenAI.UsageCacheCreationInputTokens]:
       input.usage?.cacheCreationInputTokens,
     [TraceAttribute.GenAI.UsageCacheReadInputTokens]:
       input.usage?.cacheReadInputTokens,

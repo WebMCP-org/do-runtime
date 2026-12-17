@@ -23,15 +23,14 @@
  * overlapping resume. Resume calls now share one full-lifetime operation; an
  * eligible reconnect is retried only after that operation settles.
  *
- * Detailed resume cases drive the real chat hook through an `EventTarget`
- * agent. The socket-boundary regression additionally runs real `useAgent`
- * and PartySocket, replacing only the browser WebSocket.
+ * This drives the REAL hook through a fake `EventTarget` agent (no Worker
+ * needed) using exactly the frames a reconnect storm produces.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render as _render, cleanup } from "vitest-browser-react";
 import type { UIMessage } from "ai";
 import { StrictMode } from "react";
-import { _bufferAgentChatReplayFrame, useAgent } from "../react";
+import type { useAgent } from "../react";
 import { useAgentChat } from "../chat/react";
 
 // Async WebSocket-driven updates legitimately land outside act() here; disable
@@ -51,7 +50,6 @@ function createFakeAgent({ name, url }: { name: string; url: string }) {
   const target = new EventTarget();
   const sentMessages: string[] = [];
   const agent = {
-    connectionKey: url,
     _pkurl: url,
     _pk: name,
     _url: null as string | null,
@@ -68,7 +66,7 @@ function createFakeAgent({ name, url }: { name: string; url: string }) {
       url.replace("ws://", "http://").replace("wss://", "https://")
   };
   return {
-    agent: agent as unknown as ReturnType<typeof useAgent<unknown>>,
+    agent: agent as unknown as ReturnType<typeof useAgent>,
     target,
     sentMessages
   };
@@ -90,11 +88,8 @@ function close(target: EventTarget) {
 
 const RESUMING = "cf_agent_stream_resuming";
 const RESUME_NONE = "cf_agent_stream_resume_none";
-const RESUME_ACK = "cf_agent_stream_resume_ack";
 const RESUME_REQUEST = "cf_agent_stream_resume_request";
-const STREAM_PENDING = "cf_agent_stream_pending";
 const CHAT_RESPONSE = "cf_agent_use_chat_response";
-const CHAT_MESSAGES = "cf_agent_chat_messages";
 
 function countType(sentMessages: string[], type: string): number {
   return sentMessages
@@ -128,432 +123,6 @@ function requireChat(chat: AgentChatResult | null): AgentChatResult {
 }
 
 describe("reconnect-driven stream resume", () => {
-  it("rebuilds a hydrated running assistant before the AI SDK snapshots its parts", async () => {
-    const { agent, target, sentMessages } = createFakeAgent({
-      name: "hydrated-replay",
-      url: "ws://localhost:3000/agents/chat/hydrated-replay"
-    });
-    let chat: AgentChatResult | null = null;
-    function TestComponent() {
-      chat = useAgentChat<unknown, UIMessage>({
-        agent,
-        getInitialMessages: null,
-        messages: [
-          {
-            id: "a1",
-            role: "assistant",
-            parts: [
-              { type: "reasoning", text: "Inspecting", state: "done" },
-              {
-                type: "tool-execute",
-                toolCallId: "tool-1",
-                state: "input-available",
-                input: {}
-              }
-            ]
-          }
-        ]
-      });
-      return null;
-    }
-    await render(
-      <StrictMode>
-        <TestComponent />
-      </StrictMode>
-    );
-    await vi.waitFor(() =>
-      expect(countType(sentMessages, RESUME_REQUEST)).toBeGreaterThan(0)
-    );
-    dispatch(target, { type: RESUMING, id: "s1" });
-    // The ACK crosses a socket: the offer and replay arrive in separate tasks.
-    await sleep(20);
-    for (const chunk of [
-      { type: "start", messageId: "a1" },
-      { type: "reasoning-start", id: "r1" },
-      { type: "reasoning-delta", id: "r1", delta: "Inspecting" },
-      { type: "reasoning-end", id: "r1" },
-      {
-        type: "tool-input-available",
-        toolCallId: "tool-1",
-        toolName: "execute",
-        input: {}
-      }
-    ])
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "s1",
-        body: JSON.stringify(chunk),
-        done: false,
-        replay: true
-      });
-    dispatch(target, {
-      type: CHAT_RESPONSE,
-      id: "s1",
-      body: "",
-      done: false,
-      replayComplete: true
-    });
-    await vi.waitFor(() => {
-      expect(requireChat(chat).status).toBe("streaming");
-      expect(requireChat(chat).messages[0].parts).toHaveLength(2);
-    });
-    expect(countType(sentMessages, RESUME_ACK)).toBe(1);
-    dispatch(target, { type: CHAT_RESPONSE, id: "s1", body: "", done: true });
-  });
-
-  it.each([true, false])(
-    "replays a running continuation once after remount (transport resume: %s)",
-    async (resume) => {
-      const { agent, target, sentMessages } = createFakeAgent({
-        name: "continuation-remount",
-        url: "ws://localhost:3000/agents/chat/continuation-remount"
-      });
-      let chat: AgentChatResult | null = null;
-      const baseline: UIMessage[] = [
-        {
-          id: "a1",
-          role: "assistant",
-          parts: [
-            { type: "text", text: "Before continuation", state: "done" },
-            { type: "reasoning", text: "Prior reasoning", state: "done" },
-            {
-              type: "tool-execute",
-              toolCallId: "prior-tool",
-              state: "output-available",
-              input: {},
-              output: "prior result"
-            }
-          ]
-        }
-      ];
-      function Chat({ messages }: { messages: UIMessage[] }) {
-        chat = useAgentChat<unknown, UIMessage>({
-          agent,
-          getInitialMessages: null,
-          messages
-        });
-        return (
-          <div>
-            {chat.messages
-              .flatMap((message) => message.parts)
-              .filter((part) => part.type === "text")
-              .map((part) => part.text)
-              .join("|")}
-          </div>
-        );
-      }
-      const screen = await render(<Chat messages={baseline} />);
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_REQUEST)).toBe(1)
-      );
-      if (!resume)
-        dispatch(target, {
-          type: RESUME_NONE,
-          reason: "idle",
-          probeId: lastFrameOfType(sentMessages, RESUME_REQUEST).probeId
-        });
-      dispatch(target, { type: RESUMING, id: "continuation" });
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_ACK)).toBe(1)
-      );
-      const chunks = [
-        {
-          type: "start",
-          continuationStart: { messageId: "a1", parts: [19, 15, null] }
-        },
-        { type: "reasoning-start", id: "continued-reasoning" },
-        {
-          type: "reasoning-delta",
-          id: "continued-reasoning",
-          delta: "Prior reasoning"
-        },
-        { type: "reasoning-end", id: "continued-reasoning" },
-        {
-          type: "tool-input-available",
-          toolCallId: "continued-tool",
-          toolName: "execute",
-          input: {}
-        },
-        {
-          type: "tool-output-available",
-          toolCallId: "continued-tool",
-          output: "continued result"
-        },
-        { type: "text-start", id: "suffix" },
-        { type: "text-delta", id: "suffix", delta: "Live suffix" }
-      ];
-      const deliver = (replay: boolean) => {
-        for (const chunk of chunks)
-          dispatch(target, {
-            type: CHAT_RESPONSE,
-            id: "continuation",
-            continuation: true,
-            body: JSON.stringify(chunk),
-            done: false,
-            replay
-          });
-        dispatch(target, {
-          type: CHAT_RESPONSE,
-          id: "continuation",
-          continuation: true,
-          body: "",
-          done: false,
-          replayComplete: true
-        });
-      };
-      deliver(true);
-      await expect
-        .element(
-          screen.getByText("Before continuation|Live suffix", { exact: true })
-        )
-        .toBeVisible();
-      // An obsolete replay has no ownership of this active assistant.
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "obsolete",
-        continuation: true,
-        replay: true,
-        done: false,
-        body: JSON.stringify({
-          type: "start",
-          continuationStart: { messageId: "a1", parts: [] }
-        })
-      });
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "obsolete",
-        continuation: true,
-        replay: true,
-        replayComplete: true,
-        done: false,
-        body: ""
-      });
-      const nextDelta = {
-        type: "text-delta",
-        id: "suffix",
-        delta: " still live"
-      };
-      chunks.push(nextDelta);
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "continuation",
-        continuation: true,
-        body: JSON.stringify(nextDelta),
-        done: false
-      });
-      await vi.waitFor(() =>
-        expect(screen.container.textContent).toBe(
-          "Before continuation|Live suffix still live"
-        )
-      );
-      const hydrated = structuredClone(requireChat(chat).messages);
-      await screen.rerender(<></>);
-      await screen.rerender(<Chat messages={hydrated} />);
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_REQUEST)).toBe(2)
-      );
-      if (!resume)
-        dispatch(target, {
-          type: RESUME_NONE,
-          reason: "idle",
-          probeId: lastFrameOfType(sentMessages, RESUME_REQUEST).probeId
-        });
-      dispatch(target, { type: RESUMING, id: "continuation" });
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_ACK)).toBe(2)
-      );
-      deliver(true);
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "continuation",
-        continuation: true,
-        body: JSON.stringify({
-          type: "text-delta",
-          id: "suffix",
-          delta: " after remount"
-        }),
-        done: false
-      });
-      await expect
-        .element(
-          screen.getByText(
-            "Before continuation|Live suffix still live after remount",
-            {
-              exact: true
-            }
-          )
-        )
-        .toBeVisible();
-      expect(requireChat(chat).messages[0].parts).toHaveLength(6);
-      expect(requireChat(chat).messages[0].parts.slice(0, 3)).toEqual(
-        baseline[0].parts
-      );
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "continuation",
-        continuation: true,
-        body: JSON.stringify({ type: "text-end", id: "suffix" }),
-        done: false
-      });
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "continuation",
-        body: "",
-        done: true
-      });
-    }
-  );
-
-  it.each([false, true])(
-    "replays a later continuation after missing the prior canonical snapshot (missed terminal: %s)",
-    async (missedTerminal) => {
-      const { agent, target, sentMessages } = createFakeAgent({
-        name: "split-prefix-reconnect",
-        url: "ws://localhost:3000/agents/chat/split-prefix-reconnect"
-      });
-      let chat: AgentChatResult | null = null;
-      const prefix: UIMessage[] = [
-        {
-          id: "a1",
-          role: "assistant",
-          parts: [{ type: "text", text: "Partial ", state: "streaming" }]
-        }
-      ];
-      function Chat({ messages }: { messages: UIMessage[] }) {
-        chat = useAgentChat<unknown, UIMessage>({
-          agent,
-          getInitialMessages: null,
-          messages
-        });
-        return (
-          <div>
-            {chat.messages
-              .flatMap((message) => message.parts)
-              .filter((part) => part.type === "text")
-              .map((part) => part.text)
-              .join("")}
-          </div>
-        );
-      }
-      const screen = await render(<Chat messages={prefix} />);
-      const offer = async (id: string, count: number) => {
-        await vi.waitFor(() =>
-          expect(countType(sentMessages, RESUME_REQUEST)).toBe(count)
-        );
-        dispatch(target, { type: RESUMING, id });
-        await vi.waitFor(() =>
-          expect(countType(sentMessages, RESUME_ACK)).toBe(count)
-        );
-      };
-      const replay = (id: string, baselineLength: number, text: string) => {
-        for (const chunk of [
-          {
-            type: "start",
-            continuationStart: { messageId: "a1", parts: [baselineLength] }
-          },
-          { type: "text-start", id: "text" },
-          { type: "text-delta", id: "text", delta: text }
-        ])
-          dispatch(target, {
-            type: CHAT_RESPONSE,
-            id,
-            continuation: true,
-            replay: true,
-            body: JSON.stringify(chunk),
-            done: false
-          });
-        dispatch(target, {
-          type: CHAT_RESPONSE,
-          id,
-          continuation: true,
-          body: "",
-          done: false,
-          replayComplete: true
-        });
-      };
-      if (missedTerminal) {
-        await vi.waitFor(() =>
-          expect(countType(sentMessages, RESUME_REQUEST)).toBe(1)
-        );
-        dispatch(target, { type: RESUME_NONE, reason: "idle" });
-        await vi.waitFor(() => expect(requireChat(chat).status).toBe("ready"));
-      }
-      await offer("first", 1);
-      replay("first", 8, "answer");
-      await vi.waitFor(() =>
-        expect(screen.container.textContent).toBe("Partial answer")
-      );
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "first",
-        continuation: true,
-        body: JSON.stringify({ type: "text-end", id: "text" }),
-        done: false
-      });
-      if (!missedTerminal) {
-        dispatch(target, {
-          type: CHAT_RESPONSE,
-          id: "first",
-          body: "",
-          done: true
-        });
-        await vi.waitFor(() => expect(requireChat(chat).status).toBe("ready"));
-      }
-      expect(requireChat(chat).messages[0].parts).toHaveLength(2);
-      // AIChat persists one merged text part, but this socket disconnects before
-      // its terminal transcript snapshot. A second continuation starts offline.
-      close(target);
-      open(target);
-      // AIChat refreshes its canonical transcript on the replacement socket
-      // before offering the active continuation. It also includes content this
-      // client missed entirely while disconnected.
-      dispatch(target, {
-        type: CHAT_MESSAGES,
-        messages: [
-          {
-            id: "a1",
-            role: "assistant",
-            parts: [
-              { type: "text", text: "Partial answer offline", state: "done" }
-            ]
-          }
-        ]
-      });
-      await offer("second", 2);
-      replay("second", 22, " follow-up");
-      await vi.waitFor(() =>
-        expect(screen.container.textContent).toBe(
-          "Partial answer offline follow-up"
-        )
-      );
-      // Reopening the conversation during that second continuation hydrates the
-      // repaired prefix plus the new live suffix, which replay must replace.
-      const hydrated = structuredClone(requireChat(chat).messages);
-      await screen.rerender(<></>);
-      await screen.rerender(<Chat messages={hydrated} />);
-      await offer("second", 3);
-      replay("second", 22, " follow-up");
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "second",
-        continuation: true,
-        body: JSON.stringify({ type: "text-delta", id: "text", delta: " end" }),
-        done: false
-      });
-      await vi.waitFor(() =>
-        expect(screen.container.textContent).toBe(
-          "Partial answer offline follow-up end"
-        )
-      );
-      dispatch(target, {
-        type: CHAT_RESPONSE,
-        id: "second",
-        body: "",
-        done: true
-      });
-    }
-  );
-
   let errorSpy: ReturnType<typeof vi.spyOn>;
   let warnSpy: ReturnType<typeof vi.spyOn>;
 
@@ -568,462 +137,42 @@ describe("reconnect-driven stream resume", () => {
     cleanup();
   });
 
-  it("buffers socket messages across chat remounts and clears them on address changes", async () => {
-    const sockets: TestWebSocket[] = [];
-
-    // Keep PartySocket, useAgent's onMessage, and useAgentChat real. Only the
-    // browser WebSocket is replaced; no replay helper participates in this test.
-    class TestWebSocket extends EventTarget {
-      readyState: number = WebSocket.CONNECTING;
-      binaryType: BinaryType = "blob";
-      bufferedAmount = 0;
-      readonly protocol = "";
-      readonly extensions = "";
-
-      constructor(readonly url: string) {
-        super();
-        sockets.push(this);
-        queueMicrotask(() => {
-          if (this.readyState !== WebSocket.CONNECTING) return;
-          this.readyState = WebSocket.OPEN;
-          this.dispatchEvent(new Event("open"));
-        });
-      }
-
-      send() {}
-
-      close(code = 1000, reason = "") {
-        this.readyState = WebSocket.CLOSED;
-        this.dispatchEvent(new CloseEvent("close", { code, reason }));
-      }
-    }
-
-    function Chat({ agent }: { agent: ReturnType<typeof useAgent<unknown>> }) {
-      const chat = useAgentChat<unknown, UIMessage>({
-        agent,
-        getInitialMessages: null,
-        messages: [],
-        resume: false
-      });
-      return (
-        <div data-testid="messages">
-          {chat.messages.flatMap((message) =>
-            message.parts.map((part) => (part.type === "text" ? part.text : ""))
-          )}
-        </div>
-      );
-    }
-
-    function TestComponent({
-      name,
-      showChat,
-      explicitHost = false
-    }: {
-      name: string;
-      showChat: boolean;
-      explicitHost?: boolean;
-    }) {
-      const agent = useAgent({
-        agent: "Chat",
-        name,
-        host: explicitHost ? window.location.host : undefined,
-        protocol: "ws",
-        WebSocket: TestWebSocket
-      });
-      return showChat ? <Chat agent={agent} /> : null;
-    }
-
-    function snapshot(socket: TestWebSocket, text: string) {
-      const message: UIMessage = {
-        id: text,
-        role: "assistant",
-        parts: [{ type: "text", text }]
-      };
-      dispatch(socket, { type: CHAT_MESSAGES, messages: [message] });
-    }
-
-    const screen = await render(<TestComponent name="alpha" showChat />);
-    await vi.waitFor(() => {
-      expect(sockets).toHaveLength(1);
-      expect(sockets[0].readyState).toBe(WebSocket.OPEN);
+  it("shows an accepted pre-stream turn as busy and lets Stop cancel it (#2741)", async () => {
+    const { agent, target, sentMessages } = createFakeAgent({
+      name: "pending-resume",
+      url: "ws://localhost:3000/agents/chat/pending-resume?_pk=abc"
     });
-    const visibleMessages = () =>
-      screen.container.querySelector('[data-testid="messages"]')?.textContent;
-
-    snapshot(sockets[0], "delivered live");
-    await vi.waitFor(() => expect(visibleMessages()).toBe("delivered live"));
-    await screen.rerender(<TestComponent name="alpha" showChat={false} />);
-    await screen.rerender(<TestComponent name="alpha" showChat />);
-    // A frame already delivered to the subscribed chat must not be replayed.
-    expect(visibleMessages()).toBe("");
-
-    await screen.rerender(<TestComponent name="alpha" showChat={false} />);
-    snapshot(sockets[0], "received while chat was closed");
-    await screen.rerender(<TestComponent name="alpha" showChat />);
-    await vi.waitFor(() =>
-      expect(visibleMessages()).toBe("received while chat was closed")
-    );
-
-    await screen.rerender(<TestComponent name="alpha" showChat={false} />);
-    snapshot(sockets[0], "queued for the old address");
-    await screen.rerender(<TestComponent name="beta" showChat={false} />);
-    await vi.waitFor(() => {
-      expect(sockets).toHaveLength(2);
-      expect(sockets[1].readyState).toBe(WebSocket.OPEN);
-    });
-    await screen.rerender(<TestComponent name="beta" showChat />);
-    expect(visibleMessages()).toBe("");
-
-    snapshot(sockets[1], "new address delivered live");
-    await vi.waitFor(() =>
-      expect(visibleMessages()).toBe("new address delivered live")
-    );
-    await screen.rerender(<TestComponent name="beta" showChat={false} />);
-    snapshot(sockets[1], "new address buffered");
-    await screen.rerender(<TestComponent name="beta" showChat />);
-    await vi.waitFor(() =>
-      expect(visibleMessages()).toBe("new address buffered")
-    );
-
-    // Resolving the default host into an explicit option resets useAgent's
-    // address key, but PartySocket normalizes both hosts to the same address
-    // and retains its socket. The mounted chat still owns its subscription.
-    await screen.rerender(<TestComponent name="beta" showChat explicitHost />);
-    expect(sockets).toHaveLength(2);
-    snapshot(sockets[1], "delivered after host resolution");
-    await vi.waitFor(() =>
-      expect(visibleMessages()).toBe("delivered after host resolution")
-    );
-    await screen.rerender(
-      <TestComponent name="beta" showChat={false} explicitHost />
-    );
-    await screen.rerender(<TestComponent name="beta" showChat explicitHost />);
-    expect(visibleMessages()).toBe("");
-  });
-
-  it("drains an active-stream offer that arrived before the chat hook subscribed", async () => {
-    const { agent, sentMessages } = createFakeAgent({
-      name: "early-offer",
-      url: "ws://localhost:3000/agents/chat/early-offer?_pk=abc"
-    });
-    _bufferAgentChatReplayFrame(
-      agent,
-      JSON.stringify({ type: RESUMING, id: "early-stream" })
-    );
-
+    let chatInstance: AgentChatResult | null = null;
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
-        messages: [
-          {
-            id: "live",
-            role: "assistant",
-            parts: [{ type: "text", text: "live" }]
-          }
-        ] as UIMessage[]
+        resume: true
       });
-      return (
-        <div>
-          <div data-testid="streaming">{String(chat.isServerStreaming)}</div>
-          <div data-testid="messages">
-            {chat.messages.map((message) => message.id).join(",")}
-          </div>
-        </div>
-      );
+      chatInstance = chat;
+      return <div data-testid="busy">{String(chat.isServerStreaming)}</div>;
     }
-
     const { container } = await render(<TestComponent />);
     await vi.waitFor(() => {
-      expect(countType(sentMessages, RESUME_ACK)).toBe(1);
-      expect(
-        container.querySelector('[data-testid="streaming"]')?.textContent
-      ).toBe("true");
-      expect(
-        container.querySelector('[data-testid="messages"]')?.textContent
-      ).toBe("live");
-    });
-  });
-
-  it("drains chat frames received while the chat hook is temporarily unmounted", async () => {
-    const { agent, target, sentMessages } = createFakeAgent({
-      name: "remounted-chat",
-      url: "ws://localhost:3000/agents/chat/remounted-chat?_pk=abc"
-    });
-    const userMessage: UIMessage = {
-      id: "user",
-      role: "user",
-      parts: [{ type: "text", text: "delegate work" }]
-    };
-    const assistantMessage: UIMessage = {
-      id: "assistant",
-      role: "assistant",
-      parts: [{ type: "text", text: "delegation aborted" }]
-    };
-    _bufferAgentChatReplayFrame(
-      agent,
-      JSON.stringify({ type: CHAT_MESSAGES, messages: [userMessage] })
-    );
-
-    function Chat() {
-      const chat = useAgentChat<unknown, UIMessage>({
-        agent,
-        getInitialMessages: null,
-        messages: [userMessage]
-      });
-      return (
-        <div data-testid="messages">
-          {chat.messages.map((message) => message.id).join(",")}
-        </div>
-      );
-    }
-
-    function TestComponent({ showChat }: { showChat: boolean }) {
-      return showChat ? <Chat /> : null;
-    }
-
-    const screen = await render(<TestComponent showChat />);
-    await vi.waitFor(() => {
       expect(countType(sentMessages, RESUME_REQUEST)).toBe(1);
-      expect(
-        screen.container.querySelector('[data-testid="messages"]')?.textContent
-      ).toBe("user");
     });
-    dispatch(target, { type: RESUME_NONE, reason: "idle" });
-
-    screen.rerender(<TestComponent showChat={false} />);
-    await sleep(0);
-    _bufferAgentChatReplayFrame(
-      agent,
-      JSON.stringify({
-        type: CHAT_MESSAGES,
-        messages: [userMessage, assistantMessage]
-      })
-    );
-    screen.rerender(<TestComponent showChat />);
-
+    dispatch(target, { type: "cf_agent_stream_pending", id: "queued-turn" });
     await vi.waitFor(() => {
-      expect(
-        screen.container.querySelector('[data-testid="messages"]')?.textContent
-      ).toBe("user,assistant");
+      expect(container.querySelector('[data-testid="busy"]')?.textContent).toBe(
+        "true"
+      );
     });
+    await requireChat(chatInstance).stop();
+    expect(
+      lastFrameOfType(sentMessages, "cf_agent_chat_request_cancel").id
+    ).toBe("queued-turn");
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="busy"]')?.textContent).toBe(
+        "false"
+      );
+    });
+    expect(requireChat(chatInstance).status).toBe("ready");
   });
-
-  it.each(["snapshot", "idle", "stale-snapshot", "active"] as const)(
-    "reconciles an overflowing remount buffer when the server is %s",
-    async (ending) => {
-      const { agent, target, sentMessages } = createFakeAgent({
-        name: `overflow-${ending}`,
-        url: `ws://localhost:3000/agents/chat/overflow-${ending}`
-      });
-      const user: UIMessage = {
-        id: "user",
-        role: "user",
-        parts: [{ type: "text", text: "work" }]
-      };
-      const answer = "a".repeat(5000);
-      const assistant: UIMessage = {
-        id: "assistant",
-        role: "assistant",
-        parts: [{ type: "text", text: answer }]
-      };
-      const buffer = (frame: Record<string, unknown>) =>
-        _bufferAgentChatReplayFrame(agent, JSON.stringify(frame));
-      const chunk = (body: Record<string, unknown>, done = false) => ({
-        type: CHAT_RESPONSE,
-        id: "stream",
-        body: JSON.stringify(body),
-        done
-      });
-      function Chat({ messages }: { messages: UIMessage[] }) {
-        const chat = useAgentChat<unknown, UIMessage>({
-          agent,
-          getInitialMessages: null,
-          messages
-        });
-        return (
-          <div>
-            <div data-testid="answer">
-              {chat.messages
-                .filter((message) => message.role === "assistant")
-                .flatMap((message) => message.parts)
-                .filter((part) => part.type === "text")
-                .map((part) => part.text)
-                .join("")}
-            </div>
-            <div data-testid="streaming">{String(chat.isStreaming)}</div>
-          </div>
-        );
-      }
-      buffer({ type: CHAT_MESSAGES, messages: [user] });
-      const screen = await render(<Chat messages={[user]} />);
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_REQUEST)).toBe(1)
-      );
-      dispatch(target, {
-        type: RESUME_NONE,
-        reason: "idle",
-        probeId: lastFrameOfType(sentMessages, RESUME_REQUEST).probeId
-      });
-      await screen.rerender(<></>);
-      buffer({ type: CHAT_MESSAGES, messages: [user] });
-      buffer(chunk({ type: "start", messageId: assistant.id }));
-      buffer(chunk({ type: "text-start", id: "text" }));
-      for (const delta of answer)
-        buffer(chunk({ type: "text-delta", id: "text", delta }));
-      if (ending === "stale-snapshot")
-        buffer({ type: CHAT_MESSAGES, messages: [user] });
-      if (ending !== "active") {
-        buffer(chunk({ type: "text-end", id: "text" }));
-        buffer(chunk({ type: "finish" }, true));
-      }
-      if (ending === "snapshot")
-        buffer({ type: CHAT_MESSAGES, messages: [user, assistant] });
-
-      // Rook hydrates persisted SQL messages before mounting chat again.
-      // An active stream may not have persisted an assistant at all yet.
-      await screen.rerender(
-        <Chat messages={ending === "active" ? [user] : [user, assistant]} />
-      );
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_REQUEST)).toBe(2)
-      );
-      expect(
-        screen.container.querySelector('[data-testid="answer"]')?.textContent
-      ).toBe(ending === "active" ? "" : answer);
-      const probeId = lastFrameOfType(sentMessages, RESUME_REQUEST).probeId;
-      if (ending === "active") {
-        dispatch(target, { type: RESUMING, id: "stream", probeId });
-        await vi.waitFor(() =>
-          expect(countType(sentMessages, RESUME_ACK)).toBe(1)
-        );
-        // The existing resume protocol replays the entire stream, then tails
-        // live deltas. No retained suffix can create a second partial answer.
-        for (const body of [
-          { type: "start", messageId: assistant.id },
-          { type: "text-start", id: "text" },
-          { type: "text-delta", id: "text", delta: answer },
-          { type: "text-end", id: "text" },
-          { type: "finish" }
-        ])
-          dispatch(target, {
-            ...chunk(body, body.type === "finish"),
-            replay: true
-          });
-      } else {
-        dispatch(target, { type: RESUME_NONE, reason: "idle", probeId });
-      }
-      await vi.waitFor(() => {
-        expect(
-          screen.container.querySelector('[data-testid="answer"]')?.textContent
-        ).toBe(answer);
-        expect(
-          screen.container.querySelector('[data-testid="streaming"]')
-            ?.textContent
-        ).toBe("false");
-      });
-    }
-  );
-
-  it.each([4, 5000])(
-    "preserves completed tool state after %i buffered stream deltas",
-    async (deltaCount) => {
-      const { agent, target, sentMessages } = createFakeAgent({
-        name: `tool-update-${deltaCount}`,
-        url: `ws://localhost:3000/agents/chat/tool-update-${deltaCount}`
-      });
-      const pending: UIMessage = {
-        id: "assistant",
-        role: "assistant",
-        parts: [
-          {
-            type: "dynamic-tool",
-            toolName: "search",
-            toolCallId: "search-1",
-            state: "input-available",
-            input: { query: "rook" }
-          }
-        ]
-      };
-      const completed: UIMessage = {
-        ...pending,
-        parts: [
-          {
-            type: "dynamic-tool",
-            toolName: "search",
-            toolCallId: "search-1",
-            state: "output-available",
-            input: { query: "rook" },
-            output: "found"
-          }
-        ]
-      };
-      function Chat({ messages }: { messages: UIMessage[] }) {
-        const chat = useAgentChat<unknown, UIMessage>({
-          agent,
-          getInitialMessages: null,
-          messages
-        });
-        return (
-          <div data-testid="tool-state">
-            {chat.messages
-              .flatMap((message) => message.parts)
-              .filter((part) => part.type === "dynamic-tool")
-              .map((part) =>
-                part.state === "output-available"
-                  ? `${part.state}:${String(part.output)}`
-                  : part.state
-              )
-              .join(",")}
-          </div>
-        );
-      }
-      const screen = await render(<Chat messages={[]} />);
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_REQUEST)).toBe(1)
-      );
-      dispatch(target, {
-        type: RESUME_NONE,
-        reason: "idle",
-        probeId: lastFrameOfType(sentMessages, RESUME_REQUEST).probeId
-      });
-      await screen.rerender(<></>);
-      const buffer = (frame: Record<string, unknown>) =>
-        _bufferAgentChatReplayFrame(agent, JSON.stringify(frame));
-      const chunk = (body: Record<string, unknown>, done = false) =>
-        buffer({
-          type: CHAT_RESPONSE,
-          id: "stream",
-          body: JSON.stringify(body),
-          done
-        });
-      chunk({ type: "start", messageId: pending.id });
-      chunk({ type: "text-start", id: "text" });
-      for (let i = 0; i < deltaCount; i++)
-        chunk({ type: "text-delta", id: "text", delta: "a" });
-      chunk({ type: "text-end", id: "text" });
-      chunk({ type: "finish" }, true);
-      buffer({ type: CHAT_MESSAGES, messages: [pending] });
-      // Think persists a resolved tool result and broadcasts MESSAGE_UPDATED
-      // alone; there need not be another full transcript snapshot afterward.
-      buffer({ type: "cf_agent_message_updated", message: completed });
-      await screen.rerender(<Chat messages={[completed]} />);
-      await vi.waitFor(() =>
-        expect(countType(sentMessages, RESUME_REQUEST)).toBe(2)
-      );
-      dispatch(target, {
-        type: RESUME_NONE,
-        reason: "idle",
-        probeId: lastFrameOfType(sentMessages, RESUME_REQUEST).probeId
-      });
-      await vi.waitFor(() =>
-        expect(
-          screen.container.querySelector('[data-testid="tool-state"]')
-            ?.textContent
-        ).toBe("output-available:found")
-      );
-    }
-  );
 
   it.each([
     { label: "with done", done: true },
@@ -1037,7 +186,7 @@ describe("reconnect-driven stream resume", () => {
       });
 
       function TestComponent() {
-        const chat = useAgentChat<unknown, UIMessage>({
+        const chat = useAgentChat({
           agent,
           getInitialMessages: null,
           messages: [] as UIMessage[]
@@ -1092,7 +241,7 @@ describe("reconnect-driven stream resume", () => {
     });
 
     function TestComponent() {
-      useAgentChat<unknown, UIMessage>({
+      useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]
@@ -1160,7 +309,7 @@ describe("reconnect-driven stream resume", () => {
     });
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[],
@@ -1310,7 +459,7 @@ describe("reconnect-driven stream resume", () => {
     });
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]
@@ -1372,7 +521,7 @@ describe("reconnect-driven stream resume", () => {
     });
 
     function TestComponent() {
-      useAgentChat<unknown, UIMessage>({
+      useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]
@@ -1404,7 +553,7 @@ describe("reconnect-driven stream resume", () => {
     let chatInstance: ReturnType<typeof useAgentChat> | null = null;
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]
@@ -1426,77 +575,12 @@ describe("reconnect-driven stream resume", () => {
       ).toMatch(/submitted|streaming/);
     });
 
-    const request = lastFrameOfType(sentMessages, "cf_agent_use_chat_request");
-    dispatch(target, {
-      type: STREAM_PENDING,
-      id: request.id,
-      persisted: true
-    });
-
     // close synchronously terminates the transport stream, but React/AI SDK
     // status reaches ready in a later job. The open edge must survive that gap.
     close(target);
     open(target);
     await vi.waitFor(() => {
       expect(countType(sentMessages, RESUME_REQUEST)).toBe(2);
-    });
-  });
-
-  it("reports a close before the chat request is acknowledged", async () => {
-    const { agent, target, sentMessages } = createFakeAgent({
-      name: "unacknowledged-send",
-      url: "ws://localhost:3000/agents/chat/unacknowledged-send?_pk=abc"
-    });
-    let chatInstance: ReturnType<typeof useAgentChat> | null = null;
-
-    function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
-        agent,
-        getInitialMessages: null,
-        messages: [] as UIMessage[]
-      });
-      chatInstance = chat;
-      return (
-        <div>
-          <div data-testid="status">{chat.status}</div>
-          <div data-testid="error">{chat.error?.message}</div>
-        </div>
-      );
-    }
-
-    const { container } = await render(<TestComponent />);
-    await vi.waitFor(() => {
-      expect(countType(sentMessages, RESUME_REQUEST)).toBe(1);
-    });
-    dispatch(target, { type: RESUME_NONE, reason: "idle" });
-
-    void requireChat(chatInstance).sendMessage({ text: "hello" });
-    await vi.waitFor(() => {
-      expect(
-        container.querySelector('[data-testid="status"]')?.textContent
-      ).toMatch(/submitted|streaming/);
-    });
-
-    close(target);
-
-    await vi.waitFor(() => {
-      expect(
-        container.querySelector('[data-testid="status"]')?.textContent
-      ).toBe("error");
-      expect(
-        container.querySelector('[data-testid="error"]')?.textContent
-      ).toContain("before the chat request was acknowledged");
-    });
-
-    open(target);
-    await vi.waitFor(() => {
-      expect(countType(sentMessages, RESUME_REQUEST)).toBe(2);
-    });
-    dispatch(target, { type: RESUME_NONE, reason: "idle" });
-    await vi.waitFor(() => {
-      expect(
-        container.querySelector('[data-testid="error"]')?.textContent
-      ).toContain("before the chat request was acknowledged");
     });
   });
 
@@ -1522,7 +606,7 @@ describe("reconnect-driven stream resume", () => {
     ];
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: initialMessages
@@ -1589,7 +673,7 @@ describe("reconnect-driven stream resume", () => {
     });
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[],
@@ -1631,12 +715,8 @@ describe("reconnect-driven stream resume", () => {
       url: "ws://localhost:3000/agents/chat/agent-b?_pk=def"
     });
 
-    function TestComponent({
-      agent
-    }: {
-      agent: ReturnType<typeof useAgent<unknown>>;
-    }) {
-      useAgentChat<unknown, UIMessage>({
+    function TestComponent({ agent }: { agent: ReturnType<typeof useAgent> }) {
+      useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]
@@ -1680,7 +760,7 @@ describe("reconnect-driven stream resume", () => {
     let chatInstance: ReturnType<typeof useAgentChat> | null = null;
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]
@@ -1718,22 +798,6 @@ describe("reconnect-driven stream resume", () => {
       probeId: requests[1].probeId
     });
     await current;
-
-    dispatch(target, {
-      type: RESUMING,
-      id: "retired-turn",
-      probeId: requests[1].probeId
-    });
-    expect(countType(sentMessages, RESUME_ACK)).toBe(0);
-
-    dispatch(target, { type: RESUMING, id: "live-turn" });
-    expect(lastFrameOfType(sentMessages, RESUME_ACK).id).toBe("live-turn");
-    dispatch(target, {
-      type: CHAT_RESPONSE,
-      id: "live-turn",
-      body: "",
-      done: true
-    });
   });
 
   it("single-flights the public resume helper with reconnect-driven resumes", async () => {
@@ -1744,7 +808,7 @@ describe("reconnect-driven stream resume", () => {
     let chatInstance: ReturnType<typeof useAgentChat> | null = null;
 
     function TestComponent() {
-      const chat = useAgentChat<unknown, UIMessage>({
+      const chat = useAgentChat({
         agent,
         getInitialMessages: null,
         messages: [] as UIMessage[]

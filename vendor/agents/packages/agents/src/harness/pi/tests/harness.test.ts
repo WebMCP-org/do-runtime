@@ -17,9 +17,15 @@ function fresh(
  * Make the wake job due now, with its dispatch failing, and return how far
  * out the failure reschedules it, from just before it was due.
  */
+/**
+ * Fail the wake job's dispatch once and return how far ahead it was put:
+ * `delay` from before the alarm ran (at least the backoff), and `left`,
+ * what is left of it once the new time was seen (at most the backoff, as
+ * the job was put back before that, whatever its retries took).
+ */
 async function failOnce(
   stub: DurableObjectStub<PiHarnessTestObject>
-): Promise<number> {
+): Promise<{ delay: number; left: number }> {
   const before = Date.now();
   await stub.wakeJobDueNow();
   // The alarm may already be running by itself.
@@ -30,7 +36,7 @@ async function failOnce(
     time = await stub.wakeJobTime();
   }
   expect(time).not.toBeNull();
-  return time! - before;
+  return { delay: time! - before, left: time! - Date.now() };
 }
 
 /**
@@ -206,6 +212,18 @@ describe("PiHarness on pi-durable", () => {
     expect(again).toMatchObject({ operationId: "op-1", accepted: false });
     expect((await stub.wait("op-1")).status).toBe("done");
     expect(await stub.messages()).toEqual(["hello", "echo: hello"]);
+  });
+
+  it("refuses an operation id Pi cannot store as plain text", async () => {
+    const stub = fresh();
+    for (const operationId of ["", "op-\ud800", "op-\u0000"]) {
+      expect(await stub.trySubmit("hello", { operationId })).toMatchObject({
+        error: "StorageRequestError"
+      });
+    }
+    expect(await stub.messages()).toEqual([]);
+    await stub.submit("hello", { operationId: "op-ok" });
+    expect((await stub.wait("op-ok")).status).toBe("done");
   });
 
   it("places an input as the entry the caller names, queued or not", async () => {
@@ -828,7 +846,7 @@ describe("PiHarness on pi-durable", () => {
 
     // Each alarm dispatches the job three times before it gives up. The
     // delay starts at the 1s test heartbeat and doubles up to 10 minutes.
-    const delays: number[] = [];
+    const delays: { delay: number; left: number }[] = [];
     for (let i = 0; i < 12; i++) {
       delays.push(await failOnce(stub));
     }
@@ -836,10 +854,11 @@ describe("PiHarness on pi-durable", () => {
       1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000,
       512_000, 600_000, 600_000
     ];
-    for (const [i, delay] of delays.entries()) {
+    for (const [i, { delay, left }] of delays.entries()) {
       expect(delay).toBeGreaterThanOrEqual(expected[i]);
-      // Plus the dispatch's own retries, under a second.
-      expect(delay).toBeLessThan(expected[i] + 1_000);
+      // Put back once its retries ended, however long they took: no more
+      // than the backoff is left when the new time is seen.
+      expect(left).toBeLessThanOrEqual(expected[i]);
     }
 
     // A dispatch that gets through resets the backoff. pi is idle, so the
@@ -855,9 +874,9 @@ describe("PiHarness on pi-durable", () => {
     expect(time).toBeNull();
 
     await stub.failWakeSteps(true);
-    const delay = await failOnce(stub);
+    const { delay, left } = await failOnce(stub);
     expect(delay).toBeGreaterThanOrEqual(1_000);
-    expect(delay).toBeLessThan(2_000);
+    expect(left).toBeLessThanOrEqual(1_000);
   });
 
   it("counts a memory-limit reset that fails pi during the wake's wait against the alarm breaker", async () => {
@@ -878,15 +897,17 @@ describe("PiHarness on pi-durable", () => {
     // The breaker resets the object once it records the strike. The reopened
     // pi reruns the gate tool, which keeps the alarm's work outstanding, so
     // nothing clears the strike while the test reads it.
+    // The reset and pi's reopening take seconds on a loaded machine: the
+    // wait is on the strike, bounded well past that.
     let strikes = 0;
-    for (let i = 0; i < 100 && strikes === 0; i++) {
+    for (let i = 0; i < 1000 && strikes === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 20));
       strikes = await fresh(name)
         .memoryLimitStrikes()
         .catch(() => 0);
     }
     expect(strikes).toBe(1);
-  });
+  }, 40_000);
 
   it("leaves one alarm, at the deadline, for a background task sleeping days out", async () => {
     const stub = fresh();
@@ -1273,6 +1294,9 @@ describe("PiHarness's root session", () => {
     expect(await stub.pending()).toEqual([]);
     expect(await stub.rootExists()).toBe(false);
     const before = await stub.instance();
+    // The first open's wake, if any, has run: one still due would survive
+    // the restart below and be read as the second open's.
+    expect(await alarmCleared(stub)).toBe(true);
 
     await abortAllDurableObjects();
     stub = fresh(name);

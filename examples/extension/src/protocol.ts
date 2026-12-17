@@ -77,7 +77,7 @@ export type ThinkProbeStatus = {
   readonly assistantMessages: number;
   readonly assistantText: string;
   readonly emittedChunks: number;
-  readonly fiberRows: number;
+  readonly openTasks: number;
   readonly inferenceCompletions: number;
   readonly inferenceStarts: number;
   readonly recoveryCount: number;

@@ -31,6 +31,17 @@ function portHop(): Promise<void> {
   });
 }
 
+function finish(reason: "tool-calls" | "stop", outputTokens: number) {
+  return {
+    type: "finish",
+    finishReason: { unified: reason, raw: reason },
+    usage: {
+      inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: outputTokens, text: outputTokens, reasoning: 0 },
+    },
+  } as const;
+}
+
 function text(message: UIMessage): string {
   return message.parts
     .filter(
@@ -109,11 +120,7 @@ export class ThinkProbe extends Think<CounterEnv> {
                   toolName: "create_checkpoint",
                   input: JSON.stringify({ title: "Model-created checkpoint" }),
                 });
-                controller.enqueue({
-                  type: "finish",
-                  finishReason: "tool-calls",
-                  usage: { inputTokens: 1, outputTokens: 1 },
-                });
+                controller.enqueue(finish("tool-calls", 1));
                 controller.close();
                 return;
               }
@@ -145,11 +152,7 @@ export class ThinkProbe extends Think<CounterEnv> {
 
             await probe.#bump(INFERENCE_COMPLETIONS);
             controller.enqueue({ type: "text-end", id: "probe-text" });
-            controller.enqueue({
-              type: "finish",
-              finishReason: "stop",
-              usage: { inputTokens: 1, outputTokens: CHUNKS },
-            });
+            controller.enqueue(finish("stop", CHUNKS));
             controller.close();
           },
           cancel() {
@@ -197,17 +200,11 @@ export class ThinkProbe extends Think<CounterEnv> {
   }
 
   async status(): Promise<ThinkProbeStatus> {
-    const [messages, submissions] = await Promise.all([
+    const [messages, submissions, openTasks] = await Promise.all([
       this.getMessages(),
       this.listSubmissions({ limit: 20 }),
+      this.tasks.list({ status: ["pending", "running"] }),
     ]);
-    const fiberTable = this.sql<{ name: string }>`
-      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cf_agents_runs'
-    `;
-    const fiberRows =
-      fiberTable.length === 0
-        ? 0
-        : this.sql<{ count: number }>`SELECT COUNT(*) AS count FROM cf_agents_runs`[0].count;
     const assistant = messages.findLast((message) => message.role === "assistant");
     return {
       checkpointTitle: (await this.ctx.storage.get<string>("probe:title")) ?? null,
@@ -220,7 +217,7 @@ export class ThinkProbe extends Think<CounterEnv> {
       assistantMessages: messages.filter((message) => message.role === "assistant").length,
       assistantText: assistant === undefined ? "" : text(assistant),
       emittedChunks: (await this.ctx.storage.get<number>(EMITTED_CHUNKS)) ?? 0,
-      fiberRows,
+      openTasks: openTasks.length,
       inferenceCompletions: (await this.ctx.storage.get<number>(INFERENCE_COMPLETIONS)) ?? 0,
       inferenceStarts: (await this.ctx.storage.get<number>(INFERENCE_STARTS)) ?? 0,
       recoveryCount: (await this.ctx.storage.get<number>(RECOVERY_COUNT)) ?? 0,
@@ -235,6 +232,8 @@ export class ThinkProbe extends Think<CounterEnv> {
   }
 
   async stop(): Promise<void> {
-    await this.stopCurrentWork();
+    // Stop initiates cancellation. The caller waits for the submission to
+    // reach "aborted" and all durable tasks to settle before checking history.
+    this.cancelAllChats();
   }
 }

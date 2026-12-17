@@ -80,13 +80,11 @@ describe("Pre-stream resume window (#1784)", () => {
     const { ws: ws1 } = await connectChatWS(
       `/agents/slow-stream-agent/${room}`
     );
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.SlowStreamAgent, room);
 
     // Accept a turn whose stream is delayed ~1s — the pre-stream window.
     const requestId = "req-pre-stream-connect";
-    const messages1 = collectMessages(ws1);
     sendChatRequest(ws1, requestId, {
       responseDelayMs: 1000,
       chunkCount: 1,
@@ -99,16 +97,6 @@ describe("Pre-stream resume window (#1784)", () => {
       const started = (await agentStub.getStartedRequestIds()) as string[];
       return started.includes(requestId);
     });
-    await waitFor(() =>
-      messages1.some(
-        (message) =>
-          hasType(message, MessageType.CF_AGENT_STREAM_PENDING) &&
-          "id" in message &&
-          message.id === requestId &&
-          "persisted" in message &&
-          message.persisted === true
-      )
-    );
 
     // A NEW connection joins mid pre-stream window.
     const { ws: ws2 } = await connectChatWS(
@@ -141,7 +129,6 @@ describe("Pre-stream resume window (#1784)", () => {
     const { ws: ws1 } = await connectChatWS(
       `/agents/slow-stream-agent/${room}`
     );
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.SlowStreamAgent, room);
 
@@ -183,7 +170,6 @@ describe("Pre-stream resume window (#1784)", () => {
     const { ws: ws1 } = await connectChatWS(
       `/agents/latest-message-concurrency-agent/${room}`
     );
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(
       env.LatestMessageConcurrencyAgent,

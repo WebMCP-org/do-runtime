@@ -14,11 +14,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render as _render, cleanup } from "vitest-browser-react";
 import { Suspense, useEffect, useRef, useState } from "react";
-import {
-  AgentClient,
-  AgentConnectionClosedError,
-  AgentCallTimeoutError
-} from "../client";
+import { AgentClient } from "../client";
 import { useAgent, type UseAgentOptions } from "../react";
 import { getTestWorkerHost } from "./test-config";
 
@@ -34,8 +30,8 @@ const render: typeof _render = async (...args) => {
 // oxlint-disable-next-line @typescript-eslint/no-explicit-any -- tests don't need strict agent typing
 type TestAgent = ReturnType<typeof useAgent<any>>;
 
-afterEach(async () => {
-  await cleanup();
+afterEach(() => {
+  cleanup();
 });
 
 /**
@@ -290,7 +286,7 @@ describe("useAgent RPC robustness", () => {
       const slowCall = latestAgent!.call("asyncMethod", [10000]);
       setOptions!({ ...baseOptions, query: { generation: "2" } });
 
-      await expect(slowCall).rejects.toBeInstanceOf(AgentConnectionClosedError);
+      await expect(slowCall).rejects.toThrow("Connection closed");
     });
 
     it("surfaces terminal close as connectionError and stops reconnecting", async () => {
@@ -420,13 +416,22 @@ describe("useAgent RPC robustness", () => {
         { timeout: 10000 }
       );
 
+      // The 200 ms default is for the call the address change leaves with
+      // no connection; this one has a live socket and may take longer.
       await expect(
-        latestAgent!.call("closeConnectionsForTest", [1008, "policy"])
+        latestAgent!.call("closeConnectionsForTest", [1008, "policy"], {
+          timeout: 10000
+        })
       ).resolves.toBeGreaterThan(0);
 
-      await vi.waitFor(() => {
-        expect(latestAgent?.connectionError).toMatchObject({ code: 1008 });
-      });
+      // The close frame crosses a real socket to a loaded browser: the
+      // default 1 s is not a bound on that (CI saw it miss by under a second).
+      await vi.waitFor(
+        () => {
+          expect(latestAgent?.connectionError).toMatchObject({ code: 1008 });
+        },
+        { timeout: 10000 }
+      );
 
       setOptions!({
         ...baseOptions,
@@ -434,32 +439,33 @@ describe("useAgent RPC robustness", () => {
         name: `terminal-address-b-${crypto.randomUUID()}`
       });
 
-      await vi.waitFor(() => {
-        expect(latestAgent?.connectionError).toBeNull();
-      });
+      await vi.waitFor(
+        () => {
+          expect(latestAgent?.connectionError).toBeNull();
+        },
+        { timeout: 10000 }
+      );
 
-      await expect(latestAgent!.call("add", [1, 2])).rejects.toBeInstanceOf(
-        AgentCallTimeoutError
+      await expect(latestAgent!.call("add", [1, 2])).rejects.toThrow(
+        /timed out after 200ms/
       );
     });
 
     it("composes user shouldReconnectOnClose with terminal close policy", async () => {
       const { host, protocol } = getTestWorkerHost();
       let latestAgent: TestAgent | null = null;
-      const onIdentity = vi.fn();
       const shouldReconnectOnClose = vi.fn((event: CloseEvent) => {
         return event.code !== 4001;
       });
 
-      await render(
+      render(
         <ControlledAgentComponent
           initialOptions={{
             agent: "TestCallableAgent",
             name: `terminal-predicate-${crypto.randomUUID()}`,
             host,
             protocol,
-            shouldReconnectOnClose,
-            onIdentity
+            shouldReconnectOnClose
           }}
           onAgent={(agent) => {
             latestAgent = agent;
@@ -479,15 +485,19 @@ describe("useAgent RPC robustness", () => {
         latestAgent!.call("closeConnectionsForTest", [1011, "nonterminal"])
       ).resolves.toBeGreaterThan(0);
 
-      // The RPC response arrives before its deferred close. The original
-      // identity can still be true here, so require a fresh identity before
-      // sending the next close request.
+      // The close reaches the client first, then the socket reconnects:
+      // waiting for `identified` before the close arrives would pass on the
+      // old socket.
       await vi.waitFor(
         () => {
           expect(shouldReconnectOnClose).toHaveBeenCalledWith(
             expect.objectContaining({ code: 1011, reason: "nonterminal" })
           );
-          expect(onIdentity).toHaveBeenCalledTimes(2);
+        },
+        { timeout: 10000 }
+      );
+      await vi.waitFor(
+        () => {
           expect(latestAgent?.identified).toBe(true);
         },
         { timeout: 10000 }
@@ -499,15 +509,15 @@ describe("useAgent RPC robustness", () => {
         latestAgent!.call("closeConnectionsForTest", [4001, "user-stop"])
       ).resolves.toBeGreaterThan(0);
 
-      await vi.waitFor(() => {
-        expect(shouldReconnectOnClose).toHaveBeenCalledWith(
-          expect.objectContaining({ code: 4001, reason: "user-stop" })
-        );
-        expect(latestAgent?.connectionError).toMatchObject({
-          code: 4001,
-          reason: "user-stop"
-        });
-      });
+      await vi.waitFor(
+        () => {
+          expect(latestAgent?.connectionError).toMatchObject({
+            code: 4001,
+            reason: "user-stop"
+          });
+        },
+        { timeout: 10000 }
+      );
       const terminalAgent = latestAgent as unknown as TestAgent;
       expect(terminalAgent.shouldReconnect).toBe(false);
     });
@@ -675,106 +685,6 @@ describe("useAgent RPC robustness", () => {
       );
     });
 
-    it("starts identity comparison over when the requested address changes", async () => {
-      const { host, protocol } = getTestWorkerHost();
-      let latestAgent: TestAgent | null = null;
-      let setOptions: ((options: UseAgentOptions<unknown>) => void) | null =
-        null;
-      const onIdentityChange = vi.fn();
-      const onIdentity = vi.fn();
-      const baseOptions: UseAgentOptions<unknown> = {
-        agent: "TestCallableAgent",
-        name: `identity-a-${crypto.randomUUID()}`,
-        host,
-        protocol,
-        onIdentity,
-        onIdentityChange
-      };
-      await render(
-        <ControlledAgentComponent
-          initialOptions={baseOptions}
-          onAgent={(agent) => {
-            latestAgent = agent;
-          }}
-          exposeSetOptions={(fn) => {
-            setOptions = fn;
-          }}
-        />
-      );
-      await vi.waitFor(
-        () =>
-          expect(onIdentity).toHaveBeenCalledWith(
-            baseOptions.name,
-            "test-callable-agent"
-          ),
-        { timeout: 10000 }
-      );
-      for (const name of [
-        `identity-b-${crypto.randomUUID()}`,
-        baseOptions.name
-      ]) {
-        onIdentity.mockClear();
-        setOptions!({ ...baseOptions, name });
-        await vi.waitFor(
-          () =>
-            expect(onIdentity).toHaveBeenCalledWith(
-              name,
-              "test-callable-agent"
-            ),
-          { timeout: 10000 }
-        );
-        await expect(latestAgent!.call("add", [2, 3])).resolves.toBe(5);
-      }
-      expect(onIdentityChange).not.toHaveBeenCalled();
-    });
-
-    it("still detects server identity changes at the same requested address", async () => {
-      const { host, protocol } = getTestWorkerHost();
-      let setOptions: ((options: UseAgentOptions<unknown>) => void) | null =
-        null;
-      const onIdentityChange = vi.fn();
-      const onIdentity = vi.fn();
-      const firstUser = `identity-user-a-${crypto.randomUUID()}`;
-      const secondUser = `identity-user-b-${crypto.randomUUID()}`;
-      const baseOptions: UseAgentOptions<unknown> = {
-        agent: "TestStateAgent",
-        basePath: "user",
-        host,
-        protocol,
-        query: { user: firstUser },
-        onIdentity,
-        onIdentityChange
-      };
-      await render(
-        <ControlledAgentComponent
-          initialOptions={baseOptions}
-          onAgent={() => {}}
-          exposeSetOptions={(fn) => {
-            setOptions = fn;
-          }}
-        />
-      );
-      await vi.waitFor(
-        () =>
-          expect(onIdentity).toHaveBeenCalledWith(
-            firstUser,
-            "test-state-agent"
-          ),
-        { timeout: 10000 }
-      );
-      setOptions!({ ...baseOptions, query: { user: secondUser } });
-      await vi.waitFor(
-        () =>
-          expect(onIdentityChange).toHaveBeenCalledWith(
-            firstUser,
-            secondUser,
-            "test-state-agent",
-            "test-state-agent"
-          ),
-        { timeout: 10000 }
-      );
-    });
-
     it("rejects queued calls when the agent address changes (destination guard)", async () => {
       const { host, protocol } = getTestWorkerHost();
       let latestAgent: TestAgent | null = null;
@@ -818,296 +728,6 @@ describe("useAgent RPC robustness", () => {
       });
 
       await expect(callPromise).rejects.toThrow(/agent address changed/);
-    });
-  });
-
-  describe("connection lifecycle at the WebSocket boundary", () => {
-    /**
-     * Replaces only the browser WebSocket. Once its pipe is gone, send()
-     * reports the close before returning, as a transport that discovers a
-     * dead peer while writing may.
-     */
-    function deadPipeSockets() {
-      const sockets: DeadPipeSocket[] = [];
-      class DeadPipeSocket extends EventTarget {
-        readyState: number = WebSocket.CONNECTING;
-        binaryType: BinaryType = "blob";
-        bufferedAmount = 0;
-        readonly protocol = "";
-        readonly extensions = "";
-        readonly sent: string[] = [];
-        pipeGone = false;
-
-        constructor(readonly url: string) {
-          super();
-          sockets.push(this);
-        }
-
-        open() {
-          this.readyState = WebSocket.OPEN;
-          this.dispatchEvent(new Event("open"));
-        }
-
-        respond(frame: string, result: unknown) {
-          const { id, type } = JSON.parse(frame) as {
-            id: string;
-            type: string;
-          };
-          this.dispatchEvent(
-            new MessageEvent("message", {
-              data: JSON.stringify({ type, id, success: true, result })
-            })
-          );
-        }
-
-        send(data: string) {
-          this.sent.push(data);
-          if (this.pipeGone) this.close(1006, "pipe gone");
-        }
-
-        close(code = 1000, reason = "") {
-          if (this.readyState === WebSocket.CLOSED) return;
-          this.readyState = WebSocket.CLOSED;
-          this.dispatchEvent(new CloseEvent("close", { code, reason }));
-        }
-      }
-      return { sockets, DeadPipeSocket };
-    }
-
-    it.each(["client", "hook"] as const)(
-      "%s ignores scalar frames and rejects malformed RPC responses",
-      async (kind) => {
-        const { sockets, DeadPipeSocket } = deadPipeSockets();
-        const options = {
-          agent: "TestCallableAgent",
-          host: "localhost",
-          WebSocket: DeadPipeSocket
-        };
-        let client: AgentClient | TestAgent | null = null;
-        if (kind === "client") client = new AgentClient(options);
-        else
-          await render(
-            <ControlledAgentComponent
-              initialOptions={options}
-              onAgent={(agent) => {
-                client = agent;
-              }}
-              exposeSetOptions={() => {}}
-            />
-          );
-        try {
-          await vi.waitFor(() => expect(sockets).toHaveLength(1));
-          sockets[0].open();
-          await vi.waitFor(() =>
-            expect(client?.readyState).toBe(WebSocket.OPEN)
-          );
-          for (const data of [
-            "null",
-            "42",
-            "[]",
-            '{"type":"cf_agent_identity","name":42}'
-          ]) {
-            sockets[0].dispatchEvent(new MessageEvent("message", { data }));
-          }
-          const invalid = client!.call("add", [1, 2]);
-          const { id } = JSON.parse(sockets[0].sent[0]);
-          sockets[0].dispatchEvent(
-            new MessageEvent("message", {
-              data: JSON.stringify({
-                type: "rpc",
-                id,
-                success: "false",
-                result: 3
-              })
-            })
-          );
-          await expect(invalid).rejects.toThrow("Malformed RPC response");
-          const valid = client!.call("add", [3, 4]);
-          sockets[0].respond(sockets[0].sent[1], 7);
-          await expect(valid).resolves.toBe(7);
-        } finally {
-          client?.close();
-        }
-      }
-    );
-
-    it("keeps the same pending AgentClient readiness across an unsuccessful connection", async () => {
-      const { sockets, DeadPipeSocket } = deadPipeSockets();
-      const client = new AgentClient({
-        agent: "TestCallableAgent",
-        host: "localhost",
-        WebSocket: DeadPipeSocket,
-        minReconnectionDelay: 0,
-        maxReconnectionDelay: 0
-      });
-      try {
-        const initialReady = client.ready;
-        await vi.waitFor(() => expect(sockets).toHaveLength(1));
-        sockets[0].close(1006, "handshake failed");
-        await vi.waitFor(() => expect(sockets).toHaveLength(2));
-        sockets[1].open();
-        sockets[1].dispatchEvent(
-          new MessageEvent("message", {
-            data: JSON.stringify({
-              type: "cf_agent_identity",
-              name: "default",
-              agent: "test-callable-agent"
-            })
-          })
-        );
-        expect(client.ready).toBe(initialReady);
-        await initialReady;
-        expect(client.identified).toBe(true);
-      } finally {
-        client.close();
-      }
-    });
-
-    it("discards an AgentClient RPC that expires before the socket opens", async () => {
-      const { sockets, DeadPipeSocket } = deadPipeSockets();
-      const client = new AgentClient({
-        agent: "TestCallableAgent",
-        host: "localhost",
-        WebSocket: DeadPipeSocket
-      });
-      try {
-        await vi.waitFor(() => expect(sockets).toHaveLength(1));
-        await expect(
-          client.call("add", [1, 2], { timeout: 20 })
-        ).rejects.toThrow("timed out after 20ms");
-        sockets[0].open();
-        expect(sockets[0].sent).toEqual([]);
-
-        const next = client.call("add", [3, 4]);
-        expect(sockets[0].sent).toHaveLength(1);
-        sockets[0].respond(sockets[0].sent[0], 7);
-        await expect(next).resolves.toBe(7);
-      } finally {
-        client.close();
-      }
-    });
-
-    it("keeps later AgentClient calls queued when the first flush closes its socket", async () => {
-      const { sockets, DeadPipeSocket } = deadPipeSockets();
-      const client = new AgentClient({
-        agent: "TestCallableAgent",
-        host: "localhost",
-        WebSocket: DeadPipeSocket,
-        minReconnectionDelay: 0,
-        maxReconnectionDelay: 0
-      });
-      try {
-        await vi.waitFor(() => expect(sockets).toHaveLength(1));
-        const first = client.call("add", [1, 2]);
-        const second = client.call("add", [3, 4]);
-        const rejected = expect(first).rejects.toBeInstanceOf(
-          AgentConnectionClosedError
-        );
-        sockets[0].pipeGone = true;
-        sockets[0].open();
-        await rejected;
-        expect(sockets[0].sent).toHaveLength(1);
-
-        await vi.waitFor(() => expect(sockets).toHaveLength(2));
-        sockets[1].open();
-        expect(sockets[1].sent).toHaveLength(1);
-        sockets[1].respond(sockets[1].sent[0], 7);
-        await expect(second).resolves.toBe(7);
-      } finally {
-        client.close();
-      }
-    });
-
-    it("rejects a call whose send closed the socket instead of waiting for the timeout", async () => {
-      const { host, protocol } = getTestWorkerHost();
-      const { sockets, DeadPipeSocket } = deadPipeSockets();
-      let latestAgent: TestAgent | null = null;
-
-      render(
-        <ControlledAgentComponent
-          initialOptions={{
-            agent: "TestCallableAgent",
-            name: `dead-pipe-${crypto.randomUUID()}`,
-            host,
-            protocol,
-            defaultCallTimeout: 2000,
-            WebSocket: DeadPipeSocket
-          }}
-          onAgent={(agent) => {
-            latestAgent = agent;
-          }}
-          exposeSetOptions={() => {}}
-        />
-      );
-
-      await vi.waitFor(() => expect(sockets).toHaveLength(1));
-      sockets[0].open();
-      await vi.waitFor(() =>
-        expect(latestAgent?.readyState).toBe(WebSocket.OPEN)
-      );
-      sockets[0].pipeGone = true;
-
-      await expect(latestAgent!.call("add", [1, 2])).rejects.toThrow(
-        "Connection closed"
-      );
-      expect(sockets[0].sent).toHaveLength(1);
-    });
-
-    it("keeps calls queued behind a flush whose send closed the socket", async () => {
-      const { host, protocol } = getTestWorkerHost();
-      const { sockets, DeadPipeSocket } = deadPipeSockets();
-      let latestAgent: TestAgent | null = null;
-      let setOptions: ((options: UseAgentOptions<unknown>) => void) | null =
-        null;
-      const baseOptions: UseAgentOptions<unknown> = {
-        agent: "TestCallableAgent",
-        name: `dead-pipe-flush-${crypto.randomUUID()}`,
-        host,
-        protocol,
-        defaultCallTimeout: 2000,
-        query: { generation: "1" },
-        WebSocket: DeadPipeSocket
-      };
-
-      render(
-        <ControlledAgentComponent
-          initialOptions={baseOptions}
-          onAgent={(agent) => {
-            latestAgent = agent;
-          }}
-          exposeSetOptions={(fn) => {
-            setOptions = fn;
-          }}
-        />
-      );
-
-      await vi.waitFor(() => {
-        expect(sockets).toHaveLength(1);
-        expect(latestAgent).not.toBeNull();
-      });
-      const firstAgent = latestAgent!;
-      // Both calls are queued: the socket has not opened yet.
-      const first = firstAgent.call("add", [1, 2]);
-      const second = firstAgent.call("add", [3, 4]);
-      sockets[0].pipeGone = true;
-      sockets[0].open();
-
-      await expect(first).rejects.toBeInstanceOf(AgentConnectionClosedError);
-      expect(sockets[0].sent).toHaveLength(1);
-
-      // The second call was never handed to the dead socket, so it moves to
-      // the replacement instead of being rejected with it.
-      setOptions!({ ...baseOptions, query: { generation: "2" } });
-      const replacement = () =>
-        sockets.find((socket) => socket.url.includes("generation=2"));
-      await vi.waitFor(() => {
-        expect(replacement()).toBeDefined();
-        expect(latestAgent).not.toBe(firstAgent);
-      });
-      replacement()!.open();
-      await vi.waitFor(() => expect(replacement()!.sent).toHaveLength(1));
-      replacement()!.respond(replacement()!.sent[0], 7);
-      await expect(second).resolves.toBe(7);
     });
   });
 
@@ -1210,9 +830,7 @@ describe("useAgent RPC robustness", () => {
       const result = await latestAgent!.call(
         "streamWithDelay",
         [["a", "b", "c"], 100],
-        {
-          stream: { onChunk: (chunk) => chunks.push(chunk) }
-        }
+        { stream: { onChunk: (chunk) => chunks.push(chunk) } }
       );
 
       expect(result).toBe("complete");

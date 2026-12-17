@@ -129,12 +129,11 @@ export async function setup() {
 
   console.log("[setup] Starting test worker...");
   const testsDir = path.resolve(__dirname, "../tests");
+  const workerPath = path.join(testsDir, "worker.ts");
   const configPath = path.join(testsDir, "wrangler.jsonc");
 
   try {
-    // Use the config's main entry. A script override makes Wrangler resolve
-    // aliases from process.cwd(), which differs across Vitest entry points.
-    worker = await unstable_dev("", {
+    worker = await unstable_dev(workerPath, {
       config: configPath,
       experimental: {
         disableExperimentalWarning: true

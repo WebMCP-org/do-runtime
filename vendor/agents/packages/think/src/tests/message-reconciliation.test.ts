@@ -39,10 +39,6 @@ async function connectWS(room: string) {
   return ws;
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function waitForDone(ws: WebSocket, timeout = 10_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(
@@ -165,6 +161,32 @@ function assistantToolPart(
   return null;
 }
 
+/**
+ * Wait until no interaction is being applied, no turn runs and no
+ * continuation waits: the reply's writes after its done frame are in.
+ */
+async function settled(agent: {
+  isChatTurnActiveForTest(): Promise<boolean>;
+  pendingContinuationRequestIdForTest(): Promise<string | null>;
+  hasPendingInteractionForTest(): Promise<boolean>;
+  waitUntilStableForTest(options: { timeout: number }): Promise<boolean>;
+}): Promise<void> {
+  const deadline = Date.now() + 8000;
+  while (
+    (await agent.isChatTurnActiveForTest()) ||
+    (await agent.hasPendingInteractionForTest()) ||
+    (await agent.pendingContinuationRequestIdForTest()) !== null
+  ) {
+    if (Date.now() > deadline) throw new Error("the agent never settled");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  // A continuation still to start: the public wait (no
+  // reply in this file waits on a client when it settles).
+  if (!(await agent.waitUntilStableForTest({ timeout: 5000 }))) {
+    throw new Error("the agent was not stable within 5 s");
+  }
+}
+
 describe("Think — message reconciliation on incoming submits", () => {
   it("collapses a client's optimistic in-flight assistant into the existing server-owned row", async () => {
     const room = crypto.randomUUID();
@@ -192,7 +214,7 @@ describe("Think — message reconciliation on incoming submits", () => {
     const done = waitForDone(ws);
     sendChatRequest(ws, [userA, optimistic, userB]);
     await done;
-    await delay(200);
+    await settled(agent);
 
     const messages = (await agent.getMessages()) as UIMessage[];
 
@@ -254,7 +276,7 @@ describe("Think — message reconciliation on incoming submits", () => {
       makeUserMessage("user-b", "continue")
     ]);
     await done;
-    await delay(200);
+    await settled(agent);
 
     const ids = ((await agent.getMessages()) as UIMessage[]).map((m) => m.id);
     expect(ids).toContain("server-large");
@@ -281,7 +303,7 @@ describe("Think — message reconciliation on incoming submits", () => {
       makeUserMessage("user-b", "create a dog")
     ]);
     await done;
-    await delay(200);
+    await settled(agent);
 
     const ids = ((await agent.getMessages()) as UIMessage[]).map((m) => m.id);
     expect(ids).toContain("server-cat-assistant");
@@ -320,7 +342,7 @@ describe("Think — message reconciliation on incoming submits", () => {
     const done = waitForDone(ws);
     sendChatRequest(ws, [userA, firstAssistant, userB, secondAssistant, userC]);
     await done;
-    await delay(200);
+    await settled(agent);
 
     const messages = (await agent.getMessages()) as UIMessage[];
     const assistantsWithTool = messages.filter(
@@ -361,7 +383,7 @@ describe("Think — message reconciliation on incoming submits", () => {
     const done = waitForDone(ws);
     sendChatRequest(ws, [userA, stale, userB]);
     await done;
-    await delay(200);
+    await settled(agent);
 
     const messages = (await agent.getMessages()) as UIMessage[];
     const sharedAsst = messages.find((m) => m.id === sharedAssistantId);
@@ -371,48 +393,6 @@ describe("Think — message reconciliation on incoming submits", () => {
       state: "output-available"
     });
 
-    ws.close(1000);
-  });
-
-  it("uses the complete server assistant when the next turn carries a stale replay", async () => {
-    const room = crypto.randomUUID();
-    const agent = await freshAgent(room);
-    const ws = await connectWS(room);
-    await agent.setTextOnlyMode(true);
-
-    const userA = makeUserMessage("user-a", "finish the long task");
-    const toolParts = Array.from({ length: 50 }, (_, index) => ({
-      type: "tool-test",
-      toolCallId: `call-${index}`,
-      state: "output-available",
-      input: { index },
-      output: { index }
-    })) as unknown as UIMessage["parts"];
-    const complete: UIMessage = {
-      id: "complete-assistant",
-      role: "assistant",
-      parts: [...toolParts, { type: "text", text: "Final answer" }]
-    };
-    await agent.persistToolCallMessage([userA, complete]);
-
-    const stale: UIMessage = {
-      ...complete,
-      parts: [...toolParts.slice(0, 39), ...toolParts.slice(0, 39)]
-    };
-    const done = waitForDone(ws);
-    sendChatRequest(ws, [userA, stale, makeUserMessage("user-b", "continue")]);
-    await done;
-
-    const turnMessages = await agent.getLastTurnMessagesJson();
-    for (let index = 0; index < 50; index++) {
-      expect(turnMessages).toContain(`call-${index}`);
-    }
-    expect(turnMessages).toContain("Final answer");
-
-    const stored = (await agent.getMessages()) as UIMessage[];
-    expect(stored.find(({ id }) => id === complete.id)?.parts).toEqual(
-      complete.parts
-    );
     ws.close(1000);
   });
 

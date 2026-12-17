@@ -46,29 +46,34 @@ type PartRecord = Record<string, unknown> & { type: string };
  * Sanitize a message for persistence by removing ephemeral provider-specific
  * data that should not be stored or sent back in subsequent requests.
  *
- * 1. Strips OpenAI ephemeral fields (itemId, reasoningEncryptedContent)
- * 2. Filters truly empty reasoning parts (no text, no remaining providerMetadata)
+ * 1. Strips OpenAI ephemeral fields (itemId, reasoningEncryptedContent). A
+ *    stored reasoning id replayed after a client-tool round trip reaches
+ *    the provider twice (#728).
+ * 2. Except: when the message holds a provider-executed tool part (OpenAI's
+ *    `web_search`, ...), its reasoning parts keep `openai.itemId`. The next
+ *    request references that tool call by id, and OpenAI refuses the
+ *    reference without the reasoning item that preceded it (#2639).
+ *    For stateless calls, reasoning carrying encrypted content keeps both
+ *    the content and its grouping id for replay without server storage.
+ * 3. Filters truly empty reasoning parts (no text, no remaining providerMetadata)
  */
 export function sanitizeMessage<M extends { parts: readonly object[] }>(
   message: M
 ): M {
+  const keepReasoningIds = (message.parts as readonly PartRecord[]).some(
+    (part) => part.providerExecuted === true
+  );
   const parts = (message.parts as readonly PartRecord[]).flatMap((part) => {
     let sanitized = part;
-    // Vendor divergence: reasoning parts keep itemId/reasoningEncryptedContent.
-    // Our responses paths all run `store: false`, where itemId is only a
-    // client-side grouping key (never sent as an item_reference) and the
-    // encrypted content is what lets the next turn replay reasoning instead
-    // of the provider skipping it with a "Non-OpenAI reasoning parts" warning.
-    if (part.type !== "reasoning") {
-      for (const key of ["providerMetadata", "callProviderMetadata"] as const) {
-        const metadata = sanitized[key];
-        if (
-          metadata &&
-          typeof metadata === "object" &&
-          "openai" in (metadata as Record<string, unknown>)
-        ) {
-          sanitized = stripOpenAIMetadata(sanitized, key);
-        }
+    const keepItemId = keepReasoningIds && part.type === "reasoning";
+    for (const key of ["providerMetadata", "callProviderMetadata"] as const) {
+      const metadata = sanitized[key];
+      if (
+        metadata &&
+        typeof metadata === "object" &&
+        "openai" in (metadata as Record<string, unknown>)
+      ) {
+        sanitized = stripOpenAIMetadata(sanitized, key, keepItemId);
       }
     }
     if (sanitized.type === "reasoning") {
@@ -89,7 +94,8 @@ export function sanitizeMessage<M extends { parts: readonly object[] }>(
 
 function stripOpenAIMetadata(
   part: PartRecord,
-  metadataKey: "providerMetadata" | "callProviderMetadata"
+  metadataKey: "providerMetadata" | "callProviderMetadata",
+  keepItemId: boolean
 ): PartRecord {
   const metadata = part[metadataKey] as {
     openai?: Record<string, unknown>;
@@ -97,11 +103,24 @@ function stripOpenAIMetadata(
   };
   if (!metadata?.openai) return part;
 
+  // Rook uses store: false. Its next request needs the encrypted reasoning
+  // itself. An id without encrypted content still follows #728 and #2639.
+  if (
+    part.type === "reasoning" &&
+    metadataKey === "providerMetadata" &&
+    typeof metadata.openai.reasoningEncryptedContent === "string" &&
+    metadata.openai.reasoningEncryptedContent.length > 0
+  ) {
+    return part;
+  }
+
   const {
-    itemId: _itemId,
+    itemId,
     reasoningEncryptedContent: _rec,
-    ...restOpenai
+    ...stripped
   } = metadata.openai;
+  const restOpenai =
+    keepItemId && itemId !== undefined ? { ...stripped, itemId } : stripped;
   const { openai: _openai, ...restMetadata } = metadata;
 
   let next: Record<string, unknown> | undefined;

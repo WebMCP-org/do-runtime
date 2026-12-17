@@ -34,12 +34,7 @@ describe("withOriginMessageIds (#2280)", () => {
     });
     expect(
       withOriginMessageIds({ id: "r", done: false, error: true }, ["u1"])
-    ).toEqual({
-      id: "r",
-      done: false,
-      error: true,
-      messageIds: ["u1"]
-    });
+    ).toEqual({ id: "r", done: false, error: true, messageIds: ["u1"] });
     const chunk = { id: "r", done: false };
     expect(withOriginMessageIds(chunk, ["u1"])).toBe(chunk);
   });

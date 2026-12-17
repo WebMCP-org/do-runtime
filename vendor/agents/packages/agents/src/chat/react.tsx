@@ -3,6 +3,7 @@ import { getToolName, isToolUIPart } from "ai";
 import type {
   ChatInit,
   JSONSchema7,
+  Tool,
   UIMessage as Message,
   UIMessage
 } from "ai";
@@ -10,16 +11,21 @@ import { nanoid } from "nanoid";
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isSocketAddressPending } from "../socket-address";
 import { chatThrottleOptions } from "./chat-throttle";
+import { dropEmptyReply } from "./reply-empty";
+import { drawQueuedLast, splitQueuedMessages } from "./queued-messages";
 import type { ChatTurnOutcome, OutgoingMessage } from "./wire-types";
 import { STREAM_RESUME_NONE_REASONS } from "./protocol";
 import { MessageType } from "./wire-types";
-import { observedDivergesFrom } from "./broadcast-state";
 import {
+  observedDivergesFrom,
+  transition as broadcastTransition,
+  type BroadcastStreamState
+} from "./broadcast-state";
+import {
+  SOCKET_CLOSED_MID_STREAM,
   WebSocketChatTransport,
   type AgentConnection
 } from "./ws-chat-transport";
-import { _drainAgentChatReplayFrames, type useAgent } from "../react";
-import { restoreContinuationMessage } from "./message-builder";
 
 export { WebSocketChatTransport } from "./ws-chat-transport";
 export type {
@@ -73,7 +79,7 @@ export type JSONSchemaType = JSONSchema7;
  */
 export type AITool<Input = unknown, Output = unknown> = {
   /** Human-readable description of what the tool does */
-  description?: string;
+  description?: Tool["description"];
   /** JSON Schema defining the tool's input parameters */
   parameters?: JSONSchema7;
   /**
@@ -267,86 +273,27 @@ export async function getAgentMessages<M extends UIMessage = UIMessage>(
     messagesUrl = `${base}/agents/${agentSlug}/${options.name}/get-messages`;
   }
 
-  const response = await fetch(messagesUrl, {
-    credentials: options.credentials,
-    headers: options.headers
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch messages: ${response.status} ${response.statusText}`
-    );
-  }
-  const text = await response.text();
-  if (!text.trim()) return [];
-  const messages: unknown = JSON.parse(text);
-  if (!Array.isArray(messages))
-    throw new Error("Message history must be an array");
-  return messages as M[];
-}
+  try {
+    const response = await fetch(messagesUrl, {
+      credentials: options.credentials,
+      headers: options.headers
+    });
 
-/**
- * Load one transcript per mounted native destination before creating a chat.
- * Credential refresh and reconnect retain history; a new connectionKey retires
- * the old request. Rejections remain observable to the caller's error boundary.
- */
-export function useAgentChatHistory<
-  AgentT extends { state: State },
-  State,
-  MessageT extends UIMessage = UIMessage
->(
-  agent: ReturnType<typeof useAgent<AgentT, State>>,
-  loader?: (
-    agent: ReturnType<typeof useAgent<AgentT, State>>
-  ) => Promise<MessageT[]>
-): MessageT[] | undefined {
-  const key = agent.connectionKey;
-  const selectedDestination = useRef({ key });
-  if (selectedDestination.current.key !== key)
-    selectedDestination.current = { key };
-  const destination = selectedDestination.current;
-  const [result, setResult] = useState<{
-    destination: { key: string };
-    messages?: MessageT[];
-    error?: unknown;
-  }>();
-  const request = useRef<{
-    destination: { key: string };
-    promise: Promise<MessageT[]>;
-  } | null>(null);
-  const current = useRef({ agent, loader });
-  current.current = { agent, loader };
-  useEffect(() => {
-    if (!agent.identified) return;
-    let retired = false;
-    const selected = current.current;
-    const load = async () => {
-      if (selected.loader) return selected.loader(selected.agent);
-      const url = new URL(selected.agent.getHttpUrl());
-      url.pathname += "/get-messages";
-      return getAgentMessages<MessageT>({ url: url.toString() });
-    };
-    if (request.current?.destination !== destination)
-      request.current = { destination, promise: load() };
-    const pending = request.current;
-    void pending.promise.then(
-      (messages) => {
-        if (!retired) setResult({ destination, messages });
-      },
-      (error: unknown) => {
-        if (request.current === pending) request.current = null;
-        if (!retired && current.current.agent.identified)
-          setResult({ destination, error });
-      }
-    );
-    return () => {
-      retired = true;
-    };
-  }, [destination, agent.identified]);
-  const active = result?.destination === destination ? result : undefined;
-  if (active?.messages !== undefined) return active.messages;
-  if (agent.identified && active && "error" in active) throw active.error;
-  if (agent.connectionError) throw agent.connectionError;
-  return undefined;
+    if (!response.ok) {
+      console.warn(
+        `[getAgentMessages] Failed to fetch: ${response.status} ${response.statusText}`
+      );
+      return [];
+    }
+
+    const text = await response.text();
+    if (!text.trim()) return [];
+
+    return JSON.parse(text) as M[];
+  } catch (error) {
+    console.warn("[getAgentMessages] Fetch error:", error);
+    return [];
+  }
 }
 
 // ── END Standalone fetch ───────────────────────────────────────────
@@ -437,8 +384,6 @@ export type ChatTurnEndEvent = {
    * end with a user message, or the server no longer has a record of it.
    */
   messageIds?: string[];
-  /** The assistant reply persisted and broadcast before successful completion. */
-  assistantMessageId?: string;
   outcome: Exclude<ChatTurnOutcome, "recovering">;
   /** The error message, when `outcome` is `"error"`. */
   error?: string;
@@ -480,7 +425,6 @@ export type UseAgentChatOptions<
   agent: AgentConnection & {
     agent: string;
     name: string;
-    connectionKey: string;
     path?: ReadonlyArray<{ agent: string; name: string }>;
     connectionError?: AgentConnectionErrorLike | null;
     getHttpUrl: () => string;
@@ -545,8 +489,6 @@ export type UseAgentChatOptions<
    * settled, so it can call `sendMessage`.
    */
   onTurnEnd?: (event: ChatTurnEndEvent) => void;
-  /** Reports the first server receipt for a submitted user message. */
-  onRequestAcknowledged?: (messageId: string) => void;
   /**
    * @deprecated Use `onToolCall` callback instead for automatic tool execution.
    * @description Whether to automatically resolve tool calls that do not require human interaction.
@@ -564,6 +506,14 @@ export type UseAgentChatOptions<
    * **For SDKs and platforms** where tools are defined dynamically by the
    * embedding application at runtime, this option lets the client register
    * tools the server does not know about at deploy time.
+   *
+   * A tool's `execute` makes the hook send its schema; it does not make
+   * the hook run it. The app answers the call with `addToolOutput`: the one
+   * `onToolCall` is handed, or the one this hook returns (for an answer
+   * the user gives in the UI). An unanswered call stays `input-available`,
+   * and is stored as an error when the next message is sent. The hook
+   * calls `execute` itself only with the deprecated
+   * `experimental_automaticToolResolution`.
    */
   tools?: Record<string, AITool<unknown, unknown>>;
   /**
@@ -658,6 +608,25 @@ export type UseAgentChatOptions<
  * and thread name to prevent cross-agent collisions.
  */
 const requestCache = new Map<string, Promise<Message[]>>();
+
+/**
+ * Whether `parts` starts with the parts of `prefix`: the same types in the
+ * same places, the same tool call where a part names one (whatever state
+ * it is in by now), and the same text where a part holds text.
+ */
+function beginsWithParts(
+  parts: readonly unknown[],
+  prefix: readonly unknown[]
+): boolean {
+  if (parts.length < prefix.length) return false;
+  return prefix.every((wanted, index) => {
+    const a = wanted as { type?: string; toolCallId?: string; text?: string };
+    const b = parts[index] as typeof a;
+    return (
+      a.type === b.type && a.toolCallId === b.toolCallId && a.text === b.text
+    );
+  });
+}
 
 function findLastAssistantMessage<ChatMessage extends UIMessage>(
   messages: ChatMessage[]
@@ -758,6 +727,8 @@ export function detectToolsRequiringConfirmation(
     .map(([name]) => name);
 }
 
+const NO_MESSAGES: never[] = [];
+
 export function useAgentChat<
   // oxlint-disable-next-line no-unused-vars -- kept for backward compat
   State = unknown,
@@ -766,8 +737,6 @@ export function useAgentChat<
   options: UseAgentChatOptions<State, ChatMessage>
 ): Omit<ReturnType<typeof useChat<ChatMessage>>, "addToolOutput"> & {
   clearHistory: () => void;
-  /** A native server transcript or message update has been applied for this destination. */
-  hasReceivedMessages: boolean;
   /**
    * Provide output for a tool call. Use this for tools that require user interaction
    * or client-side execution.
@@ -818,8 +787,6 @@ export function useAgentChat<
    */
   isToolContinuation: boolean;
   connectionError: AgentConnectionErrorLike | null;
-  /** Whether this chat still owns a turn that can resume after reconnect. */
-  canRecoverCurrentTurn: () => boolean;
 } {
   const {
     agent,
@@ -827,7 +794,6 @@ export function useAgentChat<
     messages: optionsInitialMessages,
     onToolCall,
     onTurnEnd,
-    onRequestAcknowledged,
     onData,
     experimental_automaticToolResolution,
     tools,
@@ -885,8 +851,6 @@ export function useAgentChat<
   onToolCallRef.current = onToolCall;
   const onTurnEndRef = useRef(onTurnEnd);
   onTurnEndRef.current = onTurnEnd;
-  const onRequestAcknowledgedRef = useRef(onRequestAcknowledged);
-  onRequestAcknowledgedRef.current = onRequestAcknowledged;
   const turnErrorsRef = useRef(new Map<string, string>());
   const endedTurnIdsRef = useRef(new Set<string>());
   const pendingTurnEndsRef = useRef<ChatTurnEndEvent[]>([]);
@@ -910,27 +874,122 @@ export function useAgentChat<
     const rawHttpUrl = agent.getHttpUrl();
     const url = rawHttpUrl ? new URL(rawHttpUrl) : null;
     url?.searchParams.delete("_pk");
+    // The socket's route (host, base path, extra path) is part of the address:
+    // the same agent name on another host or route has its own history. The
+    // socket options are set from the first render, and exclude the query.
+    const route = (
+      agent as {
+        partySocketOptions?: {
+          host?: string;
+          basePath?: string;
+          prefix?: string;
+          party?: string;
+          path?: string;
+        };
+      }
+    ).partySocketOptions;
     address = {
       urlString: url?.toString() ?? null,
-      addressKey: agent.connectionKey,
+      addressKey: JSON.stringify([
+        Array.isArray(agent.path)
+          ? agent.path.map((step) => [step.agent, step.name])
+          : [[agent.agent ?? "", agent.name ?? ""]],
+        route
+          ? [
+              route.host ?? null,
+              route.basePath ?? null,
+              route.prefix ?? null,
+              route.party ?? null,
+              route.path ?? null
+            ]
+          : null
+      ]),
       agent: agent.agent,
       name: agent.name
     };
     if (!socketAddressPending) committedAddressRef.current = address;
   }
+  const agentUrl = address.urlString ? new URL(address.urlString) : null;
   const agentUrlString = address.urlString;
   const agentAddressKey = address.addressKey;
 
+  // Cache key for the request-dedup `requestCache` and the late-seed
+  // effect. It uses the full root-first agent address when `useAgent`
+  // provides one, so sub-agents with the same leaf class/name under
+  // different parents do not share hydrated messages.
+  //
+  //   - Query params like auth tokens change across page loads and
+  //     must not bust the cache, or Suspense re-triggers and breaks
+  //     stream resume (see issue #1223).
+  //   - The origin+pathname portion of the socket URL can legitimately
+  //     transition from empty → resolved on the second render when
+  //     `useAgent()` finishes its handshake. Including it here would
+  //     cause `doGetInitialMessages` to miss the cache after the URL
+  //     arrives, re-invoke the loader, and re-trigger Suspense — the
+  //     exact regression #1356 reports when a custom `getInitialMessages`
+  //     is provided.
+  //
+  // `resolvedInitialMessagesCacheKey` is still computed because the
+  // `stableChatIdRef` logic below uses it to detect the URL-arrival
+  // transition separately from identity changes.
+  const resolvedInitialMessagesCacheKey = agentUrl
+    ? `${agentUrl.origin}${agentUrl.pathname}|${agentAddressKey}`
+    : null;
   const initialMessagesCacheKey = agentAddressKey;
-  const stableChatIdRef = useRef(agentAddressKey);
-  stableChatIdRef.current = agentAddressKey;
-  const chatDestination = useRef({ key: agentAddressKey });
-  if (chatDestination.current.key !== agentAddressKey)
-    chatDestination.current = { key: agentAddressKey };
-  const destination = chatDestination.current;
-  const [receivedMessagesDestination, setReceivedMessagesDestination] =
-    useState<typeof destination | null>(null);
-  const hasReceivedMessages = receivedMessagesDestination === destination;
+
+  // Stable chat ID for `useChat({ id })`.
+  //
+  // The AI SDK recreates the underlying Chat instance whenever its `id`
+  // changes, which aborts any in-flight `transport.reconnectToStream()`
+  // (the resume path) and leaves the recreated Chat without any resume
+  // having been fired on it — the AI SDK's `useEffect(() => {
+  // if (resume) chatRef.current.resumeStream() }, [resume, chatRef])`
+  // deps are object-stable, so the effect does not re-fire on recreation.
+  // See issue #1356.
+  //
+  // Two things can move across renders and must NOT cause an id flip:
+  //
+  //   1. The origin+pathname of the socket URL can transition from
+  //      `null` → resolved on the second render when `useAgent()`
+  //      finishes its handshake. The Chat id must stay on its
+  //      first-render fallback through that transition; upgrading to
+  //      the URL-resolved key would recreate Chat and drop optimistic
+  //      messages sent immediately after mount.
+  //
+  //   2. `agent.name` can transition from the client-side fallback
+  //      ("default") to a server-assigned value when
+  //      `static options = { sendIdentityOnConnect: true }` is set and
+  //      the consumer uses the `basePath` pattern (the server owns the
+  //      DO instance name, not the browser). `useAgent` mutates the
+  //      same agent object's `.name` in place here.
+  //
+  // What IS a genuine chat switch: the consumer passes a different
+  // `agent` object to `useAgentChat`. That's a new `useAgent({...})`
+  // return value, typically from swapping or remounting a parent. We
+  // detect this by reference equality — `useAgent`'s return is stable
+  // across renders for a given mount, so a reference change is the
+  // unambiguous "chat switch" signal.
+  const stableChatIdRef = useRef<string | null>(null);
+  const previousAgentRef = useRef<typeof agent | null>(null);
+  const previousAgentAddressKeyRef = useRef<string | null>(null);
+  const fallbackChatId = agentAddressKey;
+  const agentPathChanged =
+    Array.isArray(agent.path) &&
+    previousAgentAddressKeyRef.current !== null &&
+    previousAgentAddressKeyRef.current !== agentAddressKey;
+
+  if (stableChatIdRef.current === null) {
+    // First render: initialize.
+    stableChatIdRef.current = resolvedInitialMessagesCacheKey ?? fallbackChatId;
+  } else if (previousAgentRef.current !== agent || agentPathChanged) {
+    // Consumer swapped in a different agent object, or the full
+    // sub-agent address changed on a `useAgent` object — genuine chat switch.
+    // Recompute from current values.
+    stableChatIdRef.current = resolvedInitialMessagesCacheKey ?? fallbackChatId;
+  }
+
+  previousAgentRef.current = agent;
+  previousAgentAddressKeyRef.current = agentAddressKey;
 
   // Keep a ref to always point to the latest agent instance.
   // Updated synchronously during render (not in useEffect) so the
@@ -948,12 +1007,34 @@ export function useAgentChat<
       return [];
     }
     const getMessagesUrl = new URL(url);
-    getMessagesUrl.pathname += "/get-messages";
-    return getAgentMessages<ChatMessage>({
-      url: getMessagesUrl.toString(),
+    // A socket at the site root ("/") gets /get-messages, not //get-messages.
+    getMessagesUrl.pathname =
+      getMessagesUrl.pathname === "/"
+        ? "/get-messages"
+        : `${getMessagesUrl.pathname}/get-messages`;
+    const response = await fetch(getMessagesUrl.toString(), {
       credentials: options.credentials,
       headers: options.headers
     });
+
+    if (!response.ok) {
+      console.warn(
+        `Failed to fetch initial messages: ${response.status} ${response.statusText}`
+      );
+      return [];
+    }
+
+    const text = await response.text();
+    if (!text.trim()) {
+      return [];
+    }
+
+    try {
+      return JSON.parse(text) as ChatMessage[];
+    } catch (error) {
+      console.warn("Failed to parse initial messages JSON:", error);
+      return [];
+    }
   }
 
   const getInitialMessagesFetch =
@@ -968,16 +1049,6 @@ export function useAgentChat<
     }
     const promise = getInitialMessagesFetch(getInitialMessagesOptions);
     requestCache.set(cacheKey, promise);
-    // A rejected hydration must not stay cached. `use()` throws the rejection
-    // during render, so the component never commits and the effect below that
-    // would evict this entry never runs — leaving every later attempt, error
-    // boundary retries included, to rethrow the same settled rejection instead
-    // of reaching the agent again.
-    void promise.catch(() => {
-      if (requestCache.get(cacheKey) === promise) {
-        requestCache.delete(cacheKey);
-      }
-    });
     return promise;
   }
 
@@ -1026,12 +1097,35 @@ export function useAgentChat<
   const bodyOptionRef = useRef(bodyOption);
   bodyOptionRef.current = bodyOption;
 
+  /**
+   * Tracks request IDs initiated by this tab via the transport.
+   * Used by onAgentMessage to skip messages already handled by the transport.
+   */
+  const localRequestIdsRef = useRef<Set<string>>(new Set());
+  /**
+   * The requests whose reply was streaming here when the tab cleared the
+   * chat: their later frames are the cleared chat's, and are dropped until
+   * each one's last frame.
+   */
+  const clearedRequestIdsRef = useRef<Set<string>>(new Set());
   // Ids of sends the transport buffered (socket not OPEN when `send()` ran, so
   // the server hasn't seen them). Consumed by the next transcript snapshot to
   // rescue the optimistic messages from the reconnect replay.
   const pendingBufferedSendIdsRef = useRef<Set<string>>(new Set());
   const pendingReplayResumeRequestIdsRef = useRef<Set<string>>(new Set());
   const replayHydratedAssistantMessageIdsRef = useRef<Set<string>>(new Set());
+  /**
+   * Request ids this socket already ACKed via the fallback resume path.
+   * The server sends CF_AGENT_STREAM_RESUMING for the same request from
+   * both onConnect and its CF_AGENT_STREAM_RESUME_REQUEST handler (#1733).
+   * The transport-handled path dedupes the second notify via
+   * localRequestIdsRef, but the fallback path used to ACK both — triggering
+   * a second full-buffer replay that duplicated streamed parts. Entries are
+   * dropped when the turn completes; the whole set resets when the socket
+   * closes, since a new connection legitimately needs a fresh ACK+replay.
+   */
+  const fallbackAckedResumeRequestIdsRef = useRef<Set<string>>(new Set());
+
   // WebSocket-based transport that speaks the CF_AGENT protocol natively.
   // Replaces the old aiFetch + DefaultChatTransport indirection.
   //
@@ -1041,6 +1135,9 @@ export function useAgentChat<
   // when _pk changes (async queries, socket recreation) or React Strict
   // Mode double-mounts.  The agent reference is updated every render so
   // sends always go through the latest socket.
+  const [pendingServerTurnId, setPendingServerTurnId] = useState<string | null>(
+    null
+  );
   const customTransportRef = useRef<WebSocketChatTransport<ChatMessage> | null>(
     null
   );
@@ -1048,15 +1145,22 @@ export function useAgentChat<
   if (customTransportRef.current === null) {
     customTransportRef.current = new WebSocketChatTransport<ChatMessage>({
       agent: agentRef.current,
+      activeRequestIds: localRequestIdsRef.current,
       cancelOnClientAbort,
+      onPendingServerTurnChange: setPendingServerTurnId,
       onRequestBuffered: (messageId) => {
         if (messageId) {
           pendingBufferedSendIdsRef.current.add(messageId);
         }
       },
-      onRequestAcknowledged: (messageId) =>
-        onRequestAcknowledgedRef.current?.(messageId),
       prepareBody: async ({ messages: msgs, trigger, messageId }) => {
+        // The transport asks for a body only when this tab sends a request.
+        // Server turns are serialized, so the request runs after any turn
+        // this tab saw; its own lifecycle gates tool calls from here on. A
+        // resume sends nothing, and leaves the turn it resumes unresolved.
+        setUnresolvedObservedRequestId(null);
+        setRecoveringRequestId(null);
+
         // Start with the top-level body option (static or dynamic)
         let extraBody: Record<string, unknown> = {};
         const currentBody = bodyOptionRef.current;
@@ -1107,8 +1211,69 @@ export function useAgentChat<
   // resume effect wouldn't re-fire (deps are [resume, chatRef]).
   // Using the initial messages cache key (URL + agent + name) keeps
   // the Chat stable across socket recreations.
+  // The app's `onError` is not told of a socket that closed mid-reply while
+  // the reply can still be resumed: that is a reconnect. It is told if the
+  // resume then says nothing streams.
+  const appOnErrorRef = useRef(rest.onError);
+  appOnErrorRef.current = rest.onError;
+  const heldSocketErrorRef = useRef<Error | null>(null);
+  // The error of a reply that failed, kept while the SDK reports `ready`
+  // without a request having started since (see the returned status).
+  // Both are a chat's: they name it, and say nothing about another chat
+  // this hook is pointed at later.
+  const keptErrorRef = useRef<{ chatId: string | null; error: Error } | null>(
+    null
+  );
+  // The chat whose request, sent from this tab, has not streamed, failed
+  // or ended yet.
+  const sendPendingRef = useRef<{ chatId: string | null } | null>(null);
+  // The chat the two above were last read for, and whether the SDK's
+  // `error` status is still the one it reported for the chat before it.
+  const statusChatIdRef = useRef<string | null>(null);
+  const lastChatsErrorRef = useRef(false);
+  // Bumped when either ref changes with nothing else to draw it.
+  const [, setSendPendingTick] = useState(0);
+  // The stored parts of the message a continuation continues, from that
+  // continuation's `start` until the next request's.
+  const continuedMessageRef = useRef<{
+    messageId: string;
+    parts: ChatMessage["parts"];
+    requestId: string;
+    /** The SDK put the continuation's own message in the message's place. */
+    replaced: boolean;
+    /** The continuation's request has ended. */
+    ended: boolean;
+    /** The message as it stood at that end. */
+    atEnd: ChatMessage | undefined;
+  } | null>(null);
+  const [continuedMessageTick, setContinuedMessageTick] = useState(0);
+  // Whether this AI SDK has been seen to start a resumed reply as a new
+  // message (it does not change while the page lives).
+  const resumeStartsNewMessageRef = useRef(false);
+  // The message objects the server sent (a full list, a single-message
+  // update as it is put into the list): one of them under the continued id is the stored message,
+  // whatever its parts look like.
+  const serverMessagesRef = useRef(new WeakSet<object>());
+  // Whether one is held: the status reads `submitted` only while it is.
+  const [socketErrorHeld, setSocketErrorHeld] = useState(false);
+  /** Stop holding the socket's error; `tell` gives it to the app. */
+  const releaseHeldSocketError = useCallback((tell: boolean) => {
+    const held = heldSocketErrorRef.current;
+    if (!held) return;
+    heldSocketErrorRef.current = null;
+    setSocketErrorHeld(false);
+    if (tell) appOnErrorRef.current?.(held);
+  }, []);
   const useChatHelpers = useChat<ChatMessage>({
     ...rest,
+    onError: (error: Error) => {
+      if (resume && error.message === SOCKET_CLOSED_MID_STREAM) {
+        heldSocketErrorRef.current = error;
+        setSocketErrorHeld(true);
+        return;
+      }
+      appOnErrorRef.current?.(error);
+    },
     ...chatThrottleOptions({ experimental_throttle, throttle }),
     onData,
     messages: initialMessages,
@@ -1127,15 +1292,72 @@ export function useAgentChat<
   // directly instead of `useChatHelpers.method` avoids the exhaustive-deps
   // warning about the unstable `useChatHelpers` object.
   const {
-    messages: chatMessages,
-    setMessages,
+    messages: publishedMessages,
+    setMessages: setChatMessages,
     addToolResult,
     addToolApprovalResponse,
     sendMessage,
     resumeStream: rawResumeStream,
     status,
-    stop
+    stop,
+    clearError
   } = useChatHelpers;
+
+  // The messages this hook reads are the chat's, as of its own last write.
+  // `useChat` publishes the chat's messages to React through its throttle, so
+  // the list it returns can be up to one throttle window behind a write. The
+  // hook keeps state of its own beside that list (the queued messages, a held
+  // `onToolCall`), and a render that paired new state with the old list drew
+  // a message that had just left the queue nowhere, or offered `onToolCall` a
+  // call the server had already replaced. So each write remembers the lists
+  // it replaced: the chat's own list at that moment and the one last
+  // rendered. While `useChat` still returns one of those, the hook reads what
+  // it wrote; any other list was published after the write and holds it.
+  // What this does not cover: a list the SDK published and React has not
+  // rendered yet when the SDK and then the hook write again in the same
+  // task. That render is one throttle window behind, as every render of a
+  // streaming reply is. With an AI SDK whose `useChat` reads the chat's
+  // messages on every render (`@ai-sdk/react` 4.0.19, for one) the list is
+  // already the write's. A write belongs to the chat it was made in:
+  // another chat may start from the very array this one replaced (an app's
+  // constant for its initial messages), and shows none of this one's.
+  const publishedMessagesRef = useRef(publishedMessages);
+  publishedMessagesRef.current = publishedMessages;
+  const writtenMessagesRef = useRef<{
+    chatId: string | null;
+    messages: ChatMessage[];
+    replaced: WeakSet<ChatMessage[]>;
+  } | null>(null);
+  const written = writtenMessagesRef.current;
+  const chatMessages =
+    written &&
+    written.chatId === stableChatIdRef.current &&
+    written.replaced.has(publishedMessages)
+      ? written.messages
+      : publishedMessages;
+  const setMessages = useCallback(
+    (messagesOrUpdater: Parameters<typeof setChatMessages>[0]) => {
+      setChatMessages((current: ChatMessage[]) => {
+        const next =
+          typeof messagesOrUpdater === "function"
+            ? messagesOrUpdater(current)
+            : messagesOrUpdater;
+        const chatId = stableChatIdRef.current;
+        const before = writtenMessagesRef.current;
+        const replaced =
+          before && before.chatId === chatId
+            ? before.replaced
+            : new WeakSet<ChatMessage[]>();
+        replaced.add(current);
+        replaced.add(publishedMessagesRef.current);
+        // The list the SDK keeps may be this one; it is not one it replaced.
+        replaced.delete(next);
+        writtenMessagesRef.current = { chatId, messages: next, replaced };
+        return next;
+      });
+    },
+    [setChatMessages]
+  );
 
   const statusRef = useRef(status);
   statusRef.current = status;
@@ -1168,7 +1390,15 @@ export function useAgentChat<
       // synchronously so StrictMode cleanup can always cancel the resolver it
       // creates (rather than leaving an untracked queued invocation behind).
       resumeOperationRef.current = operation;
+      const heldAtStart = heldSocketErrorRef.current;
       operation.promise = rawResumeStream(...args).finally(() => {
+        // A resume that began with the socket's error held and ended with
+        // it still held was offered nothing (an offer clears it): its
+        // question got no answer at all and timed out. The app hears the
+        // error it was spared.
+        if (heldAtStart && heldSocketErrorRef.current === heldAtStart) {
+          releaseHeldSocketError(true);
+        }
         if (
           resumeOperationRef.current !== operation ||
           resumeGenerationRef.current !== operation.generation
@@ -1182,7 +1412,7 @@ export function useAgentChat<
       });
       return operation.promise;
     },
-    [rawResumeStream]
+    [rawResumeStream, releaseHeldSocketError]
   );
 
   // Read by the socket effect without re-registering listeners on ordinary
@@ -1309,12 +1539,20 @@ export function useAgentChat<
 
   const stopWithToolContinuationAbort: typeof stop = useCallback(async () => {
     try {
+      // A stop is not a failure: the socket's error a reconnect was holding
+      // is dropped, not given to the app, and the screen does not show it
+      // either (the status the stop leaves is `ready`).
+      if (heldSocketErrorRef.current !== null) {
+        keptErrorRef.current = null;
+        clearError();
+        releaseHeldSocketError(false);
+      }
       customTransport.cancelActiveServerTurn();
       await stop();
     } finally {
       customTransport.abortActiveToolContinuation();
     }
-  }, [stop, customTransport]);
+  }, [stop, clearError, customTransport, releaseHeldSocketError]);
 
   const processedToolCalls = useRef(new Set<string>());
   const isResolvingToolsRef = useRef(false);
@@ -1379,6 +1617,22 @@ export function useAgentChat<
   ]);
 
   const localResponseMessageIdsRef = useRef(new Map<string, string>());
+  /**
+   * The messages the last message list named as queued, kept out of the
+   * chat's list and drawn after it (`queued-messages.ts`).
+   */
+  const [queued, setQueued] = useState<{
+    /** The chat they belong to: a switch to another chat leaves them. */
+    chatId: string | null;
+    messages: ChatMessage[];
+  }>({ chatId: null, messages: [] });
+  const queuedMessages =
+    queued.chatId === stableChatIdRef.current ? queued.messages : NO_MESSAGES;
+  const queuedMessagesRef = useRef(queuedMessages);
+  queuedMessagesRef.current = queuedMessages;
+  const setQueuedMessages = useCallback((messages: ChatMessage[]) => {
+    setQueued({ chatId: stableChatIdRef.current, messages });
+  }, []);
   const protectedStreamingAssistantRef = useRef<{
     assistantId: string;
     anchorMessageId: string | null;
@@ -1426,15 +1680,7 @@ export function useAgentChat<
 
       return [
         ...messages.filter((message) => message.id !== protection.assistantId),
-        protectedIndex >= 0 && messages[protectedIndex].metadata
-          ? {
-              ...protectedAssistant,
-              metadata: {
-                ...(protectedAssistant.metadata ?? {}),
-                ...messages[protectedIndex].metadata
-              }
-            }
-          : protectedAssistant
+        protectedAssistant
       ];
     },
     []
@@ -1598,36 +1844,66 @@ export function useAgentChat<
   // the broadcast handler because it describes cross-tab/server
   // streams that a local `clearHistory()` can't meaningfully cancel.
   const resetLocalChatState = useCallback(() => {
-    const chatId = stableChatIdRef.current;
-    if (chatId) customTransport.discardPendingRequest(chatId);
     markInitialMessagesSeeded();
     setMessages([]);
+    setQueuedMessages([]);
     setClientToolResults(new Map());
     setPendingOnToolCallIds(new Set());
     resetToolContinuation();
     processedToolCalls.current.clear();
     localResponseMessageIdsRef.current.clear();
     pendingReplayResumeRequestIdsRef.current.clear();
-    customTransport.resetObserverResumes();
+    fallbackAckedResumeRequestIdsRef.current.clear();
     replayHydratedAssistantMessageIdsRef.current.clear();
     protectedStreamingAssistantRef.current = null;
     pendingBufferedSendIdsRef.current.clear();
     customTransport.appliedChunks.clear();
     turnErrorsRef.current.clear();
     pendingTurnEndsRef.current = [];
+    // A cleared chat has no failed reply: neither the kept error nor the
+    // SDK's own, which would be kept again at the next render.
+    keptErrorRef.current = null;
+    clearError();
   }, [
+    clearError,
     markInitialMessagesSeeded,
     setMessages,
+    setQueuedMessages,
     resetToolContinuation,
     customTransport
   ]);
 
+  // Set by `clearHistory()` while a reply was streaming, until that reply's
+  // stream has ended here. The AI SDK writes the reply's message back with
+  // each chunk it still holds: while this is set, such a write is undone.
+  const clearedWhileActiveRef = useRef(false);
+  useEffect(() => {
+    if (!clearedWhileActiveRef.current) return;
+    if (chatMessages.length > 0) {
+      setMessages([]);
+      return;
+    }
+    if (status === "ready" || status === "error") {
+      clearedWhileActiveRef.current = false;
+    }
+  }, [chatMessages, status, setMessages]);
+
   const sendMessageWithStreamingProtection: typeof sendMessage = useCallback(
     async (message, options) => {
+      // A new message belongs to the chat as it is now.
+      clearedWhileActiveRef.current = false;
       // Whether this send was buffered is detected at the real send site in the
       // transport (via `onRequestBuffered`), not here — the socket can drop
       // during the async request preparation between now and the actual send().
-      const request = sendMessage(message, options);
+      // Until this request streams, fails or ends, the status is not
+      // `ready` (see the returned status).
+      const pending = { chatId: stableChatIdRef.current };
+      sendPendingRef.current = pending;
+      setSendPendingTick((tick) => tick + 1);
+      const request = sendMessage(message, options).finally(() => {
+        if (sendPendingRef.current === pending) sendPendingRef.current = null;
+        setSendPendingTick((tick) => tick + 1);
+      });
 
       if (
         message !== undefined &&
@@ -1667,6 +1943,8 @@ export function useAgentChat<
     return { messageId: lastMessage.id, toolCallIds: pendingIds };
   })();
 
+  /** Approved calls of page-declared tools whose approval THIS tab sent. */
+  const approvedHere = useRef(new Set<string>());
   const pendingConfirmationsRef = useRef(pendingConfirmations);
   pendingConfirmationsRef.current = pendingConfirmations;
   const [pendingOnToolCallIds, setPendingOnToolCallIds] = useState<Set<string>>(
@@ -1856,17 +2134,25 @@ export function useAgentChat<
 
   // Helper function to send tool approval to server
   const sendToolApprovalToServer = useCallback(
-    (toolCallId: string, approved: boolean) => {
+    (
+      toolCallId: string,
+      approved: boolean,
+      approvalId?: string,
+      /** The page runs the approved call: the reply continues at its result. */
+      pageRuns = false
+    ) => {
+      const continues = autoContinueAfterToolResult && !pageRuns;
       agentRef.current.send(
         JSON.stringify({
           type: MessageType.CF_AGENT_TOOL_APPROVAL,
           toolCallId,
           approved,
-          autoContinue: autoContinueAfterToolResult
+          ...(approvalId !== undefined && { approvalId }),
+          autoContinue: continues
         })
       );
 
-      if (autoContinueAfterToolResult) {
+      if (continues) {
         startToolContinuation();
       }
     },
@@ -1892,15 +2178,6 @@ export function useAgentChat<
     recoveringRequestIdRef.current = requestId;
     setRecoveringRequestIdState(requestId);
   }, []);
-
-  // Server turns are serialized, so a request this client submits runs after
-  // the observed turn ends; its own lifecycle gates tool calls from here on.
-  useEffect(() => {
-    if (status === "submitted") {
-      setUnresolvedObservedRequestId(null);
-      setRecoveringRequestId(null);
-    }
-  }, [status, setRecoveringRequestId]);
 
   useEffect(() => {
     if (status === "submitted" || status === "streaming") return;
@@ -1936,11 +2213,20 @@ export function useAgentChat<
       return;
     }
 
-    // Find tool calls in input-available state that haven't been processed
+    // Find tool calls in input-available state that haven't been processed.
+    // A call the user approved is the page's to run too, when its tool is
+    // one the page declared in `tools` and THIS tab sent the approval: the
+    // server has no `execute` for it, and waits for the page's result. A
+    // tab that only sees the approval arrive does not run it: the tool
+    // runs once. An approved tool the page did not declare is the
+    // server's, which runs it in the continuation.
     const pendingToolCalls = lastMsg.parts.filter(
       (part) =>
         isToolUIPart(part) &&
-        part.state === "input-available" &&
+        (part.state === "input-available" ||
+          (part.state === "approval-responded" &&
+            part.approval.approved === true &&
+            approvedHere.current.has(part.toolCallId))) &&
         !processedToolCalls.current.has(part.toolCallId)
     );
 
@@ -2009,6 +2295,8 @@ export function useAgentChat<
     finishOnToolCall
   ]);
 
+  const streamStateRef = useRef<BroadcastStreamState>({ status: "idle" });
+
   // #1620: a durable chat turn is being recovered (interrupted by a
   // deploy/eviction or a stream-stall watchdog abort and now resuming). Driven
   // by the server's `CF_AGENT_CHAT_RECOVERING` frames; surfaced as a "working,
@@ -2060,9 +2348,6 @@ export function useAgentChat<
       const event: ChatTurnEndEvent = {
         requestId: frame.id,
         ...(frame.messageIds ? { messageIds: frame.messageIds } : {}),
-        ...(frame.assistantMessageId !== undefined && {
-          assistantMessageId: frame.assistantMessageId
-        }),
         outcome,
         ...(outcome === "error" && error ? { error } : {}),
         replay: frame.replay === true
@@ -2070,7 +2355,7 @@ export function useAgentChat<
       // This listener runs before the transport's, so the Chat is still
       // streaming the request: a send from the callback now would overlap it.
       if (
-        customTransport.ownsRequest(frame.id) &&
+        localRequestIdsRef.current.has(frame.id) &&
         (statusRef.current === "submitted" || statusRef.current === "streaming")
       ) {
         pendingTurnEndsRef.current.push(event);
@@ -2096,9 +2381,9 @@ export function useAgentChat<
       switch (data.type) {
         case MessageType.CF_AGENT_CHAT_CLEAR:
           // Broadcast-specific resets (cross-tab stream tracking).
-          customTransport.transitionObserved({
+          streamStateRef.current = broadcastTransition(streamStateRef.current, {
             type: "clear"
-          });
+          }).state;
           setIsServerStreaming(false);
           setUnresolvedObservedRequestId(null);
           setRecoveringRequestId(null);
@@ -2118,7 +2403,9 @@ export function useAgentChat<
           break;
 
         case MessageType.CF_AGENT_CHAT_MESSAGES: {
-          setReceivedMessagesDestination(destination);
+          for (const message of data.messages) {
+            serverMessagesRef.current.add(message);
+          }
           // One-shot, consumed outside the updater so a re-invoked updater
           // sees the same ids. Only a connect transcript predates the buffered
           // sends; any other snapshot (e.g. a `drop` rollback after a
@@ -2127,9 +2414,17 @@ export function useAgentChat<
             ? new Set(pendingBufferedSendIdsRef.current)
             : new Set<string>();
           pendingBufferedSendIdsRef.current.clear();
+          // Messages waiting requests hold stay out of the chat's list and
+          // are drawn after it (`queued-messages.ts`).
+          const { stored, queued } = splitQueuedMessages(
+            data.messages,
+            data.queuedMessageIds
+          );
+          setQueuedMessages(queued);
+          const queuedIds = new Set(queued.map((message) => message.id));
           setMessages((currentMessages: ChatMessage[]) => {
             let next = preserveProtectedStreamingAssistant(
-              data.messages,
+              stored,
               currentMessages
             );
             // A cross-tab observer builds the in-flight assistant via the
@@ -2141,7 +2436,7 @@ export function useAgentChat<
             // start-chunk re-arm above). Re-apply the accumulator — it adopted
             // the server id from the `start` chunk, so `mergeInto` replaces the
             // snapshot's copy in place (or appends a not-yet-persisted turn).
-            const observed = customTransport.observedStream;
+            const observed = streamStateRef.current;
             if (
               observed.status === "observing" &&
               observed.accumulator.parts.length > 0
@@ -2159,12 +2454,6 @@ export function useAgentChat<
               );
               const snapshotParts =
                 snapshotIdx >= 0 ? next[snapshotIdx].parts.length : 0;
-              if (snapshotIdx >= 0 && next[snapshotIdx].metadata) {
-                observed.accumulator.metadata = {
-                  ...observed.accumulator.metadata,
-                  ...next[snapshotIdx].metadata
-                };
-              }
               if (
                 observed.accumulator.parts.length >= snapshotParts &&
                 !observedDivergesFrom(observed.accumulator, next)
@@ -2174,13 +2463,35 @@ export function useAgentChat<
             }
             // Rescue sends the transport buffered while the socket was down
             // that the reconnect replay would otherwise drop.
-            return restoreBufferedSends(next, currentMessages, bufferedSendIds);
+            next = restoreBufferedSends(next, currentMessages, bufferedSendIds);
+            // A reply whose resume this tab has accepted and not yet been
+            // replayed: if this list took the place of an assistant message
+            // the tab held, the chunks the tab had applied to it are gone
+            // with it (the stored message predates them) when the AI SDK
+            // starts a resumed reply as a new message. The replay is then
+            // applied whole, not from where the tab had got to. An AI SDK
+            // that resumes into the message it already has still holds
+            // those chunks, and skips them as before.
+            if (
+              resumeStartsNewMessageRef.current &&
+              pendingReplayResumeRequestIdsRef.current.size > 0 &&
+              currentMessages.some(
+                (message) =>
+                  message.role === "assistant" && !next.includes(message)
+              )
+            ) {
+              for (const requestId of pendingReplayResumeRequestIdsRef.current) {
+                customTransport.appliedChunks.forget(requestId);
+              }
+            }
+            return queuedIds.size === 0
+              ? next
+              : next.filter((message) => !queuedIds.has(message.id));
           });
           break;
         }
 
         case MessageType.CF_AGENT_MESSAGE_UPDATED:
-          setReceivedMessagesDestination(destination);
           // Server updated a message (e.g., applied tool result)
           // Update the specific message in local state
           setMessages((prevMessages: ChatMessage[]) => {
@@ -2221,10 +2532,12 @@ export function useAgentChat<
             if (idx >= 0) {
               const updated = [...prevMessages];
               // Preserve the client's message ID but update the content
-              updated[idx] = {
+              const stored = {
                 ...updatedMessage,
                 id: prevMessages[idx].id
               };
+              serverMessagesRef.current.add(stored);
+              updated[idx] = stored;
               return updated;
             }
             // Message not found — don't append. CF_AGENT_MESSAGE_UPDATED is
@@ -2251,11 +2564,15 @@ export function useAgentChat<
             data.reason === STREAM_RESUME_NONE_REASONS.IDLE &&
             typeof data.probeId === "string"
           ) {
-            const result = customTransport.transitionObserved({
+            const result = broadcastTransition(streamStateRef.current, {
               type: "clear"
             });
+            streamStateRef.current = result.state;
             setIsServerStreaming(result.isStreaming);
             setUnresolvedObservedRequestId(null);
+            // Nothing is left to resume: the reply that was cut is lost
+            // to this tab, and the app hears the error it was spared.
+            releaseHeldSocketError(true);
             if (!serverReportsRecovery) setRecoveringRequestId(null);
             if (observedToolContinuationRequestIdRef.current !== null) {
               resetToolContinuation();
@@ -2274,22 +2591,18 @@ export function useAgentChat<
           break;
 
         case MessageType.CF_AGENT_STREAM_RESUMING: {
-          const awaitingResume = customTransport.isAwaitingResume();
-          const answersIdleProbe =
-            idleProbeId !== null && data.probeId === idleProbeId;
-          const matchesProbe = awaitingResume
-            ? customTransport.isAwaitingResume(data.probeId)
-            : answersIdleProbe;
-          if (answersIdleProbe) idleProbeId = null;
-          if (data.probeId !== undefined && !matchesProbe) return;
           // Server turns are serialized: an offer for another request means
           // the turn we still hold for a missed terminal frame is over.
           setUnresolvedObservedRequestId((current) =>
             current === data.id ? current : null
           );
+          if (data.probeId !== undefined && data.probeId === idleProbeId) {
+            idleProbeId = null;
+          }
           const isEarlyToolContinuation =
-            resumingToolContinuationRef.current && !awaitingResume;
-          if (!resume && !awaitingResume) {
+            resumingToolContinuationRef.current &&
+            !customTransport.isAwaitingResume();
+          if (!resume && !customTransport.isAwaitingResume()) {
             if (!isEarlyToolContinuation) {
               // An offer without a probe id announces a live stream, which
               // the server withholds from us until its terminal frame; hold
@@ -2310,6 +2623,28 @@ export function useAgentChat<
           if (!resumingToolContinuationRef.current) {
             pendingReplayResumeRequestIdsRef.current.add(data.id);
           }
+          // This tab may have been sent chunks of the stream live before
+          // this offer, from part-way in: a sub-agent's socket is reached by
+          // the agent's broadcast before the agent knows it. With no `start`
+          // they stand as a fragment under an id of the tab's own. The
+          // offer's replay sends the stream again from its first chunk, so
+          // the fragment goes, and the stream is followed from the replay.
+          const observed = streamStateRef.current;
+          if (
+            observed.status === "observing" &&
+            observed.streamId === data.id &&
+            observed.accumulator.isFragment
+          ) {
+            const fragmentId = observed.accumulator.messageId;
+            setMessages((current: ChatMessage[]) =>
+              current.some((message) => message.id === fragmentId)
+                ? current.filter((message) => message.id !== fragmentId)
+                : current
+            );
+            const cleared = broadcastTransition(observed, { type: "clear" });
+            streamStateRef.current = cleared.state;
+            setIsServerStreaming(cleared.isStreaming);
+          }
           // Let the transport handle it if reconnectToStream is waiting.
           // This is called synchronously — no addEventListener race.
           // The transport sends ACK, adds to activeRequestIds, and
@@ -2318,21 +2653,23 @@ export function useAgentChat<
           // the fallback-ACK dedupe below so a fallback-observed stream can
           // still become transport-owned via a later resumeStream() — the
           // transport's replay is isolated from the broadcast accumulator
-          // by transport request ownership, so it cannot duplicate parts.
+          // by localRequestIdsRef, so it cannot duplicate parts.
           if (customTransport.handleStreamResuming(data)) {
+            // The reply is being resumed: the close was a reconnect.
+            releaseHeldSocketError(false);
             return;
           }
           // Skip if the transport already handled this stream's resume
           // (server sends STREAM_RESUMING from both onConnect and the
           // RESUME_REQUEST handler — the second one must not trigger
           // a duplicate ACK / replay).
-          if (customTransport.ownsRequest(data.id)) return;
+          if (localRequestIdsRef.current.has(data.id)) return;
           // Duplicate offer for a stream this socket already ACKed via the
           // fallback path (#1733): the server notifies from both onConnect
           // and the RESUME_REQUEST handler. With nobody waiting on the
           // handshake, re-ACKing would only trigger a second full-buffer
           // replay into the same accumulator; drop it.
-          if (customTransport.hasAcknowledgedObserverResume(data.id)) return;
+          if (fallbackAckedResumeRequestIdsRef.current.has(data.id)) return;
           if (isEarlyToolContinuation) {
             pendingToolContinuationRef.current = false;
             observedToolContinuationRequestIdRef.current = data.id;
@@ -2343,11 +2680,11 @@ export function useAgentChat<
           }
           // Fallback for cross-tab broadcasts or cases where the
           // transport isn't expecting a resume.
-          customTransport.transitionObserved({
+          streamStateRef.current = broadcastTransition(streamStateRef.current, {
             type: "resume-fallback",
             streamId: data.id,
             messageId: nanoid()
-          });
+          }).state;
           customTransport.observeServerTurn(data.id);
           setIsServerStreaming(true);
           if (
@@ -2361,11 +2698,25 @@ export function useAgentChat<
           setIsRecovering(false);
           // Remember the ACK so a duplicate STREAM_RESUMING for the same
           // request on this socket doesn't trigger a second replay (#1733).
-          customTransport.acknowledgeObserverResume(data.id);
+          fallbackAckedResumeRequestIdsRef.current.add(data.id);
+          agentRef.current.send(
+            JSON.stringify({
+              type: MessageType.CF_AGENT_STREAM_RESUME_ACK,
+              id: data.id
+            })
+          );
           break;
         }
 
         case MessageType.CF_AGENT_USE_CHAT_RESPONSE: {
+          // A frame of a reply this tab cleared while it streamed: it is
+          // the cleared chat's, and is not drawn. Its last frame ends it.
+          if (clearedRequestIdsRef.current.has(data.id)) {
+            if (data.done || data.error) {
+              clearedRequestIdsRef.current.delete(data.id);
+            }
+            return;
+          }
           if (data.done || data.error) {
             setUnresolvedObservedRequestId((current) =>
               current === data.id ? null : current
@@ -2386,33 +2737,88 @@ export function useAgentChat<
             setRecoveringRequestId(null);
           }
           reportTurnEnd(data);
-          if (customTransport.ownsRequest(data.id)) {
+          if (
+            (data.done || data.error) &&
+            continuedMessageRef.current?.requestId === data.id
+          ) {
+            // The message as the continuation left it. After this, the held
+            // parts go in front of that very message only: any other one
+            // under its id (the stored message, a regenerated reply, an
+            // app's edit) is shown as it is.
+            const continued = continuedMessageRef.current;
+            setMessages((current: ChatMessage[]) => {
+              continued.atEnd = current.find(
+                (message) => message.id === continued.messageId
+              );
+              continued.ended = true;
+              return current;
+            });
+            setContinuedMessageTick((tick) => tick + 1);
+          }
+          // A reply that starts anew (not a continuation) ends whatever was
+          // held for an earlier continuation.
+          if (
+            !data.continuation &&
+            continuedMessageRef.current &&
+            data.body?.includes('"start"')
+          ) {
+            try {
+              if (
+                (JSON.parse(data.body) as { type?: string }).type === "start"
+              ) {
+                continuedMessageRef.current = null;
+                setContinuedMessageTick((tick) => tick + 1);
+              }
+            } catch {
+              // Not a chunk.
+            }
+          }
+          // A reply that continues a stored message (a recovered attempt):
+          // what is stored of that message is kept, to be shown in front
+          // of the continuation while it streams (see `displayedMessages`).
+          if (
+            data.continuation &&
+            typeof data.messageId === "string" &&
+            data.body?.includes('"start"')
+          ) {
+            const continuedId = data.messageId;
+            let startsMessage = false;
+            try {
+              startsMessage =
+                (JSON.parse(data.body) as { type?: string }).type === "start";
+            } catch {
+              // Not a chunk: nothing starts.
+            }
+            if (startsMessage) {
+              // As the tab holds the message now. This runs in the frame's
+              // own event, before the SDK has read the same `start` from
+              // its stream and put the continuation's message in its place.
+              setMessages((current: ChatMessage[]) => {
+                const held = current.find(
+                  (message) => message.id === continuedId
+                );
+                continuedMessageRef.current = held
+                  ? {
+                      messageId: continuedId,
+                      parts: held.parts,
+                      requestId: data.id,
+                      replaced: false,
+                      ended: false,
+                      atEnd: undefined
+                    }
+                  : null;
+                return current;
+              });
+              setContinuedMessageTick((tick) => tick + 1);
+            }
+          }
+          if (localRequestIdsRef.current.has(data.id)) {
             if (data.body?.trim()) {
               try {
                 const chunkData = JSON.parse(data.body) as {
                   messageId?: string;
                   type?: string;
-                  continuationStart?: unknown;
                 };
-                if (
-                  data.replay &&
-                  data.continuation &&
-                  !customTransport.appliedChunks.isAppliedReplay(
-                    data.id,
-                    data
-                  ) &&
-                  chunkData.type === "start"
-                ) {
-                  // Restore the producer's prefix before AI SDK snapshots it.
-                  setMessages((messages: ChatMessage[]) =>
-                    messages.map((message) =>
-                      restoreContinuationMessage(
-                        message,
-                        chunkData.continuationStart
-                      )
-                    )
-                  );
-                }
                 if (
                   chunkData.type === "start" &&
                   typeof chunkData.messageId === "string"
@@ -2476,17 +2882,30 @@ export function useAgentChat<
             }
             if (data.done || data.error) {
               if (
-                customTransport.observedStream.status === "observing" &&
-                customTransport.observedStream.streamId === data.id
+                streamStateRef.current.status === "observing" &&
+                streamStateRef.current.streamId === data.id
               ) {
-                customTransport.transitionObserved({ type: "clear" });
+                streamStateRef.current = { status: "idle" };
                 setIsServerStreaming(false);
               }
-              customTransport.handleServerTurnCompleted(data.id, data);
+              // A turn closed into recovery is not over: Stop still cancels it.
+              if (data.outcome !== "recovering") {
+                customTransport.handleServerTurnCompleted(data.id);
+              }
+              const openedId =
+                localResponseIds.get(data.id) ??
+                (data.continuation ? data.messageId : undefined);
               restoreProtectedStreamingAssistant(localResponseIds.get(data.id));
+              // A stream that ended with nothing in it leaves no empty
+              // bubble behind: the server stores none.
+              if (openedId !== undefined) {
+                setMessages((current: ChatMessage[]) =>
+                  dropEmptyReply(current, openedId)
+                );
+              }
               localResponseIds.delete(data.id);
-              customTransport.releaseRequest(data.id);
-              customTransport.releaseRequest(data.id);
+              localRequestIdsRef.current.delete(data.id);
+              fallbackAckedResumeRequestIdsRef.current.delete(data.id);
               if (observedToolContinuationRequestIdRef.current === data.id) {
                 resetToolContinuation();
               }
@@ -2495,10 +2914,12 @@ export function useAgentChat<
           }
 
           let chunkData: unknown;
+          // A replayed end still ends the request below (the server tells a
+          // returning tab how a request it waited on ended).
           if (
             data.replay &&
-            (customTransport.observedStream.status !== "observing" ||
-              customTransport.observedStream.streamId !== data.id) &&
+            !data.done &&
+            streamStateRef.current.status !== "observing" &&
             !pendingReplayResumeRequestIdsRef.current.has(data.id)
           ) {
             return;
@@ -2509,31 +2930,32 @@ export function useAgentChat<
             data.done &&
             !data.error &&
             !(
-              customTransport.observedStream.status === "observing" &&
-              customTransport.observedStream.streamId === data.id
+              streamStateRef.current.status === "observing" &&
+              streamStateRef.current.streamId === data.id
             ) &&
             !pendingReplayResumeRequestIdsRef.current.has(data.id) &&
             observedToolContinuationRequestIdRef.current !== data.id
           ) {
             customTransport.appliedChunks.forget(data.id);
-            customTransport.handleServerTurnCompleted(data.id, data);
-            customTransport.releaseRequest(data.id);
+            customTransport.handleServerTurnCompleted(data.id);
+            fallbackAckedResumeRequestIdsRef.current.delete(data.id);
             break;
           }
           if (data.error) {
             pendingReplayResumeRequestIdsRef.current.delete(data.id);
             customTransport.appliedChunks.forget(data.id);
-            customTransport.handleServerTurnCompleted(data.id, data);
-            customTransport.releaseRequest(data.id);
+            customTransport.handleServerTurnCompleted(data.id);
+            fallbackAckedResumeRequestIdsRef.current.delete(data.id);
             setIsRecovering(false);
 
             if (
-              customTransport.observedStream.status === "idle" ||
-              customTransport.observedStream.streamId === data.id
+              streamStateRef.current.status === "idle" ||
+              streamStateRef.current.streamId === data.id
             ) {
-              const result = customTransport.transitionObserved({
+              const result = broadcastTransition(streamStateRef.current, {
                 type: "clear"
               });
+              streamStateRef.current = result.state;
               setIsServerStreaming(result.isStreaming);
             }
             if (observedToolContinuationRequestIdRef.current === data.id) {
@@ -2601,8 +3023,8 @@ export function useAgentChat<
             pendingReplayResumeRequestIdsRef.current.delete(data.id);
           }
           if (data.done) {
-            customTransport.handleServerTurnCompleted(data.id, data);
-            customTransport.releaseRequest(data.id);
+            customTransport.handleServerTurnCompleted(data.id);
+            fallbackAckedResumeRequestIdsRef.current.delete(data.id);
             // A terminal turn outcome resolves any in-progress recovery (#1620).
             if (data.outcome !== "recovering") setIsRecovering(false);
           }
@@ -2610,16 +3032,18 @@ export function useAgentChat<
             data.done &&
             observedToolContinuationRequestIdRef.current === data.id;
 
-          // Already-applied starts must not restore the original prefix while
-          // the ledger skips its deltas: that would erase the live content.
-          const alreadyApplied = appliedReplay;
+          // The replayed `start` still re-seeds the continuation accumulator
+          // from the current message, which already holds the applied chunks.
+          const alreadyApplied =
+            appliedReplay &&
+            (chunkData as { type?: string } | undefined)?.type !== "start";
           if (data.done) {
             customTransport.appliedChunks.forget(data.id);
           } else if (!alreadyApplied) {
             customTransport.appliedChunks.record(data.id, data.seq);
           }
 
-          const result = customTransport.transitionObserved({
+          const result = broadcastTransition(streamStateRef.current, {
             type: "response",
             streamId: data.id,
             messageId: nanoid(),
@@ -2628,9 +3052,17 @@ export function useAgentChat<
             error: data.error,
             replay: data.replay,
             replayComplete: data.replayComplete,
-            continuation: data.continuation
+            continuation: data.continuation,
+            continuationMessageId: data.continuation
+              ? data.messageId
+              : undefined
           });
 
+          streamStateRef.current = result.state;
+          // A server-started turn can stream here without a resume handshake
+          // (e.g. `continueLastTurn()`). Register it so `stop()` cancels it,
+          // like the resume-fallback path does (#2803).
+          if (result.isStreaming) customTransport.observeServerTurn(data.id);
           if (result.messagesUpdate) {
             setMessages(
               result.messagesUpdate as unknown as (
@@ -2639,15 +3071,6 @@ export function useAgentChat<
             );
           }
           setIsServerStreaming(result.isStreaming);
-          if (result.isStreaming) {
-            // Observing a broadcast turn renders a stop button (isStreaming
-            // drives the composer), but stop() only cancels what the transport
-            // knows about: AI SDK status is "ready" here, so Chat.stop() is a
-            // no-op and cancelActiveServerTurn() sends nothing without a
-            // registered request id. Register it, like the resume-fallback
-            // path above already does.
-            customTransport.observeServerTurn(data.id);
-          }
           if (completedObservedToolContinuation) {
             resetToolContinuation();
           }
@@ -2656,17 +3079,21 @@ export function useAgentChat<
       }
     }
 
+    const fallbackAckedResumeRequestIds =
+      fallbackAckedResumeRequestIdsRef.current;
+
     let socketIsOpen = false;
     let sawClose = false;
     let disposed = false;
 
     const clearFallbackObserver = () => {
-      if (customTransport.observedStream.status === "observing") {
-        setUnresolvedObservedRequestId(customTransport.observedStream.streamId);
+      if (streamStateRef.current.status === "observing") {
+        setUnresolvedObservedRequestId(streamStateRef.current.streamId);
       }
-      const result = customTransport.transitionObserved({
+      const result = broadcastTransition(streamStateRef.current, {
         type: "clear"
       });
+      streamStateRef.current = result.state;
       setIsServerStreaming(result.isStreaming);
       if (observedToolContinuationRequestIdRef.current !== null) {
         resetToolContinuation();
@@ -2689,7 +3116,8 @@ export function useAgentChat<
           agentRef.current.send(
             JSON.stringify({
               type: MessageType.CF_AGENT_STREAM_RESUME_REQUEST,
-              probeId: idleProbeId
+              probeId: idleProbeId,
+              ...customTransport.resumeRequestIds()
             })
           );
         }
@@ -2723,7 +3151,7 @@ export function useAgentChat<
       socketIsOpen = false;
       sawClose = true;
       serverReportsRecovery = false;
-      customTransport.resetObserverResumes();
+      fallbackAckedResumeRequestIds.clear();
       // Streaming protection keeps a live local assistant ahead of behind
       // snapshots until its done/error frame. The transport ends every local
       // stream on close, and that frame never arrives here, so the cut-off
@@ -2743,7 +3171,7 @@ export function useAgentChat<
       if (!resume) {
         idleProbeNeeded ||=
           unfinishedTurnId !== null ||
-          customTransport.observedStream.status === "observing" ||
+          streamStateRef.current.status === "observing" ||
           unresolvedObservedRequestIdRef.current !== null ||
           recoveringRequestIdRef.current !== null;
         clearFallbackObserver();
@@ -2754,11 +3182,6 @@ export function useAgentChat<
       socketIsOpen = true;
       if (!sawClose) return;
       sawClose = false;
-      // The replacement socket can refresh the canonical transcript before
-      // offering its current stream. A prior stream's accumulator/protection
-      // must not overwrite content that arrived while we were disconnected.
-      customTransport.transitionObserved({ type: "clear" });
-      protectedStreamingAssistantRef.current = null;
       reconnectProbePendingRef.current = true;
       tryPendingReconnectProbe();
     }
@@ -2766,12 +3189,6 @@ export function useAgentChat<
     agent.addEventListener("message", onAgentMessage);
     agent.addEventListener("close", onAgentClose);
     agent.addEventListener("open", onAgentOpen);
-    const releaseAgentChatReplaySubscription = _drainAgentChatReplayFrames(
-      agent,
-      (data) => {
-        onAgentMessage(new MessageEvent("message", { data }));
-      }
-    );
 
     return () => {
       disposed = true;
@@ -2782,9 +3199,8 @@ export function useAgentChat<
       agent.removeEventListener("message", onAgentMessage);
       agent.removeEventListener("close", onAgentClose);
       agent.removeEventListener("open", onAgentOpen);
-      releaseAgentChatReplaySubscription();
-      customTransport.resetObserverResumes();
-      customTransport.transitionObserved({ type: "clear" });
+      fallbackAckedResumeRequestIds.clear();
+      streamStateRef.current = { status: "idle" };
       setIsServerStreaming(false);
       setUnresolvedObservedRequestId(null);
       setIsRecovering(false);
@@ -2809,7 +3225,8 @@ export function useAgentChat<
     resetLocalChatState,
     invalidateResumeGeneration,
     setRecoveringRequestId,
-    destination
+    setQueuedMessages,
+    releaseHeldSocketError
   ]);
 
   // Own mount/chat-generation resumption so StrictMode, reconnects, tool
@@ -2892,52 +3309,115 @@ export function useAgentChat<
   // in place with the existing ID, rather than relying on ID resolution
   // when sendMessage() is called later.
   const addToolApprovalResponseAndNotifyServer: typeof addToolApprovalResponse =
-    useCallback(
-      (args) => {
-        const { id: approvalId, approved } = args;
+    (args) => {
+      const { id: approvalId, approved } = args;
 
-        // Find the toolCallId from the approval ID
-        // The approval ID is stored on the tool part's approval.id field
-        let toolCallId: string | undefined;
-        setMessages((currentMessages: ChatMessage[]) => {
-          for (const msg of currentMessages) {
-            for (const part of msg.parts) {
-              if (
-                "toolCallId" in part &&
-                "approval" in part &&
-                (part.approval as { id?: string })?.id === approvalId
-              ) {
-                toolCallId = part.toolCallId as string;
-                return currentMessages;
-              }
+      // Find the toolCallId from the approval ID
+      // The approval ID is stored on the tool part's approval.id field
+      let toolCallId: string | undefined;
+      let toolName: string | undefined;
+      setMessages((currentMessages: ChatMessage[]) => {
+        for (const msg of currentMessages) {
+          for (const part of msg.parts) {
+            if (
+              "toolCallId" in part &&
+              "approval" in part &&
+              (part.approval as { id?: string })?.id === approvalId
+            ) {
+              toolCallId = part.toolCallId as string;
+              toolName = isToolUIPart(part) ? getToolName(part) : undefined;
+              return currentMessages;
             }
           }
-          return currentMessages;
-        });
-
-        if (toolCallId) {
-          // Send approval to server first (server updates message in place)
-          sendToolApprovalToServer(toolCallId, approved);
-        } else {
-          console.warn(
-            `[useAgentChat] addToolApprovalResponse: Could not find toolCallId for approval ID "${approvalId}". ` +
-              "Server will not be notified, which may cause duplicate messages."
-          );
         }
+        return currentMessages;
+      });
 
-        // Call AI SDK's addToolApprovalResponse for local state update
-        addToolApprovalResponse(args);
-      },
-      [setMessages, sendToolApprovalToServer, addToolApprovalResponse]
+      if (toolCallId) {
+        // Send approval to server first (server updates message in place)
+        // An approved tool the page declared is run by the page: its
+        // result asks for the continuation, not the approval. A request
+        // sent now would hold a call with no result.
+        const pageRuns =
+          approved &&
+          toolName !== undefined &&
+          tools !== undefined &&
+          Object.hasOwn(tools, toolName);
+        // Only the tab that sends the approval runs the call.
+        if (pageRuns) approvedHere.current.add(toolCallId);
+        sendToolApprovalToServer(toolCallId, approved, approvalId, pageRuns);
+      } else {
+        console.warn(
+          `[useAgentChat] addToolApprovalResponse: Could not find toolCallId for approval ID "${approvalId}". ` +
+            "Server will not be notified, which may cause duplicate messages."
+        );
+      }
+
+      // Call AI SDK's addToolApprovalResponse for local state update
+      addToolApprovalResponse(args);
+    };
+
+  // A reply that continues a stored message is one message while it
+  // streams: what the tab held of it, then the continuation. An AI SDK that
+  // continues the message itself already shows it that way; one that
+  // starts the continuation as a message of its own (under the same id)
+  // shows only the continuation, so the held parts are put in front.
+  const withContinuedParts = useMemo(() => {
+    const continued = continuedMessageRef.current;
+    if (!continued) return chatMessages;
+    return chatMessages.map((message) => {
+      if (message.id !== continued.messageId) return message;
+      // A message the server sent (a list, an update) is the stored one:
+      // shown as it is, and it says nothing of what the SDK does.
+      if (serverMessagesRef.current.has(message)) return message;
+      // The SDK's own message for the continuation does not begin with
+      // the held parts when it first shows: from then on they go in front
+      // (told by what the SDK shows first, not later: a continuation may
+      // repeat the held text and go on).
+      if (
+        !continued.ended &&
+        !beginsWithParts(message.parts, continued.parts)
+      ) {
+        continued.replaced = true;
+        resumeStartsNewMessageRef.current = true;
+      }
+      if (!continued.replaced) return message;
+      // After the request's end, any message but the one the continuation
+      // left is shown as it is too (an app's edit, a reply written again).
+      return continued.ended && message !== continued.atEnd
+        ? message
+        : { ...message, parts: [...continued.parts, ...message.parts] };
+    });
+    // The tick says the ref changed.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatMessages, continuedMessageTick]);
+
+  // Let the held parts go once the continuation has ended and the message
+  // is no longer the one it left (or holds them itself): nothing is put in
+  // front of whatever stands under that id afterwards.
+  useEffect(() => {
+    const continued = continuedMessageRef.current;
+    if (!continued?.ended) return;
+    const message = chatMessages.find(
+      (candidate) => candidate.id === continued.messageId
     );
+    if (
+      !message ||
+      message !== continued.atEnd ||
+      serverMessagesRef.current.has(message)
+    ) {
+      continuedMessageRef.current = null;
+      setContinuedMessageTick((tick) => tick + 1);
+    }
+  }, [chatMessages, continuedMessageTick]);
 
   // Fix for issue #728: Merge client-side tool results with messages
   // so tool parts show output-available immediately after execution
   const messagesWithToolResults = useMemo(() => {
     if (clientToolResults.size === 0) {
-      return chatMessages;
+      return withContinuedParts;
     }
-    return chatMessages.map((msg) => ({
+    return withContinuedParts.map((msg) => ({
       ...msg,
       parts: msg.parts.map((p) => {
         if (
@@ -2955,7 +3435,12 @@ export function useAgentChat<
         };
       })
     })) as ChatMessage[];
-  }, [chatMessages, clientToolResults]);
+  }, [withContinuedParts, clientToolResults]);
+
+  const displayedMessages = useMemo(
+    () => drawQueuedLast(messagesWithToolResults, queuedMessages),
+    [messagesWithToolResults, queuedMessages]
+  );
 
   // Cleanup stale entries from clientToolResults when messages change
   // to prevent memory leak in long conversations.
@@ -3047,6 +3532,16 @@ export function useAgentChat<
     }
     for (const part of lastAssistantMessage.parts) {
       if (!isToolUIPart(part)) continue;
+      // An approved call of a tool the page declared is the page's to run:
+      // it is pending while its `onToolCall` runs.
+      if (
+        part.state === "approval-responded" &&
+        part.approval.approved === true &&
+        approvedHere.current.has(part.toolCallId)
+      ) {
+        if (pendingOnToolCallIds.has(part.toolCallId)) return true;
+        continue;
+      }
       if (part.state !== "input-available") continue;
       const toolName = getToolName(part);
       if (toolsRequiringConfirmation.includes(toolName)) continue;
@@ -3057,15 +3552,94 @@ export function useAgentChat<
   })();
 
   const effectiveIsServerStreaming =
-    isServerStreaming || hasPendingClientToolCalls;
+    isServerStreaming ||
+    pendingServerTurnId !== null ||
+    hasPendingClientToolCalls;
   const isStreaming = status === "streaming" || effectiveIsServerStreaming;
+
+  // A socket that closed while a reply streamed ends the local stream with
+  // an error (#2013). While this tab can still resume that reply (resume is
+  // on, its turn's end is unresolved, and the connection has not given up),
+  // it is reconnecting, not failed: the status reads `submitted` and no
+  // error is shown. A resume that says nothing streams shows the error.
+  const reconnectingToReply =
+    resume &&
+    useChatHelpers.status === "error" &&
+    useChatHelpers.error?.message === SOCKET_CLOSED_MID_STREAM &&
+    socketErrorHeld &&
+    unresolvedObservedRequestId !== null &&
+    !agent.connectionError;
+
+  // A connection that has given up will not resume the reply: the app
+  // hears the error it was spared.
+  const connectionGaveUp = Boolean(agent.connectionError);
+  useEffect(() => {
+    if (connectionGaveUp) releaseHeldSocketError(true);
+  }, [connectionGaveUp, releaseHeldSocketError]);
+
+  // A failed reply stays failed until a request starts or the error is
+  // cleared. Older AI SDK versions keep the `error` status through a resume
+  // that finds nothing to resume; newer ones set `ready` then, which would
+  // show a failed reply as fine. The hook keeps the error itself and
+  // reports it while the SDK says `ready`.
+  const shownChatId = stableChatIdRef.current;
+  if (statusChatIdRef.current !== shownChatId) {
+    // Another chat: nothing kept for the last one says anything here. In
+    // the render that switches, newer AI SDK versions still report the
+    // last chat's status; an error seen in that render is the last chat's.
+    statusChatIdRef.current = shownChatId;
+    keptErrorRef.current = null;
+    sendPendingRef.current = null;
+    lastChatsErrorRef.current = useChatHelpers.status === "error";
+  } else if (useChatHelpers.status !== "error") {
+    lastChatsErrorRef.current = false;
+  }
+  if (lastChatsErrorRef.current) {
+    // Still the last chat's error: not this chat's to keep.
+  } else if (useChatHelpers.status === "error") {
+    keptErrorRef.current = {
+      chatId: shownChatId,
+      error: useChatHelpers.error ?? new Error("Chat error")
+    };
+  } else if (useChatHelpers.status !== "ready") {
+    keptErrorRef.current = null;
+  }
+  const keptError =
+    useChatHelpers.status === "ready"
+      ? (keptErrorRef.current?.error ?? null)
+      : null;
+  // A request this tab just sent is under way until it streams, fails or
+  // ends. Newer AI SDK versions set `ready` when an earlier resume probe
+  // finds nothing, even while that request runs: the status then still
+  // reads `submitted`.
+  if (
+    useChatHelpers.status !== "ready" &&
+    useChatHelpers.status !== "submitted"
+  ) {
+    sendPendingRef.current = null;
+  }
+  const sendPending =
+    useChatHelpers.status === "ready" && sendPendingRef.current !== null;
+  const sdkClearError = useChatHelpers.clearError;
+  const clearErrorAndKept = useCallback(() => {
+    keptErrorRef.current = null;
+    sdkClearError();
+    // The SDK may already say `ready` (the error was only kept): its own
+    // clear changes nothing then, so the hook draws again itself.
+    setSendPendingTick((tick) => tick + 1);
+  }, [sdkClearError]);
 
   return {
     ...useChatHelpers,
+    ...(keptError && { status: "error" as const, error: keptError }),
+    ...(sendPending && { status: "submitted" as const, error: undefined }),
+    ...(reconnectingToReply && {
+      status: "submitted" as const,
+      error: undefined
+    }),
+    clearError: clearErrorAndKept,
     resumeStream,
-    messages: messagesWithToolResults,
-    /** True once a server transcript or message update has been applied for this destination. */
-    hasReceivedMessages,
+    messages: displayedMessages,
     isServerStreaming: effectiveIsServerStreaming,
     isStreaming,
     /**
@@ -3078,16 +3652,6 @@ export function useAgentChat<
     isRecovering,
     isToolContinuation,
     connectionError: agent.connectionError ?? null,
-    canRecoverCurrentTurn: () => {
-      if (!resume) return false;
-      const chatId = stableChatIdRef.current;
-      return (
-        (chatId !== null && customTransport.hasUnacknowledgedRequest(chatId)) ||
-        customTransport.activeServerTurnId !== null ||
-        unresolvedObservedRequestIdRef.current !== null ||
-        recoveringRequestIdRef.current !== null
-      );
-    },
     sendMessage: sendMessageWithStreamingProtection,
     stop: stopWithToolContinuationAbort,
     /**
@@ -3106,6 +3670,16 @@ export function useAgentChat<
      */
     addToolApprovalResponse: addToolApprovalResponseAndNotifyServer,
     clearHistory: () => {
+      // A reply that is streaming is the cleared chat's. Its stream ends
+      // here, in this tab; a chunk still on its way is not drawn into the
+      // empty chat (see `clearedWhileActiveRef`).
+      if (status === "streaming" || status === "submitted") {
+        clearedWhileActiveRef.current = true;
+        for (const id of localRequestIdsRef.current) {
+          clearedRequestIdsRef.current.add(id);
+        }
+        void stop();
+      }
       resetLocalChatState();
       agent.send(
         JSON.stringify({
@@ -3113,12 +3687,28 @@ export function useAgentChat<
         })
       );
     },
+    /**
+     * Set the messages this tab shows. It sees and returns the list the hook
+     * returns, queued messages included. A queued message it leaves out is
+     * no longer drawn here, but it is not withdrawn: the server still
+     * stores and answers it when its turn starts, and the next message list
+     * brings it back. Stop its request to keep it from being answered.
+     */
     setMessages: (messagesOrUpdater: Parameters<typeof setMessages>[0]) => {
       setMessages((currentMessages: ChatMessage[]) => {
+        // The caller sees and sets the list the hook returns, queued
+        // messages included. Queued messages it keeps stay apart and are
+        // drawn last; the ones it leaves out go.
+        const waiting = queuedMessagesRef.current;
         const resolvedMessages =
           typeof messagesOrUpdater === "function"
-            ? messagesOrUpdater(currentMessages)
+            ? messagesOrUpdater(drawQueuedLast(currentMessages, waiting))
             : messagesOrUpdater;
+        if (waiting.length > 0) {
+          const ids = new Set(resolvedMessages.map((m) => m.id));
+          const kept = waiting.filter((m) => ids.has(m.id));
+          if (kept.length !== waiting.length) setQueuedMessages(kept);
+        }
 
         if (resolvedMessages.length === 0) {
           markInitialMessagesSeeded();
@@ -3131,7 +3721,9 @@ export function useAgentChat<
             })
           );
         }
-        return resolvedMessages;
+        if (waiting.length === 0) return resolvedMessages;
+        const queuedIds = new Set(waiting.map((m) => m.id));
+        return resolvedMessages.filter((m) => !queuedIds.has(m.id));
       });
     }
   };

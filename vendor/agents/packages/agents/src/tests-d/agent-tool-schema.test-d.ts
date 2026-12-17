@@ -3,10 +3,7 @@ import { jsonSchema, type FlexibleSchema, type InferToolInput } from "ai";
 import * as v from "valibot";
 import { z } from "zod";
 import { agentTool } from "../agent-tools";
-import type {
-  AgentToolCollectionMessage,
-  ChatCapableAgentClass
-} from "../agent-tool-types";
+import type { ChatCapableAgentClass } from "../agent-tool-types";
 
 const inputSchema = jsonSchema<{ query: string }>({
   type: "object",
@@ -96,35 +93,3 @@ standardInput.topic satisfies string;
 
 // @ts-expect-error Standard Schema inference must not make input optional
 const _missingStandardInput: typeof standardInput = undefined;
-
-const collectionEvents: AgentToolCollectionMessage["event"][] = [
-  { kind: "collection", status: "loading" },
-  { kind: "collection", status: "ready", runIds: [] },
-  { kind: "collection", status: "error", error: "Could not read the roster" }
-];
-void collectionEvents;
-
-// @ts-expect-error A ready collection always carries its authoritative roster.
-const readyWithoutRoster: AgentToolCollectionMessage["event"] = {
-  kind: "collection",
-  status: "ready"
-};
-void readyWithoutRoster;
-
-// @ts-expect-error An error collection always carries its diagnostic.
-const errorWithoutDiagnostic: AgentToolCollectionMessage["event"] = {
-  kind: "collection",
-  status: "error"
-};
-void errorWithoutDiagnostic;
-
-// A collection error is roster-wide; a single unreadable run is logged and
-// skipped server-side rather than downgrading the enumerated roster.
-const errorForOneRun: AgentToolCollectionMessage["event"] = {
-  kind: "collection",
-  status: "error",
-  error: "Could not read the child",
-  // @ts-expect-error An error collection never names one run.
-  runId: "retained-run"
-};
-void errorForOneRun;

@@ -9,19 +9,23 @@ import { doRuntimeAwaitTransform } from "./vite";
 // below; browser AsyncLocalStorage and the full Vite transform are real.
 test("transformed Agent methods retain sync returns and async cold-start admission", async () => {
   const sdkSource = readFileSync(
-    new URL("../vendor/agents/packages/agents/src/index.ts", import.meta.url),
+    new URL("../vendor/agents/packages/agents/src/agent-invocation.ts", import.meta.url),
     "utf8",
   );
-  const declarations = parseSync("agent.ts", sdkSource).program.body.filter(
-    (node) =>
-      (node.type === "FunctionDeclaration" && node.id?.name === "withAgentContext") ||
-      (node.type === "VariableDeclaration" &&
-        node.declarations.some(
-          (declaration) =>
-            declaration.id.type === "Identifier" &&
-            ["AsyncFunction", "agentContextWrappers"].includes(declaration.id.name),
-        )),
-  );
+  const declarations = parseSync("agent-invocation.ts", sdkSource)
+    .program.body.map((node) =>
+      node.type === "ExportNamedDeclaration" && node.declaration ? node.declaration : node,
+    )
+    .filter(
+      (node) =>
+        (node.type === "FunctionDeclaration" && node.id?.name === "withAgentContext") ||
+        (node.type === "VariableDeclaration" &&
+          node.declarations.some(
+            (declaration) =>
+              declaration.id.type === "Identifier" &&
+              ["AsyncFunction", "agentContextWrappers"].includes(declaration.id.name),
+          )),
+    );
   expect(declarations.some((node) => node.type === "FunctionDeclaration")).toBe(true);
   const wrapper = declarations.map((node) => sdkSource.slice(node.start, node.end)).join("\n");
   const actorId = "/agent-context.actor.js";

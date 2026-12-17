@@ -131,6 +131,7 @@ function printNode(
     if (Object.hasOwn(schema, "const"))
       return nullable(printLiteral(schema.const), schema);
     if (Array.isArray(schema.type)) {
+      if (schema.type.length === 0) return "unknown";
       return nullable(
         union(
           schema.type.map((type) => print({ ...schema, type, nullable: false }))

@@ -1,28 +1,33 @@
-import {
-  ClientReadiness,
-  socketDestinationKey,
-  parseClientFrame
-} from "./client-connection";
-import { JsonRpcClient, nativeCall, NativeCallQueue } from "./client-rpc";
 import type { PartySocket } from "partysocket";
 import { usePartySocket } from "partysocket/react";
 import { useCallback, useRef, use, useMemo, useState, useEffect } from "react";
-import type { MCPServersState } from "./";
+import type { MCPServersState, RPCRequest, RPCResponse } from "./";
 import type {
   AgentConnectionError,
-  AgentMethodCall,
+  AgentPromiseReturnType,
   AgentStub,
   CallOptions,
+  OptionalAgentMethods,
+  RequiredAgentMethods,
+  StreamOptions,
   UntypedAgentStub
 } from "./client";
-import type { Method } from "./serializable";
+import type { ClientParameters } from "./serializable";
 import {
-  AgentConnectionClosedError,
   createStubProxy,
   DEFAULT_CALL_TIMEOUT_MS,
   AgentConnectionError as AgentConnectionErrorCtor,
-  createCloseClassifier
+  createCloseClassifier,
+  nativeCall,
+  NativeCallQueue,
+  splitCallOptions
 } from "./client";
+import {
+  firstRetryDelay,
+  isLocalClose,
+  reconnectDefaults,
+  reconnectTimingFor
+} from "./reconnect-timing";
 import {
   boundCapnWebSocket,
   type CapnWebSocket
@@ -34,7 +39,11 @@ import {
 } from "./websockets/transport-protocol";
 import { buildSubAgentPathUnchecked } from "./sub-routing";
 import { SOCKET_ADDRESS_PENDING } from "./socket-address";
-import { camelCaseToKebabCase } from "./utils";
+import {
+  camelCaseToKebabCase,
+  normalizeBasePath,
+  normalizePrefix
+} from "./utils";
 import { MessageType } from "./types";
 
 export type { AgentTransport } from "./websockets/transport-protocol";
@@ -42,29 +51,11 @@ import {
   agentToolEventDedupeKey,
   applyAgentToolEvent,
   createAgentToolEventState,
-  type AgentToolCollectionState,
   type AgentToolEventMessage,
   type AgentToolEventState,
   type AgentToolRunPart,
   type AgentToolRunState
 } from "./chat/agent-tools";
-import {
-  isAgentToolCollectionMessage,
-  parseAgentToolProjectionMessage
-} from "./agent-tool-types";
-import { CHAT_MESSAGE_TYPES } from "./chat/protocol";
-export { agentToolRunMayExecute } from "./agent-tool-types";
-
-const AGENT_CHAT_REPLAY_MESSAGE_TYPES = new Set<string>([
-  CHAT_MESSAGE_TYPES.CHAT_MESSAGES,
-  CHAT_MESSAGE_TYPES.USE_CHAT_RESPONSE,
-  CHAT_MESSAGE_TYPES.CHAT_CLEAR,
-  CHAT_MESSAGE_TYPES.STREAM_RESUMING,
-  CHAT_MESSAGE_TYPES.STREAM_RESUME_NONE,
-  CHAT_MESSAGE_TYPES.STREAM_PENDING,
-  CHAT_MESSAGE_TYPES.MESSAGE_UPDATED,
-  CHAT_MESSAGE_TYPES.CHAT_RECOVERING
-]);
 
 type QueryObject = Record<string, string | null>;
 type TerminalReconnectOptions = {
@@ -78,6 +69,61 @@ interface CacheEntry {
 
 const queryCache = new Map<string, CacheEntry>();
 
+type SocketDestination = {
+  host?: string;
+  basePath?: string;
+  party?: string;
+  prefix?: string;
+  room?: string;
+  path?: string;
+  protocol?: string;
+  protocols?: unknown;
+};
+
+function socketDestinationKey(options: SocketDestination): string {
+  return JSON.stringify([
+    options.host ?? null,
+    options.basePath ?? null,
+    options.party ?? null,
+    options.prefix ?? null,
+    options.room ?? null,
+    options.path ?? null,
+    options.protocol ?? null,
+    options.protocols ?? null
+  ]);
+}
+
+type ReadyEntry = {
+  promise: Promise<void>;
+  resolve: () => void;
+  resolved: boolean;
+};
+
+function createReadyEntry(): ReadyEntry {
+  let resolvePromise!: () => void;
+  const entry: ReadyEntry = {
+    promise: new Promise<void>((r) => {
+      resolvePromise = r;
+    }),
+    resolved: false,
+    resolve: () => {
+      entry.resolved = true;
+      resolvePromise();
+    }
+  };
+  return entry;
+}
+
+/**
+ * Sockets that opened since their last close. PartySocket reports a failed
+ * upgrade with the same synthetic close as `reconnect()`; a failed upgrade
+ * never opened, so only a socket that did can have closed on purpose. A
+ * `reconnect()` during a handshake is therefore treated as a failure and
+ * waits the reconnect delay; the hook's own internal reconnects make the
+ * call itself no signal.
+ */
+const openedSockets = new WeakSet<PartySocket>();
+
 /** The host `usePartySocket` connects to when none is given. */
 function defaultSocketHost(): string {
   return typeof window !== "undefined"
@@ -85,11 +131,41 @@ function defaultSocketHost(): string {
     : "dummy-domain.com";
 }
 
-function createCacheKey<State>(
-  options: UseAgentOptions<State>,
-  deps: unknown[]
+function createCacheKey(
+  agentNamespace: string,
+  name: string | undefined,
+  subChainOrDeps: ReadonlyArray<{ agent: string; name: string }> | unknown[],
+  deps?: unknown[]
 ): string {
-  return JSON.stringify([getAgentConnectionKey(options), deps]);
+  // Backwards-compatible overload: if called with 3 args, the third
+  // argument is `deps` and `subChain` defaults to empty. With 4 args,
+  // the third is the sub-chain. This keeps existing callers (and
+  // the `_testUtils` surface) working while letting new callers
+  // include the nested chain in the cache key.
+  //
+  // Empty sub-chain must produce the same key as the old 3-arg
+  // form, so nested-addressing code can opt-in without invalidating
+  // existing caches.
+  if (deps === undefined) {
+    return JSON.stringify([
+      agentNamespace,
+      name || "default",
+      ...(subChainOrDeps as unknown[])
+    ]);
+  }
+  const subChain = subChainOrDeps as ReadonlyArray<{
+    agent: string;
+    name: string;
+  }>;
+  if (subChain.length === 0) {
+    return JSON.stringify([agentNamespace, name || "default", ...deps]);
+  }
+  return JSON.stringify([
+    agentNamespace,
+    name || "default",
+    subChain.map((s) => [s.agent, s.name]),
+    ...deps
+  ]);
 }
 
 /** Build a URL path tail `/sub/{agent-kebab}/{name}/...` from a sub chain. */
@@ -265,35 +341,29 @@ export type UseAgentOptions<State = unknown> = Omit<
     onConnectionError?: (error: AgentConnectionError) => void;
   };
 
-/** Canonical hook destination, independent of refreshed credentials and callbacks. */
-export function getAgentConnectionKey<State>(
-  options: UseAgentOptions<State>
-): string {
-  const path = buildSubPath(options.sub ?? [], options.path);
-  const socketOptions = options.basePath
-    ? {
-        ...options,
-        host: options.host || defaultSocketHost(),
-        path: path || undefined
-      }
-    : {
-        ...options,
-        host: options.host || defaultSocketHost(),
-        party: camelCaseToKebabCase(options.agent),
-        prefix: options.prefix ?? "agents",
-        room: options.name || "default",
-        path: path || undefined
-      };
-  return JSON.stringify([
-    socketDestinationKey(socketOptions),
-    options.transport ?? "cf-websocket"
-  ]);
-}
+type OptionalArgsAgentMethodCall<AgentT> = <
+  K extends keyof OptionalAgentMethods<AgentT>
+>(
+  method: K,
+  args?: ClientParameters<OptionalAgentMethods<AgentT>[K]>,
+  options?: CallOptions | StreamOptions
+) => AgentPromiseReturnType<AgentT, K>;
+
+type RequiredArgsAgentMethodCall<AgentT> = <
+  K extends keyof RequiredAgentMethods<AgentT>
+>(
+  method: K,
+  args: ClientParameters<RequiredAgentMethods<AgentT>[K]>,
+  options?: CallOptions | StreamOptions
+) => AgentPromiseReturnType<AgentT, K>;
+
+type AgentMethodCall<AgentT> = OptionalArgsAgentMethodCall<AgentT> &
+  RequiredArgsAgentMethodCall<AgentT>;
 
 type UntypedAgentMethodCall = <T = unknown>(
   method: string,
   args?: unknown[],
-  options?: CallOptions
+  options?: CallOptions | StreamOptions
 ) => Promise<T>;
 
 /**
@@ -308,7 +378,6 @@ export function useAgent<State = unknown>(
   path: ReadonlyArray<{ agent: string; name: string }>;
   identified: boolean;
   ready: Promise<void>;
-  connectionKey: string;
   state: State | undefined;
   connectionError: AgentConnectionError | null;
   setState: (state: State) => void;
@@ -317,11 +386,9 @@ export function useAgent<State = unknown>(
   getHttpUrl: () => string;
 };
 export function useAgent<
-  AgentT extends
-    | {
-        get state(): State;
-      }
-    | Record<string, Method>,
+  AgentT extends {
+    get state(): State;
+  },
   State
 >(
   options: UseAgentOptions<State>
@@ -331,7 +398,6 @@ export function useAgent<
   path: ReadonlyArray<{ agent: string; name: string }>;
   identified: boolean;
   ready: Promise<void>;
-  connectionKey: string;
   state: State | undefined;
   connectionError: AgentConnectionError | null;
   setState: (state: State) => void;
@@ -348,7 +414,6 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   path: ReadonlyArray<{ agent: string; name: string }>;
   identified: boolean;
   ready: Promise<void>;
-  connectionKey: string;
   state: State | undefined;
   connectionError: AgentConnectionError | null;
   setState: (state: State) => void;
@@ -424,7 +489,37 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     [options.agent, options.name, subChain]
   );
 
-  const [rpc] = useState(() => new JsonRpcClient());
+  // Keep track of pending RPC calls.
+  //
+  // Each entry is tagged with the socket the request was transmitted on
+  // (`sentOn`). Requests are only handed to a socket once it's OPEN —
+  // until then they stay queued here (`sentOn: null`). This matters
+  // because `usePartySocket` *replaces* the socket object whenever
+  // connection options change (async query refresh, path change, etc.):
+  // anything buffered inside a replaced socket is lost forever, and a
+  // call transmitted on a replaced socket can never receive its
+  // response. Tagging lets us:
+  // - flush still-queued requests on whichever socket connects next
+  //   (safe: they were never transmitted, so no double-execution risk)
+  // - reject calls transmitted on a socket that closed or was replaced
+  //   (their response can never arrive)
+  // - avoid rejecting calls in flight on the *new* socket when a stale
+  //   close event from an old socket trickles in
+  const pendingCallsRef = useRef(
+    new Map<
+      string,
+      {
+        resolve: (value: unknown) => void;
+        reject: (error: Error) => void;
+        stream?: StreamOptions;
+        timeoutId?: ReturnType<typeof setTimeout>;
+        /** Serialized RPC request, kept so it can be (re)transmitted */
+        request: string;
+        /** Socket the request was transmitted on; null while queued */
+        sentOn: PartySocket | null;
+      }
+    >()
+  );
 
   // Always points at the socket from the latest render. `call`,
   // `setState`, and the queue-flushing logic go through this ref so
@@ -437,21 +532,53 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   );
   defaultCallTimeoutRef.current = defaultCallTimeout ?? DEFAULT_CALL_TIMEOUT_MS;
 
+  /** Reject (and remove) every pending call transmitted on `socket`. */
+  const rejectCallsSentOn = (socket: PartySocket, reason: string) => {
+    const error = new Error(reason);
+    for (const [id, pending] of pendingCallsRef.current) {
+      if (pending.sentOn === socket) {
+        if (pending.timeoutId) clearTimeout(pending.timeoutId);
+        pendingCallsRef.current.delete(id);
+        pending.reject(error);
+        pending.stream?.onError?.(reason);
+      }
+    }
+  };
+
+  /** Transmit queued (never-sent) calls if the live socket is open. */
   const flushQueuedCalls = () => {
     const socket = socketRef.current;
     if (!socket || socket.readyState !== socket.OPEN) return;
-    rpc.flush(socket);
+    for (const pending of pendingCallsRef.current.values()) {
+      if (pending.sentOn === null) {
+        socket.send(pending.request);
+        pending.sentOn = socket;
+      }
+    }
     const native =
       transportRef.current === "capnweb" ? capnWebRef.current : null;
     if (native) nativeQueueRef.current.flush(native);
   };
 
-  const rejectQueuedCalls = (error: Error) => {
-    nativeQueueRef.current.rejectAll(error);
-    rpc.discardQueued(error);
+  /** Reject (and remove) every still-queued (never transmitted) call. */
+  const rejectQueuedCalls = (reason: string) => {
+    nativeQueueRef.current.rejectAll(reason);
+    const error = new Error(reason);
+    for (const [id, pending] of pendingCallsRef.current) {
+      if (pending.sentOn === null) {
+        if (pending.timeoutId) clearTimeout(pending.timeoutId);
+        pendingCallsRef.current.delete(id);
+        pending.reject(error);
+        pending.stream?.onError?.(reason);
+      }
+    }
   };
 
-  const cacheKey = createCacheKey(options, queryDeps ?? []);
+  const cacheKey = useMemo(
+    () =>
+      createCacheKey(agentNamespace, options.name, subChain, queryDeps || []),
+    [agentNamespace, options.name, subChain, queryDeps]
+  );
 
   // Track current cache key in a ref for use in onClose handler.
   // This ensures we invalidate the correct cache entry when the connection closes,
@@ -553,11 +680,22 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     }
   }
 
-  // Re-enable socket after async query resolves
+  // Re-enable socket after async query resolves. Fresh parameters make
+  // PartySocket open a new socket, whose first dial has no delay; after a
+  // drop (not a clean local close) wait until this hook's reconnect time
+  // first, so the clients of an Agent that restarted do not all come back
+  // at once. The time is fixed at the drop, so query refreshes arriving
+  // meanwhile do not push it back.
+  const reopenAtRef = useRef(0);
   useEffect(() => {
-    if (awaitingQueryRefresh && resolvedQuery !== undefined) {
+    if (!awaitingQueryRefresh || resolvedQuery === undefined) return;
+    const delay = reopenAtRef.current - Date.now();
+    if (delay <= 0) {
       setAwaitingQueryRefresh(false);
+      return;
     }
+    const timer = setTimeout(() => setAwaitingQueryRefresh(false), delay);
+    return () => clearTimeout(timer);
   }, [awaitingQueryRefresh, resolvedQuery]);
 
   // Track agent state for reactivity — updated on server broadcasts and client setState
@@ -566,19 +704,6 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     useState<AgentConnectionError | null>(null);
   const connectionErrorRef = useRef<AgentConnectionError | null>(null);
   const connectionErrorAddressKeyRef = useRef<string | null>(null);
-  // Holds agent-tool frames delivered before a `useAgentToolEvents`
-  // subscriber attaches (see AgentToolReplayBuffer). Keep it across socket
-  // replacements at the same address and register it before effects attach.
-  const agentToolReplayRef = useRef<AgentToolReplayBuffer>({
-    frames: [],
-    drained: false
-  });
-  const agentChatReplayRef = useRef<AgentChatReplayBuffer>({
-    frames: [],
-    subscribers: 0,
-    overflowed: false
-  });
-  const replayAddressKeyRef = useRef<string | null>(null);
   const shouldReconnectOnCloseRef = useRef(shouldReconnectOnClose);
   shouldReconnectOnCloseRef.current = shouldReconnectOnClose;
   const maxRetriesRef = useRef(restOptions.maxRetries);
@@ -595,12 +720,16 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   // Store identity in React state for reactivity. Seed with the
   // leaf's address — what the server will echo back in
   // `cf_agent_identity`.
-  // Identity belongs to the socket that received it, even when replacement
-  // credentials or a return to the same destination reuse an address.
+  // `destination` records which socket destination the identity came from,
+  // so an address change can stop exposing the previous agent's identity
+  // before the new socket reports its own.
+  // Picked once per hook: PartySocket recreates the socket when these
+  // options change.
+  const [reconnectTiming] = useState(reconnectDefaults);
   const [identity, setIdentity] = useState(() => ({
     name: leafName,
     agent: camelCaseToKebabCase(leafAgent),
-    socket: null as PartySocket | null,
+    identified: false,
     destination: null as string | null
   }));
 
@@ -613,10 +742,22 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   // Ready promise - resolves when identity is received, resets on close
   // One entry per socket destination, so `ready` for a newly requested
   // agent is not the previous agent's resolved promise.
-  const [readiness] = useState(() => new ClientReadiness());
-  const [socketTransports] = useState(
-    () => new WeakMap<PartySocket, AgentTransport>()
-  );
+  const readyRef = useRef(new Map<string, ReadyEntry>());
+  const readyFor = (destination: string): ReadyEntry => {
+    let entry = readyRef.current.get(destination);
+    if (!entry) {
+      entry = createReadyEntry();
+      readyRef.current.set(destination, entry);
+    }
+    return entry;
+  };
+  // A still-pending promise is kept, so a caller already awaiting it is
+  // resolved by the next identity rather than left on a replaced promise.
+  const resetReady = (destination: string) => {
+    if (readyRef.current.get(destination)?.resolved !== false) {
+      readyRef.current.set(destination, createReadyEntry());
+    }
+  };
 
   const mutableAgentRef = useRef<{
     agent: string;
@@ -643,10 +784,11 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
 
   const socketOptions = options.basePath
     ? {
-        basePath: options.basePath,
         path: combinedPath || undefined,
         query: socketQuery,
         ...restOptions,
+        basePath: normalizeBasePath(options.basePath),
+        ...reconnectTimingFor(restOptions, reconnectTiming),
         ...socketClass,
         shouldReconnectOnClose: classifyReconnect
       }
@@ -657,6 +799,10 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
         path: combinedPath || undefined,
         query: socketQuery,
         ...restOptions,
+        ...(typeof options.prefix === "string"
+          ? { prefix: normalizePrefix(options.prefix) }
+          : {}),
+        ...reconnectTimingFor(restOptions, reconnectTiming),
         ...socketClass,
         shouldReconnectOnClose: classifyReconnect
       };
@@ -681,23 +827,10 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     combinedPath || null,
     transport
   ]);
-  if (replayAddressKeyRef.current !== addressKey) {
-    replayAddressKeyRef.current = addressKey;
-    agentToolReplayRef.current = { frames: [], drained: false };
-    // Only the frames belong to the old address. The chat buffer is cleared in
-    // place, never replaced: a mounted `useAgentChat` holds a release closure
-    // over THIS object, so a fresh one would both start at zero subscribers
-    // while a hook is still listening (every frame delivered live AND stashed,
-    // duplicating the next mount's replay) and never see that hook's
-    // decrement.
-    agentChatReplayRef.current.frames.length = 0;
-    agentChatReplayRef.current.overflowed = false;
-  }
-  const socketDestination = socketDestinationKey({
+  const destination = socketDestinationKey({
     ...socketOptions,
     host: socketOptions.host || defaultSocketHost()
   });
-  const destination = JSON.stringify([socketDestination, transport]);
   // The seeded identity (before any identity message) belongs to the
   // destination of the first render.
   const seedDestinationRef = useRef(destination);
@@ -707,22 +840,29 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
       : null;
   connectionErrorRef.current = visibleConnectionError;
 
+  // Connect-sequence progress per socket: whether the state frame has
+  // landed, and an identity held back until it does.
+  const connectProgressRef = useRef(
+    new WeakMap<
+      PartySocket,
+      { stateSeen: boolean; pendingIdentity: [string, string] | null }
+    >()
+  );
+  const connectProgress = (socket: PartySocket | null) => {
+    if (!socket) return { stateSeen: false, pendingIdentity: null };
+    let progress = connectProgressRef.current.get(socket);
+    if (!progress) {
+      progress = { stateSeen: false, pendingIdentity: null };
+      connectProgressRef.current.set(socket, progress);
+    }
+    return progress;
+  };
+
   const applyIdentity = (
     newName: string,
     newAgent: string,
     identifiedSocket: PartySocket | null
   ) => {
-    // Event handlers use the latest options while PartySocket replaces its
-    // socket in an effect. An old socket cannot identify the new address.
-    if (
-      !identifiedSocket ||
-      identifiedSocket !== socketRef.current ||
-      socketDestinationKey(identifiedSocket.partySocketOptions) !==
-        socketDestination ||
-      socketTransports.get(identifiedSocket) !== transport
-    ) {
-      return;
-    }
     const oldName = previousIdentityRef.current.name;
     const oldAgent = previousIdentityRef.current.agent;
 
@@ -734,15 +874,20 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     }
 
     // Update reactive state (triggers re-render)
+    const identifiedDestination = identifiedSocket
+      ? socketDestinationKey(identifiedSocket.partySocketOptions)
+      : null;
     setIdentity({
       name: newName,
       agent: newAgent,
-      socket: identifiedSocket,
-      destination
+      identified: true,
+      destination: identifiedDestination
     });
 
     // Resolve ready promise
-    readiness.at(destination).resolve();
+    if (identifiedDestination !== null) {
+      readyFor(identifiedDestination).resolve();
+    }
 
     // Detect identity change on reconnect
     if (
@@ -784,6 +929,8 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     ...socketOptions,
     enabled: socketEnabled,
     onOpen: (event: Event) => {
+      const opened = event.target as PartySocket | null;
+      if (opened) openedSockets.add(opened);
       connectionErrorAddressKeyRef.current = null;
       setConnectionError(null);
       // The socket is open: transmit any RPC requests that were issued
@@ -795,38 +942,27 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     },
     onMessage: (message) => {
       if (typeof message.data === "string") {
-        const parsedMessage = parseClientFrame(message.data);
-        if (!parsedMessage) return options.onMessage?.(message);
-        if (parsedMessage.type === "agent-tool-event") {
-          // Stash for a subscriber that hasn't attached yet; the frame
-          // still falls through to socket listeners and options.onMessage.
-          _bufferAgentToolReplayFrame(agent, message.data);
-        }
-        if (
-          typeof parsedMessage.type === "string" &&
-          AGENT_CHAT_REPLAY_MESSAGE_TYPES.has(parsedMessage.type)
-        ) {
-          bufferChatReplayFrame(
-            agentChatReplayRef.current,
-            message.data,
-            parsedMessage.type
-          );
+        let parsedMessage: Record<string, unknown>;
+        try {
+          parsedMessage = JSON.parse(message.data);
+        } catch (_error) {
+          // silently ignore invalid messages for now
+          // TODO: log errors with log levels
+          return options.onMessage?.(message);
         }
         if (parsedMessage.type === MessageType.CF_AGENT_IDENTITY) {
           const identifiedSocket =
             (message.target as PartySocket | null) ?? socketRef.current;
-          if (
-            !identifiedSocket ||
-            typeof parsedMessage.name !== "string" ||
-            typeof parsedMessage.agent !== "string"
-          )
+          const newName = parsedMessage.name as string;
+          const newAgent = parsedMessage.agent as string;
+          const progress = connectProgress(identifiedSocket);
+          // The server flags an identity whose state frame is next, so
+          // `ready` never resolves with the stored state still missing.
+          if (parsedMessage.stateFollows === true && !progress.stateSeen) {
+            progress.pendingIdentity = [newName, newAgent];
             return;
-          readiness.identity(
-            identifiedSocket,
-            { name: parsedMessage.name, agent: parsedMessage.agent },
-            parsedMessage.stateFollows === true,
-            ({ name, agent }) => applyIdentity(name, agent, identifiedSocket)
-          );
+          }
+          applyIdentity(newName, newAgent, identifiedSocket);
           return;
         }
         if (parsedMessage.type === MessageType.CF_AGENT_STATE) {
@@ -841,10 +977,13 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
           try {
             options.onStateUpdate?.(parsedMessage.state as State, "server");
           } finally {
-            if (stateSocket)
-              readiness.state(stateSocket, ({ name, agent }) =>
-                applyIdentity(name, agent, stateSocket)
-              );
+            const progress = connectProgress(stateSocket);
+            progress.stateSeen = true;
+            const pending = progress.pendingIdentity;
+            if (pending) {
+              progress.pendingIdentity = null;
+              applyIdentity(pending[0], pending[1], stateSocket);
+            }
           }
           return;
         }
@@ -857,10 +996,40 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
           return;
         }
         if (parsedMessage.type === MessageType.RPC) {
-          rpc.receive(
-            (message.target as PartySocket | null) ?? socketRef.current,
-            parsedMessage
-          );
+          const response = parsedMessage as RPCResponse;
+          const pending = pendingCallsRef.current.get(response.id);
+          if (!pending) {
+            console.warn(
+              `[useAgent] Discarded an RPC response with no matching pending call (id "${response.id}"). ` +
+                "The call likely timed out or was rejected when its connection closed before the response arrived."
+            );
+            return;
+          }
+
+          if (!response.success) {
+            if (pending.timeoutId) clearTimeout(pending.timeoutId);
+            pending.reject(new Error(response.error));
+            pendingCallsRef.current.delete(response.id);
+            pending.stream?.onError?.(response.error);
+            return;
+          }
+
+          // Handle streaming responses
+          if ("done" in response) {
+            if (response.done) {
+              if (pending.timeoutId) clearTimeout(pending.timeoutId);
+              pending.resolve(response.result);
+              pendingCallsRef.current.delete(response.id);
+              pending.stream?.onDone?.(response.result);
+            } else {
+              pending.stream?.onChunk?.(response.result);
+            }
+          } else {
+            // Non-streaming response
+            if (pending.timeoutId) clearTimeout(pending.timeoutId);
+            pending.resolve(response.result);
+            pendingCallsRef.current.delete(response.id);
+          }
           return;
         }
       }
@@ -877,35 +1046,44 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
         (event.target as PartySocket | null) ?? socketRef.current;
       const isCurrentSocket = closedSocket === socketRef.current;
       const finalClose = closeClassifier.takeFinalClose();
+      if (closedSocket) connectProgressRef.current.delete(closedSocket);
       const reconnecting = !!closedSocket?.shouldReconnect && !finalClose;
+      const wasOpen =
+        closedSocket !== null && openedSockets.delete(closedSocket);
 
       // Calls transmitted on the closed socket can never receive their
       // response — reject them. Calls still queued (never transmitted)
       // stay pending and are flushed when a socket next opens; calls
       // in flight on a *different* (newer) socket are untouched.
       if (closedSocket) {
-        rpc.close(closedSocket);
+        rejectCallsSentOn(closedSocket, "Connection closed");
         if (isCurrentSocket && !reconnecting) {
-          rejectQueuedCalls(new AgentConnectionClosedError());
+          rejectQueuedCalls("Connection closed");
         }
       }
 
       if (isCurrentSocket) {
         // Reset ready state for next connection
         if (closedSocket) {
-          readiness.reset(
-            socketDestinationKey(closedSocket.partySocketOptions),
-            closedSocket
-          );
+          resetReady(socketDestinationKey(closedSocket.partySocketOptions));
         }
         if (mutableAgentRef.current) {
           mutableAgentRef.current.identified = false;
         }
-        setIdentity((prev) => ({ ...prev, socket: null }));
+        setIdentity((prev) => ({ ...prev, identified: false }));
 
         if (reconnecting) {
           // Pause reconnection for async queries until fresh query params are ready.
           if (isAsyncQuery) {
+            reopenAtRef.current =
+              wasOpen && isLocalClose(event)
+                ? 0
+                : Date.now() +
+                  firstRetryDelay(
+                    reconnectTimingFor(restOptions, reconnectTiming)
+                      .minReconnectionDelay,
+                    restOptions.maxReconnectionDelay
+                  );
             setAwaitingQueryRefresh(true);
           }
 
@@ -930,7 +1108,6 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     name: string;
     identified: boolean;
     ready: Promise<void>;
-    connectionKey: string;
     state: State | undefined;
     connectionError: AgentConnectionError | null;
     setState: (state: State) => void;
@@ -946,10 +1123,8 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   // the socket is disabled) `agent` still points at the previous one. Query
   // params are not part of the destination: a token refresh reaches the
   // same agent.
-  if (!socketTransports.has(agent)) socketTransports.set(agent, transport);
   const socketAddressPending =
-    socketDestinationKey(agent.partySocketOptions) !== socketDestination ||
-    socketTransports.get(agent) !== transport;
+    socketDestinationKey(agent.partySocketOptions) !== destination;
 
   // When `usePartySocket` replaces the socket object (connection options
   // changed — async query refresh, path change, enabled toggle, ...) the
@@ -982,24 +1157,28 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     // still queued were composed for the *old* instance. Reject them
     // before anything can flush them onto the new instance.
     if (prevAddress !== addressKey) {
-      // An intentional route change starts a new identity comparison.
-      // Reconnecting to the same address must still detect identity changes.
-      previousIdentityRef.current = { name: null, agent: null };
       connectionErrorAddressKeyRef.current = null;
       setConnectionError(null);
       rejectQueuedCalls(
-        new Error(
-          "Call discarded: the agent address changed before the request could be sent"
-        )
+        "Call discarded: the agent address changed before the request could be sent"
       );
     }
 
     // Pending entries stay: a caller may still await one, and returning to
     // that destination must resolve the promise it already holds.
-    readiness.retainPending(destination);
+    for (const [key, entry] of readyRef.current) {
+      if (key !== destination && entry.resolved) readyRef.current.delete(key);
+    }
 
     if (prev && prev !== agent) {
-      rpc.close(prev);
+      rejectCallsSentOn(prev, "Connection closed");
+      resetReady(socketDestinationKey(agent.partySocketOptions));
+      if (mutableAgentRef.current) {
+        mutableAgentRef.current.identified = false;
+      }
+      setIdentity((current) =>
+        current.identified ? { ...current, identified: false } : current
+      );
     }
     // The helpers only touch refs; re-running on socket/address change is all we need.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1012,7 +1191,7 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
     <T = unknown,>(
       method: string,
       args: unknown[] = [],
-      options?: CallOptions
+      options?: CallOptions | StreamOptions
     ): Promise<T> => {
       // On the Cap'n Web transport, callables are native methods on the
       // session root: invoke them directly so an RpcTarget result arrives
@@ -1035,7 +1214,7 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
           connectionErrorRef.current &&
           socket.readyState === socket.CLOSED
         ) {
-          return Promise.reject(new AgentConnectionClosedError());
+          return Promise.reject(new Error("Connection closed"));
         }
         // Connecting or between reconnects: hold the call as a native call
         // rather than queueing a JSON frame that would change its meaning.
@@ -1046,21 +1225,69 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
           defaultCallTimeoutRef.current
         );
       }
-      const socket = socketRef.current;
-      if (
-        socket &&
-        connectionErrorRef.current &&
-        socket.readyState === socket.CLOSED
-      ) {
-        return Promise.reject(new AgentConnectionClosedError());
-      }
-      return rpc.call<T>(
-        socket,
-        method,
-        args,
-        options,
-        defaultCallTimeoutRef.current
-      );
+      return new Promise((resolve, reject) => {
+        const socket = socketRef.current;
+        if (
+          socket &&
+          connectionErrorRef.current &&
+          socket.readyState === socket.CLOSED
+        ) {
+          reject(new Error("Connection closed"));
+          return;
+        }
+
+        const id = crypto.randomUUID();
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+        const { stream: streamOptions, timeout } = splitCallOptions(options);
+
+        // Apply the default timeout as a backstop for non-streaming
+        // calls so a lost response rejects instead of hanging forever.
+        // An explicit `timeout` (including 0 = disabled) always wins.
+        const effectiveTimeout =
+          timeout !== undefined
+            ? timeout
+            : streamOptions
+              ? undefined
+              : defaultCallTimeoutRef.current;
+
+        if (effectiveTimeout) {
+          timeoutId = setTimeout(() => {
+            const pending = pendingCallsRef.current.get(id);
+            pendingCallsRef.current.delete(id);
+            const errorMessage = `RPC call to ${method} timed out after ${effectiveTimeout}ms`;
+            pending?.stream?.onError?.(errorMessage);
+            reject(new Error(errorMessage));
+          }, effectiveTimeout);
+        }
+
+        const rpcRequest: RPCRequest = {
+          args,
+          id,
+          method,
+          type: MessageType.RPC
+        };
+        const request = JSON.stringify(rpcRequest);
+
+        pendingCallsRef.current.set(id, {
+          reject,
+          resolve: resolve as (value: unknown) => void,
+          stream: streamOptions,
+          timeoutId,
+          request,
+          sentOn: null
+        });
+
+        // Transmit immediately if the live socket is open; otherwise the
+        // request stays queued and is flushed on the next open event.
+        // We never hand requests to a non-open socket: its internal
+        // buffer is lost forever if the socket gets replaced.
+        if (socket && socket.readyState === socket.OPEN) {
+          socket.send(request);
+          const pending = pendingCallsRef.current.get(id);
+          if (pending) pending.sentOn = socket;
+        }
+      });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
@@ -1080,9 +1307,10 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   agent.call = call;
   // Use reactive identity state (updates on identity message). Once the
   // address moves away from the one the identity came from, expose the new
-  // leaf until the new socket identifies. At the same `basePath`, keep the
-  // server-reported name: the server owns that identity.
+  // leaf until the new socket identifies. A `basePath` connection keeps the
+  // server-reported identity: the server owns its name.
   const identityIsCurrent =
+    !!options.basePath ||
     (identity.destination ?? seedDestinationRef.current) === destination;
   agent.agent = identityIsCurrent
     ? identity.agent
@@ -1096,16 +1324,8 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   (
     agent as unknown as { path: ReadonlyArray<{ agent: string; name: string }> }
   ).path = fullPath;
-  agent.identified =
-    !socketAddressPending && identityIsCurrent && identity.socket === agent;
-  agentToolReplayBuffers.set(agent, agentToolReplayRef.current);
-  agentChatReplayBuffers.set(agent, agentChatReplayRef.current);
-  // A replaced socket's close may never reach onClose. Reset here, not in an
-  // effect, so the replacement's first render already hands out a pending
-  // promise; later renders keep that entry.
-  if (!agent.identified) readiness.reset(destination);
-  agent.ready = readiness.at(destination).promise;
-  agent.connectionKey = getAgentConnectionKey(options);
+  agent.identified = identityIsCurrent && identity.identified;
+  agent.ready = readyFor(destination).promise;
   agent.state = agentState;
   agent.connectionError = visibleConnectionError;
   mutableAgentRef.current = agent;
@@ -1148,142 +1368,6 @@ type AgentToolEventAgent = Pick<
   "addEventListener" | "removeEventListener"
 >;
 
-/**
- * Frames the server replays at socket connect can arrive before
- * `useAgentToolEvents` attaches its listener — the listener binds in a
- * passive effect, after paint. A network transport loses that race in
- * practice (the connect round trip outlasts the effect flush), but an
- * in-process transport (a port bridge to a local worker) completes connect
- * and replay first, reliably on a hot remount, and the frames were lost.
- *
- * `useAgent` already parses every string frame in its construction-time
- * `onMessage` — before anything can be delivered — so it stashes
- * `agent-tool-event` frames here until the first subscriber drains them.
- * One-shot: after the first drain the live listener owns delivery (the
- * socket is a stable EventTarget across reconnects), and the client-side
- * `(parent, run, sequence)` dedupe makes the buffered/live overlap safe.
- */
-type AgentToolReplayBuffer = { frames: string[]; drained: boolean };
-const agentToolReplayBuffers = new WeakMap<object, AgentToolReplayBuffer>();
-// Bounds a connection whose app never mounts a subscriber; a full replay of
-// retained runs sits far below this.
-const AGENT_TOOL_REPLAY_BUFFER_LIMIT = 4096;
-
-// A chat surface can unmount while useAgent keeps its socket alive.
-type AgentChatReplayBuffer = {
-  frames: string[];
-  subscribers: number;
-  overflowed: boolean;
-};
-const agentChatReplayBuffers = new WeakMap<object, AgentChatReplayBuffer>();
-const AGENT_CHAT_REPLAY_BUFFER_LIMIT = 4096;
-
-function bufferChatReplayFrame(
-  buffer: AgentChatReplayBuffer,
-  data: string,
-  type: unknown
-): void {
-  if (buffer.subscribers > 0) return;
-  if (buffer.frames.length === AGENT_CHAT_REPLAY_BUFFER_LIMIT) {
-    buffer.frames.length = 0;
-    buffer.overflowed = true;
-  }
-  if (buffer.overflowed) {
-    // A partial chunk log cannot reconstruct the transcript. Keep only the
-    // latest snapshot with no later mutations; hydration and the normal resume
-    // handshake reconcile completed and still-active streams on the next mount.
-    if (
-      type === CHAT_MESSAGE_TYPES.CHAT_MESSAGES ||
-      type === CHAT_MESSAGE_TYPES.CHAT_CLEAR
-    ) {
-      buffer.frames.splice(0, buffer.frames.length, data);
-    } else if (
-      type === CHAT_MESSAGE_TYPES.USE_CHAT_RESPONSE ||
-      type === CHAT_MESSAGE_TYPES.MESSAGE_UPDATED
-    ) {
-      // Stream completion and tool updates need not send another snapshot.
-      // Do not overwrite fresh hydration after the transcript advanced.
-      buffer.frames.length = 0;
-    }
-    return;
-  }
-  buffer.frames.push(data);
-}
-
-/** @internal Buffer a chat frame while no subscriber is mounted. */
-export function _bufferAgentChatReplayFrame(agent: object, data: string): void {
-  let buffer = agentChatReplayBuffers.get(agent);
-  if (!buffer) {
-    buffer = { frames: [], subscribers: 0, overflowed: false };
-    agentChatReplayBuffers.set(agent, buffer);
-  }
-  try {
-    const message = JSON.parse(data) as { type?: unknown };
-    bufferChatReplayFrame(buffer, data, message.type);
-  } catch {
-    // Only parsed chat frames can be replayed.
-  }
-}
-
-/** @internal Drain chat frames after the live listener is attached; the returned release must run when the subscriber unmounts. */
-export function _drainAgentChatReplayFrames(
-  agent: object,
-  onFrame: (data: string) => void
-): () => void {
-  let buffer = agentChatReplayBuffers.get(agent);
-  if (!buffer) {
-    buffer = { frames: [], subscribers: 0, overflowed: false };
-    agentChatReplayBuffers.set(agent, buffer);
-  }
-  buffer.subscribers++;
-  for (const data of buffer.frames.splice(0)) onFrame(data);
-  buffer.overflowed = false;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    buffer.subscribers--;
-  };
-}
-
-/**
- * INTERNAL. Buffer a raw `agent-tool-event` frame for an agent socket until
- * `useAgentToolEvents` first subscribes to it. `useAgent` calls this for
- * every such frame automatically; a host driving a custom (non-`useAgent`)
- * socket can call it from its own construction-time message hook to get the
- * same no-lost-replay guarantee. No-op once the first subscriber drained.
- */
-export function _bufferAgentToolReplayFrame(agent: object, data: string): void {
-  let buffer = agentToolReplayBuffers.get(agent);
-  if (!buffer) {
-    buffer = { frames: [], drained: false };
-    agentToolReplayBuffers.set(agent, buffer);
-  }
-  if (buffer.drained) return;
-  if (buffer.frames.length >= AGENT_TOOL_REPLAY_BUFFER_LIMIT) return;
-  buffer.frames.push(data);
-}
-
-/** Shared head of every dedupe key for one run, so a replay can purge them. */
-function agentToolRunKeyPrefix(message: AgentToolEventMessage): string {
-  return [message.parentToolCallId ?? "", message.event.runId, ""].join("\0");
-}
-
-function agentToolDedupeKey(message: AgentToolEventMessage): string {
-  if (message.replayId) {
-    return `${message.replayId}\0${agentToolRunKeyPrefix(message)}${message.sequence}`;
-  }
-  if (message.revision !== undefined) return `live\0${message.revision}`;
-  return agentToolEventDedupeKey(message);
-}
-
-type AgentToolPendingReplay = {
-  id: string;
-  enumerated: boolean;
-  liveRuns: Set<string>;
-  chunks: Map<string, AgentToolEventMessage[]>;
-};
-
 export function useAgentToolEvents<
   Part extends AgentToolRunPart = AgentToolRunPart
 >(options: {
@@ -1292,267 +1376,39 @@ export function useAgentToolEvents<
   runsById: Record<string, AgentToolRunState<Part>>;
   runsByToolCallId: Record<string, AgentToolRunState<Part>[]>;
   unboundRuns: AgentToolRunState<Part>[];
-  collection: AgentToolCollectionState;
   getRunsForToolCall(toolCallId: string): AgentToolRunState<Part>[];
   resetLocalState(): void;
 } {
   const { agent } = options;
-  const [owned, setOwned] = useState(() => ({
-    agent,
-    state: createAgentToolEventState<Part>()
-  }));
-  // Never expose the previous conversation's rows during the render before
-  // its effect is cleaned up and the new source subscribes.
-  const state =
-    owned.agent === agent ? owned.state : createAgentToolEventState<Part>();
-  const sourceRef = useRef(agent);
-  sourceRef.current = agent;
-  const subscribedSourceRef = useRef(agent);
+  const [state, setState] = useState<AgentToolEventState<Part>>(() =>
+    createAgentToolEventState<Part>()
+  );
   const seenRef = useRef(new Set<string>());
-  const pendingRef = useRef<AgentToolPendingReplay | null>(null);
-  const coverageRef = useRef(new Map<string, Map<string, number>>());
 
   useEffect(() => {
-    // StrictMode restarts this effect without replacing the transport or the
-    // projection. Its one-shot early buffer has already drained, so retain
-    // the pending replay and dedupe state until the source actually changes.
-    if (subscribedSourceRef.current !== agent) {
-      subscribedSourceRef.current = agent;
-      seenRef.current.clear();
-      pendingRef.current = null;
-      coverageRef.current.clear();
-    }
-    setOwned((prev) =>
-      prev.agent === agent
-        ? prev
-        : {
-            agent,
-            state: createAgentToolEventState<Part>()
-          }
-    );
-    const update = (
-      apply: (prev: AgentToolEventState<Part>) => AgentToolEventState<Part>
-    ) => {
-      setOwned((prev) =>
-        prev.agent === agent && sourceRef.current === agent
-          ? { agent, state: apply(prev.state) }
-          : prev
-      );
-    };
     const onMessage = (event: MessageEvent) => {
-      if (sourceRef.current !== agent) return;
       if (typeof event.data !== "string") return;
-      const message = parseAgentToolProjectionMessage(event.data);
-      if (!message) return;
-      if (isAgentToolCollectionMessage(message)) {
-        const collectionEvent = message.event;
-        if (collectionEvent.status === "loading") {
-          if (pendingRef.current?.id === message.replayId) return;
-          pendingRef.current = {
-            id: message.replayId,
-            enumerated: false,
-            liveRuns: new Set(),
-            chunks: new Map()
-          };
-          // A restarted parent may number live revisions from zero again.
-          seenRef.current.clear();
-        }
-        const pending = pendingRef.current;
-        if (!pending || pending.id !== message.replayId) return;
-        let projectionMessage = message;
-        if (collectionEvent.status === "ready") {
-          pending.enumerated = true;
-          const roster = new Set(collectionEvent.runIds);
-          for (const runId of pending.chunks.keys()) {
-            if (!roster.has(runId)) pending.chunks.delete(runId);
-          }
-          for (const runId of coverageRef.current.keys()) {
-            if (!roster.has(runId) && !pending.liveRuns.has(runId))
-              coverageRef.current.delete(runId);
-          }
-          projectionMessage = {
-            ...projectionMessage,
-            event: {
-              ...collectionEvent,
-              runIds: [...new Set([...roster, ...pending.liveRuns])]
-            }
-          };
-        } else if (collectionEvent.status === "error") {
-          pending.chunks.clear();
-        }
-        update((prev) => applyAgentToolEvent(prev, projectionMessage));
+      let message: AgentToolEventMessage;
+      try {
+        message = JSON.parse(event.data) as AgentToolEventMessage;
+      } catch {
         return;
       }
-      const runMessage = message;
-      if (runMessage.replayId && runMessage.replayId !== pendingRef.current?.id)
-        return;
-      const key = agentToolDedupeKey(runMessage);
-      // A replayed `started` opens a complete, authoritative re-send of the
-      // run: the server renumbers replayed frames over stored chunks only,
-      // while live numbering also counted non-stored progress frames, so a
-      // replayed sequence can equal an already-seen live one. Forget every key
-      // seen for the run and let the reducer rebuild it from the replay (its
-      // `started` resets the parts) instead of dropping frames — a dropped
-      // replayed terminal would leave the row running forever.
-      if (
-        runMessage.replay &&
-        !runMessage.replayId &&
-        runMessage.event.kind === "started"
-      ) {
-        const prefix = agentToolRunKeyPrefix(runMessage);
-        for (const seen of seenRef.current) {
-          if (seen.startsWith(prefix)) seenRef.current.delete(seen);
-        }
-        coverageRef.current.delete(runMessage.event.runId);
-      } else if (seenRef.current.has(key)) {
-        return;
-      }
+      if (message.type !== "agent-tool-event") return;
+      const key = agentToolEventDedupeKey(message);
+      if (seenRef.current.has(key)) return;
       seenRef.current.add(key);
-      const pending = pendingRef.current;
-      const runId = runMessage.event.runId;
-      if (!runMessage.replay) {
-        // Inspection and the parent's live tail are independent RPC paths.
-        // Covered chunks can arrive after hydration with a new parent revision;
-        // the child cursor still proves that their content is already present.
-        if (
-          runMessage.event.kind === "chunk" &&
-          runMessage.event.unstoredId === undefined &&
-          runMessage.event.cursor &&
-          runMessage.event.cursor.sequence <=
-            (coverageRef.current
-              .get(runId)
-              ?.get(runMessage.event.cursor.epoch) ?? -1)
-        )
-          return;
-        pending?.liveRuns.add(runId);
-        if (
-          pending &&
-          runMessage.event.kind === "chunk" &&
-          (!pending.enumerated || pending.chunks.has(runId))
-        ) {
-          const chunks = pending.chunks.get(runId) ?? [];
-          chunks.push(runMessage);
-          pending.chunks.set(runId, chunks);
-        }
-      } else if (runMessage.replayId && runMessage.event.kind === "snapshot") {
-        const snapshotEvent = runMessage.event;
-        if (!snapshotEvent.snapshot) {
-          pending?.chunks.set(runId, pending.chunks.get(runId) ?? []);
-        } else {
-          const buffered = pending?.chunks.get(runId) ?? [];
-          pending?.chunks.delete(runId);
-          const snapshot = snapshotEvent.snapshot;
-          const coverage = new Map(coverageRef.current.get(runId));
-          if (snapshot.replay?.cursor) {
-            coverage.set(
-              snapshot.replay.cursor.epoch,
-              Math.max(
-                coverage.get(snapshot.replay.cursor.epoch) ?? -1,
-                snapshot.replay.cursor.sequence - 1
-              )
-            );
-          }
-          for (const chunk of snapshot.replay?.chunks ?? []) {
-            if (chunk.cursor) {
-              coverage.set(
-                chunk.cursor.epoch,
-                Math.max(
-                  coverage.get(chunk.cursor.epoch) ?? -1,
-                  chunk.cursor.sequence
-                )
-              );
-            }
-          }
-          const uncovered = buffered.filter((frame) => {
-            if (frame.event.kind !== "chunk") return false;
-            const cursor = frame.event.cursor;
-            return (
-              frame.event.unstoredId !== undefined ||
-              !cursor ||
-              cursor.sequence > (coverage.get(cursor.epoch) ?? -1)
-            );
-          });
-          // A legacy child cannot prove which concurrent chunks its snapshot
-          // contains. Preserve live state rather than clear it or duplicate it.
-          const unordered = buffered.length > 0 && !snapshot.replay?.cursor;
-          if (!unordered) coverageRef.current.set(runId, coverage);
-          update((prev) => {
-            let next = applyAgentToolEvent(
-              prev,
-              unordered
-                ? {
-                    ...runMessage,
-                    event: { ...snapshotEvent, snapshot: undefined }
-                  }
-                : runMessage
-            );
-            if (unordered)
-              return {
-                ...next,
-                collection: {
-                  status: "error",
-                  stale: true,
-                  error:
-                    "The child could not order its saved transcript with live updates. Reconnect to refresh."
-                }
-              };
-            for (const frame of uncovered)
-              next = applyAgentToolEvent(next, frame);
-            return next;
-          });
-          return;
-        }
-      }
-      update((prev) => applyAgentToolEvent<Part>(prev, runMessage));
+      setState((prev) => applyAgentToolEvent<Part>(prev, message));
     };
 
-    const onClose = () => {
-      if (sourceRef.current !== agent) return;
-      pendingRef.current = null;
-      update((prev) => ({
-        ...prev,
-        collection: { status: "loading", stale: true }
-      }));
-    };
-    const onError = () => {
-      if (sourceRef.current !== agent) return;
-      update((prev) => ({
-        ...prev,
-        collection: {
-          status: "error",
-          stale: true,
-          error: "Could not connect to delegated work."
-        }
-      }));
-    };
     agent.addEventListener("message", onMessage);
-    agent.addEventListener("close", onClose);
-    agent.addEventListener("error", onError);
-    // Drain frames that arrived before this listener existed (the server
-    // replays retained runs at socket connect, which an in-process
-    // transport completes before this passive effect — see
-    // agentToolReplayBuffers). Listener first, then drain: a frame landing
-    // mid-drain is deduped by `seenRef`, not lost.
-    const replay = agentToolReplayBuffers.get(agent);
-    if (replay) {
-      replay.drained = true;
-      for (const data of replay.frames.splice(0)) {
-        onMessage(new MessageEvent("message", { data }));
-      }
-    }
-    return () => {
-      agent.removeEventListener("message", onMessage);
-      agent.removeEventListener("close", onClose);
-      agent.removeEventListener("error", onError);
-    };
+    return () => agent.removeEventListener("message", onMessage);
   }, [agent]);
 
   const resetLocalState = useCallback(() => {
     seenRef.current.clear();
-    pendingRef.current = null;
-    coverageRef.current.clear();
-    setOwned({ agent, state: createAgentToolEventState<Part>() });
-  }, [agent]);
+    setState(createAgentToolEventState<Part>());
+  }, []);
 
   const getRunsForToolCall = useCallback(
     (toolCallId: string) => state.runsByToolCallId[toolCallId] ?? [],

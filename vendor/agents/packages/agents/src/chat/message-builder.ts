@@ -8,109 +8,13 @@
  * on every chunk during streaming).
  */
 
-import { isToolUIPart, type UIMessage } from "ai";
+import type { UIMessage } from "ai";
 
 /** The parts array type from UIMessage */
 export type MessageParts = UIMessage["parts"];
 
 /** A single part from the UIMessage parts array */
 export type MessagePart = MessageParts[number];
-
-function toolStateRank(part: MessagePart): number {
-  if (!isToolUIPart(part)) return 0;
-  if (
-    part.state === "output-available" ||
-    part.state === "output-error" ||
-    part.state === "output-denied"
-  ) {
-    return 4;
-  }
-  if (part.state === "approval-responded") return 3;
-  if (part.state === "approval-requested") return 2;
-  if (part.state === "input-available") return 1;
-  return 0;
-}
-
-/** Keep one part per toolCallId, preferring the furthest-progressed state. */
-export function dedupePartsByToolCallId(parts: MessageParts): MessageParts {
-  const indexes = new Map<string, number>();
-  const deduped: MessageParts = [];
-
-  for (const part of parts) {
-    if (!isToolUIPart(part)) {
-      deduped.push(part);
-      continue;
-    }
-
-    const existingIndex = indexes.get(part.toolCallId);
-    if (existingIndex === undefined) {
-      indexes.set(part.toolCallId, deduped.length);
-      deduped.push(part);
-      continue;
-    }
-
-    const existing = deduped[existingIndex];
-    if (toolStateRank(part) >= toolStateRank(existing)) {
-      deduped[existingIndex] = part;
-    }
-  }
-
-  return deduped;
-}
-
-/** The existing assistant prefix before a continuation starts appending. */
-export interface ContinuationStart {
-  messageId: string;
-  /** One entry per prefix part; text/reasoning entries retain their original length. */
-  parts: Array<number | null>;
-}
-
-export function createContinuationStart(message: UIMessage): ContinuationStart {
-  return {
-    messageId: message.id,
-    parts: message.parts.map((part) =>
-      part.type === "text" || part.type === "reasoning"
-        ? part.text.length
-        : null
-    )
-  };
-}
-
-/** Restore only a proven continuation prefix; legacy starts leave it unchanged. */
-export function restoreContinuationMessage<Message extends UIMessage>(
-  message: Message,
-  start: unknown
-): Message {
-  if (!start || typeof start !== "object") return message;
-  const boundary = start as Partial<ContinuationStart>;
-  if (
-    boundary.messageId !== message.id ||
-    !Array.isArray(boundary.parts) ||
-    !boundary.parts.every((length, index) => {
-      if (length === null) return true;
-      const part = message.parts[index];
-      return (
-        Number.isSafeInteger(length) &&
-        length >= 0 &&
-        (part?.type === "text" || part?.type === "reasoning") &&
-        length <= part.text.length
-      );
-    }) ||
-    boundary.parts.length > message.parts.length
-  )
-    return message;
-  const lengths = boundary.parts;
-  return {
-    ...message,
-    parts: message.parts.slice(0, lengths.length).map((part, index) => {
-      const length = lengths[index];
-      return length !== null &&
-        (part.type === "text" || part.type === "reasoning")
-        ? { ...part, text: part.text.slice(0, length) }
-        : part;
-    })
-  };
-}
 
 /**
  * Parsed chunk data from an AI SDK stream event.
@@ -141,6 +45,8 @@ export type StreamChunkData = {
   /** Optional framework-specific metadata for the approval request. */
   approvalDescriptor?: unknown;
   providerMetadata?: Record<string, unknown>;
+  /** Metadata declared by the tool, carried on tool-input-* chunks */
+  toolMetadata?: unknown;
   /** Whether the tool was executed by the provider (e.g. Gemini code execution) */
   providerExecuted?: boolean;
   /** Payload for data-* parts (developer-defined typed JSON) */
@@ -151,6 +57,8 @@ export type StreamChunkData = {
   messageId?: string;
   /** Per-message metadata attached by start/finish/message-metadata chunks */
   messageMetadata?: unknown;
+  /** Content of a `steering-message` chunk: the parts of the user message */
+  parts?: unknown;
   [key: string]: unknown;
 };
 
@@ -208,6 +116,65 @@ const rawToolInputText = new WeakMap<MessagePart, string>();
  */
 const provisionalInput = new WeakSet<MessagePart>();
 
+/**
+ * Text and reasoning parts still open, by `${type}:${chunk id}`, for each
+ * parts array. Deltas and ends go to the part their id opened, as the AI SDK
+ * routes them, so parts that overlap do not mix. A part opened before this
+ * array saw its start (a resumed stream) falls back to the last part of the
+ * type.
+ */
+const openTextParts = new WeakMap<MessagePart[], Map<string, MessagePart>>();
+
+function openTextPart(
+  parts: MessagePart[],
+  type: "text" | "reasoning",
+  id: unknown
+): MessagePart | undefined {
+  const byId =
+    typeof id === "string"
+      ? openTextParts.get(parts)?.get(`${type}:${id}`)
+      : undefined;
+  return byId ?? findLastPartByType(parts, type);
+}
+
+function startTextPart(
+  parts: MessagePart[],
+  type: "text" | "reasoning",
+  chunk: StreamChunkData
+): void {
+  const part = {
+    type,
+    text: "",
+    state: "streaming",
+    ...(chunk.providerMetadata != null
+      ? { providerMetadata: chunk.providerMetadata }
+      : {})
+  } as MessagePart;
+  parts.push(part);
+  if (typeof chunk.id !== "string") return;
+  let open = openTextParts.get(parts);
+  if (!open) {
+    open = new Map();
+    openTextParts.set(parts, open);
+  }
+  open.set(`${type}:${chunk.id}`, part);
+}
+
+function endTextPart(
+  parts: MessagePart[],
+  type: "text" | "reasoning",
+  chunk: StreamChunkData
+): void {
+  const part = openTextPart(parts, type, chunk.id);
+  if (typeof chunk.id === "string") {
+    openTextParts.get(parts)?.delete(`${type}:${chunk.id}`);
+  }
+  if (part && "state" in part) {
+    (part as { state: string }).state = "done";
+    mergeProviderMetadata(part, chunk.providerMetadata);
+  }
+}
+
 const APPROVAL_STATES = new Set(["approval-requested", "approval-responded"]);
 
 /**
@@ -252,47 +219,13 @@ export function applyLateToolInput(
   if (chunk.providerMetadata != null) {
     p.callProviderMetadata = chunk.providerMetadata;
   }
+  if (chunk.toolMetadata != null) {
+    p.toolMetadata = chunk.toolMetadata;
+  }
   if (chunk.title != null) {
     p.title = chunk.title;
   }
   return true;
-}
-
-/**
- * The chunks a stream builder forwards and stores for a late
- * `tool-input-available` (see {@link isLateToolInputChunk}) so clients and
- * stream replay see the input without losing the approval: the input chunk,
- * then the part's approval request again. The AI SDK client moves the part
- * to `input-available` on the first and back to `approval-requested` on the
- * second.
- *
- * Returns `[]` unless the part is still awaiting approval: once the user has
- * responded, re-sending the request would reopen it.
- */
-export function lateToolInputForwardChunks(
-  parts: MessagePart[],
-  chunk: StreamChunkData,
-  approvalRequest?: StreamChunkData
-): StreamChunkData[] {
-  if (chunk.type !== "tool-input-available") return [];
-  const part = findToolPartByCallId(parts, chunk.toolCallId) as
-    | Record<string, unknown>
-    | undefined;
-  const approval = part?.approval as
-    | { id?: string; descriptor?: unknown }
-    | undefined;
-  if (part?.state !== "approval-requested" || !approval?.id) return [];
-  return [
-    { ...chunk, input: part.input },
-    approvalRequest ?? {
-      type: "tool-approval-request",
-      approvalId: approval.id,
-      toolCallId: chunk.toolCallId,
-      ...(approval.descriptor !== undefined && {
-        approvalDescriptor: approval.descriptor
-      })
-    }
-  ];
 }
 
 /**
@@ -308,6 +241,7 @@ export function lateToolInputForwardChunks(
  * - tool-input-start / tool-input-delta / tool-input-available / tool-input-error
  * - tool-output-available / tool-output-error
  * - step-start (aliased from start-step)
+ * - steering-message (a user message added to the run with AI SDK steering)
  * - data-* (developer-defined typed JSON blobs)
  *
  * @param parts - The mutable parts array to update
@@ -319,49 +253,45 @@ export function applyChunkToParts(
   chunk: StreamChunkData
 ): boolean {
   switch (chunk.type) {
+    // Provider metadata is kept as the AI SDK keeps it: from the start
+    // chunk, then merged from deltas and the end (Anthropic signs a thinking
+    // block on reasoning-end; OpenAI names a text item on text-start).
     case "text-start": {
-      parts.push({
-        type: "text",
-        text: "",
-        state: "streaming"
-      } as MessagePart);
+      startTextPart(parts, "text", chunk);
       return true;
     }
 
     case "text-delta": {
-      const lastTextPart = findLastPartByType(parts, "text");
+      const lastTextPart = openTextPart(parts, "text", chunk.id);
       if (lastTextPart && lastTextPart.type === "text") {
         (lastTextPart as { text: string }).text += chunk.delta ?? "";
+        mergeProviderMetadata(lastTextPart, chunk.providerMetadata);
       } else {
         // No text-start received — create a new text part (stream resumption fallback)
         parts.push({
           type: "text",
           text: chunk.delta ?? "",
-          state: "streaming"
+          state: "streaming",
+          ...(chunk.providerMetadata != null
+            ? { providerMetadata: chunk.providerMetadata }
+            : {})
         } as MessagePart);
       }
       return true;
     }
 
     case "text-end": {
-      const lastTextPart = findLastPartByType(parts, "text");
-      if (lastTextPart && "state" in lastTextPart) {
-        (lastTextPart as { state: string }).state = "done";
-      }
+      endTextPart(parts, "text", chunk);
       return true;
     }
 
     case "reasoning-start": {
-      parts.push({
-        type: "reasoning",
-        text: "",
-        state: "streaming"
-      } as MessagePart);
+      startTextPart(parts, "reasoning", chunk);
       return true;
     }
 
     case "reasoning-delta": {
-      const lastReasoningPart = findLastPartByType(parts, "reasoning");
+      const lastReasoningPart = openTextPart(parts, "reasoning", chunk.id);
       if (lastReasoningPart && lastReasoningPart.type === "reasoning") {
         (lastReasoningPart as { text: string }).text += chunk.delta ?? "";
         mergeProviderMetadata(lastReasoningPart, chunk.providerMetadata);
@@ -380,11 +310,7 @@ export function applyChunkToParts(
     }
 
     case "reasoning-end": {
-      const lastReasoningPart = findLastPartByType(parts, "reasoning");
-      if (lastReasoningPart && "state" in lastReasoningPart) {
-        (lastReasoningPart as { state: string }).state = "done";
-        mergeProviderMetadata(lastReasoningPart, chunk.providerMetadata);
-      }
+      endTextPart(parts, "reasoning", chunk);
       return true;
     }
 
@@ -392,7 +318,13 @@ export function applyChunkToParts(
       parts.push({
         type: "file",
         mediaType: chunk.mediaType,
-        url: chunk.url
+        url: chunk.url,
+        ...(typeof chunk.filename === "string"
+          ? { filename: chunk.filename }
+          : {}),
+        ...(chunk.providerMetadata != null
+          ? { providerMetadata: chunk.providerMetadata }
+          : {})
       } as MessagePart);
       return true;
     }
@@ -449,6 +381,9 @@ export function applyChunkToParts(
         ...(chunk.providerMetadata != null
           ? { callProviderMetadata: chunk.providerMetadata }
           : {}),
+        ...(chunk.toolMetadata != null
+          ? { toolMetadata: chunk.toolMetadata }
+          : {}),
         ...(chunk.title != null ? { title: chunk.title } : {})
       } as MessagePart);
       return true;
@@ -500,6 +435,9 @@ export function applyChunkToParts(
           if (chunk.providerMetadata != null) {
             p.callProviderMetadata = chunk.providerMetadata;
           }
+          if (chunk.toolMetadata != null) {
+            p.toolMetadata = chunk.toolMetadata;
+          }
           if (chunk.title != null) {
             p.title = chunk.title;
           }
@@ -521,6 +459,9 @@ export function applyChunkToParts(
           : {}),
         ...(chunk.providerMetadata != null
           ? { callProviderMetadata: chunk.providerMetadata }
+          : {}),
+        ...(chunk.toolMetadata != null
+          ? { toolMetadata: chunk.toolMetadata }
           : {}),
         ...(chunk.title != null ? { title: chunk.title } : {})
       } as MessagePart);
@@ -551,6 +492,9 @@ export function applyChunkToParts(
         if (chunk.providerMetadata != null) {
           p.callProviderMetadata = chunk.providerMetadata;
         }
+        if (chunk.toolMetadata != null) {
+          p.toolMetadata = chunk.toolMetadata;
+        }
       } else {
         parts.push({
           type: `tool-${chunk.toolName}`,
@@ -564,6 +508,9 @@ export function applyChunkToParts(
             : {}),
           ...(chunk.providerMetadata != null
             ? { callProviderMetadata: chunk.providerMetadata }
+            : {}),
+          ...(chunk.toolMetadata != null
+            ? { toolMetadata: chunk.toolMetadata }
             : {})
         } as MessagePart);
       }
@@ -638,9 +585,10 @@ export function applyChunkToParts(
         const p = toolPart as Record<string, unknown>;
         p.state = "output-available";
         p.output = chunk.output;
-        if (chunk.preliminary !== undefined) {
-          p.preliminary = chunk.preliminary;
-        }
+        // As the AI SDK records it: a final output carries no `preliminary`
+        // and clears an earlier one (#2635).
+        if (chunk.preliminary === undefined) delete p.preliminary;
+        else p.preliminary = chunk.preliminary;
       }
       return true;
     }
@@ -651,6 +599,9 @@ export function applyChunkToParts(
         const p = toolPart as Record<string, unknown>;
         p.state = "output-error";
         p.errorText = chunk.errorText;
+        // The failure is final: progress reported before it no longer
+        // marks the call as still running.
+        delete p.preliminary;
       }
       return true;
     }
@@ -659,6 +610,26 @@ export function applyChunkToParts(
     case "step-start":
     case "start-step": {
       parts.push({ type: "step-start" } as MessagePart);
+      return true;
+    }
+
+    // AI SDK steering (`experimental_steering`) adds a user message to a
+    // running generation and emits it as a chunk between steps. It has to be
+    // persisted, or the message disappears from the transcript on reload and
+    // resume. The id is the steering message id, unique per message, so a
+    // replayed chunk never adds it twice.
+    case "steering-message": {
+      if (
+        chunk.id != null &&
+        findDataPartByTypeAndId(parts, chunk.type, chunk.id)
+      ) {
+        return true;
+      }
+      parts.push({
+        type: "steering-message",
+        id: chunk.id,
+        parts: chunk.parts
+      } as unknown as MessagePart);
       return true;
     }
 
@@ -775,6 +746,28 @@ export function isReplayChunk(
 }
 
 /**
+ * Close a text or reasoning part an interruption left `streaming`.
+ *
+ * A turn that continues a cut-off reply opens text and reasoning parts of
+ * its own, after the parts the reply already holds. So its reasoning and
+ * its text follow the cut-off text in the order the model wrote them, and
+ * the continuation never writes into the old part. An end chunk closes only
+ * the newest part of its type, so a part left streaming would otherwise
+ * never be closed.
+ *
+ * Both chat hosts apply this to the parts of the message a continuation
+ * extends, before its first chunk.
+ *
+ * @returns The same part when it is not a streaming text or reasoning part.
+ */
+export function settleInterruptedPart(part: MessagePart): MessagePart {
+  return (part.type === "text" || part.type === "reasoning") &&
+    part.state === "streaming"
+    ? { ...part, state: "done" as const }
+    : part;
+}
+
+/**
  * Finds the last part in the array matching the given type.
  * Searches from the end for efficiency (the part we want is usually recent).
  */
@@ -850,7 +843,7 @@ function findDataPartByTypeAndId(
  * stored resumable-stream chunks. Replays each chunk body through
  * {@link applyChunkToParts}; malformed bodies are skipped. Shared by
  * `AIChatAgent` and `Think`, which read the chunks from their
- * `ResumableStream` (`getStreamChunks`) and pass them in.
+ * `ReplyStreams` (`getStreamChunks`) and pass them in.
  *
  * `@internal`
  */
