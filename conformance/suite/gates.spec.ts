@@ -103,6 +103,11 @@ it("§1.2 a continuation after scheduler.wait can still touch storage", async ()
   expect(await probe.call("storageAfterSchedulerWait")).toBe("ok");
 });
 
+it("§1.2 scheduler.wait preserves pre-aborted reasons, including null", async () => {
+  const probe = await host.spawn("scheduler-already-aborted");
+  expect(await probe.call("schedulerAlreadyAborted")).toEqual([true, true]);
+});
+
 it("§1.2 scheduler cancellation ignores synthetic abort and stopped source events", async () => {
   const probe = await host.spawn("scheduler-abort-events");
   expect(await probe.call("schedulerAbortEvents")).toBe("Error: real abort");

@@ -165,9 +165,10 @@ export class Scheduler {
 
   /** ← `Scheduler::wait` (`basics.c++:989-1020`). */
   wait(delay: number, options?: SchedulerWaitOptions): Promise<void> {
-    // ← the pre-check: an already-aborted signal rejects without arming anything.
+    // ← workerd 62816f967. Reject with the exact value (even null) before
+    // arming a timer or passing through the in-flight cancellation path.
     if (options?.signal?.aborted === true) {
-      return Promise.reject(abortReasonOf(options.signal));
+      return Promise.reject(options.signal.reason);
     }
 
     const { promise, resolve, reject } = Promise.withResolvers<void>();
@@ -307,7 +308,7 @@ class GatedCrypto {
   }
 }
 
-/** ← `s->getReason(js)`, which is what `Scheduler::wait` rejects with. */
+/** Cancellation after arming the timer goes through the host's abort listener. */
 function abortReasonOf(signal: AbortSignal | undefined): unknown {
   return signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }

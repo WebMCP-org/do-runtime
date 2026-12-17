@@ -336,6 +336,20 @@ export class Probe extends DurableObject<ProbeEnv> {
     return (await this.ctx.storage.get<string>("afterWait")) ?? "MISSING";
   }
 
+  /** ← workerd 62816f967, scheduler-test.js. No exception conversion on the pre-aborted path. */
+  async schedulerAlreadyAborted(): Promise<boolean[]> {
+    const exact: boolean[] = [];
+    for (const reason of [{ message: "already aborted" }, null]) {
+      try {
+        await scheduler.wait(10, { signal: AbortSignal.abort(reason) });
+        exact.push(false);
+      } catch (error) {
+        exact.push(error === reason);
+      }
+    }
+    return exact;
+  }
+
   /** Real cancellation follows abort algorithms, independently of source event listeners. */
   async schedulerAbortEvents(): Promise<string> {
     const controller = new AbortController();
