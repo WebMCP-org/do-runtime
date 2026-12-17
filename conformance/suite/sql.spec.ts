@@ -56,6 +56,22 @@ it("§1.4 PRAGMA follows workerd's allowlist", async () => {
   });
 });
 
+it("§1.4 closing or disposing a cursor ends all iterators and preserves metadata", async () => {
+  const probe = await host.spawn("sql-cursor-close");
+  expect(await probe.call("sqlCursorClose")).toEqual({
+    first: [1],
+    rawDone: true,
+    rowsDone: true,
+    done: true,
+    remaining: [],
+    oneFailed: true,
+    columns: ["id"],
+    readUnchanged: true,
+    written: 0,
+    disposed: true,
+  });
+});
+
 it("§1.4 cursor iterators match workerd's observable shape", async () => {
   const probe = await host.spawn("sql-cursor-iterator-shape");
   expect(await probe.call("sqlCursorIteratorShape")).toEqual({

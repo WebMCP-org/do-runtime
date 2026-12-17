@@ -277,6 +277,10 @@ it("records worker spans under the host policy and rechecks the destination befo
         span.setAttribute("operation.detail", "private in this combination");
         span.setAttribute("operation.count", 1);
         span.setAttribute("private.attribute", "private value");
+        span.addLink({
+          context: { traceId, spanId, traceFlags: 1 },
+          attributes: { "operation.detail": "private link data" },
+        });
         span.recordException(new TypeError("private exception"));
       });
     });
@@ -293,6 +297,7 @@ it("records worker spans under the host policy and rechecks the destination befo
             name: "worker-operation",
             traceId,
             parentSpanId: spanId,
+            links: [{ traceId, spanId }],
             status: { code: 2 },
             attributes: [
               { key: "operation.count", value: { intValue: 1 } },

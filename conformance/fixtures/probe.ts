@@ -844,6 +844,40 @@ export class Probe extends DurableObject<ProbeEnv> {
     };
   }
 
+  /** ← workerd 6bf27f03, sql-test.js. All iterators share the query. */
+  sqlCursorClose(): Record<string, unknown> {
+    const sql = this.ctx.storage.sql;
+    const query = "SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3";
+    const cursor = sql.exec(query);
+    const raw = cursor.raw();
+    const rows = cursor[Symbol.iterator]();
+    const first = raw.next().value;
+    const read = cursor.rowsRead;
+    cursor.close();
+    cursor.close();
+    cursor[Symbol.dispose]();
+    let oneFailed = false;
+    try {
+      cursor.one();
+    } catch (error) {
+      oneFailed = error instanceof Error && error.message.includes("got no results");
+    }
+    const disposed = sql.exec(query);
+    disposed[Symbol.dispose]();
+    return {
+      first,
+      rawDone: raw.next().done,
+      rowsDone: rows.next().done,
+      done: cursor.next().done,
+      remaining: cursor.toArray(),
+      oneFailed,
+      columns: cursor.columnNames,
+      readUnchanged: cursor.rowsRead === read,
+      written: cursor.rowsWritten,
+      disposed: disposed.next().done,
+    };
+  }
+
   /**
    * The observable shape of the cursor and its iterators. Upstream's
    * `JSG_ITERATOR` types (`jsg/iterator.h:1036-1050`) define `next` and

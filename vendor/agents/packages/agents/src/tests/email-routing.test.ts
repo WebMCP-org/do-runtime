@@ -20,6 +20,7 @@ function createMockEmail(
     headers: new Headers(),
     raw: new ReadableStream(),
     rawSize: 1024,
+    canBeForwarded: true,
     setReject: () => {},
     forward: async () => ({ messageId: "mock-forward-id" }),
     reply: async () => ({ messageId: "mock-reply-id" }),

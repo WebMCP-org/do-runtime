@@ -561,6 +561,7 @@ class HostTarget extends RpcTarget implements HostRpc {
       to: "counter@example.com",
       headers: new Headers({ Subject: subject }),
       rawSize: bytes.byteLength,
+      canBeForwarded: false,
       raw: new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(bytes);

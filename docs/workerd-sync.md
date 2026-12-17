@@ -1,10 +1,145 @@
-# workerd sync: October 31, 2026
+# workerd sync
 
-The oracle is now pinned to `v1.20261031.1`
-([`8119fd824c29`](https://github.com/cloudflare/workerd/tree/8119fd824c29ba4a877824b01ebb0b5dbefe444c)),
-with Workers types `5.20261031.1`. The October 31 audit covers
-[`v1.20261009.1...v1.20261031.1`](https://github.com/cloudflare/workerd/compare/v1.20261009.1...v1.20261031.1);
-the October 9, October 2 and September audits below record the earlier baselines.
+The oracle is now pinned to `v1.20261216.1`
+([`7eef6fae3a32`](https://github.com/cloudflare/workerd/tree/7eef6fae3a32acd7063619ef211bb18420e31c48)),
+with Workers types `5.20261216.1`. The July source line baseline and the
+conformance date (`2026-07-01`, `nodejs_compat` and `experimental`) stay in place.
+
+## December 16, 2026 audit
+
+The [release](https://github.com/cloudflare/workerd/releases/tag/v1.20261216.1)
+and the npm `gitHead` fields for both packages agree. The
+[range from October 31](https://github.com/cloudflare/workerd/compare/v1.20261031.1...v1.20261216.1)
+contains **1,915 commits** (1,476 single-parent commits and 439 merges).
+The endpoint diff spans 3,687 files, with 474,435 insertions and 68,215 deletions.
+
+The [ledger](workerd-sync-2026-12-16.csv) uses the full Git history. Each
+single-parent row lists the paths changed against its parent with rename
+detection off. Merge rows record ancestry only. The initial shallow clone
+missed three commits on a side branch, so use the full range when reproducing
+the count. Triage used paths and subjects, with patch and test review for
+selected runtime changes. The [integration report](cloudflare-sync-2026-12-16.md)
+records verification and the separate SDK review.
+
+### Alarm ordering and recovery
+
+- [`b55dcfa6`](https://github.com/cloudflare/workerd/commit/b55dcfa6)
+  fixes a window where SQLite has committed a later alarm but the scheduler
+  still knows only the earlier one. If that delivery finishes or aborts, the
+  replacement can be stranded. `storage.sync()` now waits for the request
+  carrying the committed time, including a coalesced request. It can finish
+  before a deletion reaches the scheduler, since a stale delivery checks
+  storage. A failed move-later request still settles this wait. The earlier
+  delivery can try again. Only a committed change or database reset can
+  supersede a parked time. An open transaction or rolled-back savepoint cannot.
+- [`7f905c44`](https://github.com/cloudflare/workerd/commit/7f905c44)
+  makes abandonment hold the input gate and flush outstanding writes before
+  inspecting the alarm. A matching alarm must be durably cleared. A different
+  time must reach the scheduler before cleanup returns. Failures propagate
+  so the scheduler can retry cleanup without repeating the handler. An actor
+  abort releases even a stalled cleanup's lock. Hosts that only return a
+  replacement time still have the local scheduler's fallback.
+- A local restart exposed another race. We held the scheduler's reply for
+  time 2, committed a deletion, aborted the actor and reopened the same
+  on-disk database. The new placement set time 1. When the old reply arrived,
+  it sent the parked deletion, leaving SQLite at 1 and the scheduler empty.
+  A broken cache now refuses to issue a new precommit request or drain a
+  parked time. Three new tests failed before this fix. In the disk probe the
+  scheduler and SQLite both retained 1 after the old reply arrived. This
+  cannot recall requests already handed off to a remote scheduler.
+- The revised storage and container tests failed 23 cases before these ports.
+  They cover rollback, cancellation, errors and out-of-order acknowledgments.
+  An additional stalled reschedule exposed a retained lock during development.
+  Two integration cases route terminal cleanup through a real actor and
+  scheduler, reopen the scheduler database and check both outcomes. Workerd's
+  backend-only `blockTransaction()` hook has no local equivalent.
+
+### SQL and Web APIs
+
+- [`6bf27f03`](https://github.com/cloudflare/workerd/commit/6bf27f03)
+  adds `cursor.close()` and `Symbol.dispose`. Closing ends the shared query
+  without stepping it and keeps its column names and counters. Another actor
+  cannot read or close a live cursor. The §1.4 row passed on the oracle and
+  failed locally before the port. Local backends materialize rows before
+  returning a cursor, so there is no live statement to lock a concurrent
+  `DROP TABLE`. The suite checks counter stability across close, since the
+  local read count measures rows yielded and workerd can read ahead.
+- [`7e5a277b`](https://github.com/cloudflare/workerd/commit/7e5a277b)
+  gives classic socket handlers a position among listeners. Reassignment keeps
+  it, clearing it frees it, and the receiver is `globalThis`. The §1.8 row
+  previously saw the handler last with an undefined receiver. A raw workerd
+  test also confirmed that an own property defined directly over the accessor
+  runs first. This port applies to `AcceptedWebSocket` in the runtime.
+- [`62816f96`](https://github.com/cloudflare/workerd/commit/62816f96)
+  resolves ordinary scheduler waits in the timer turn, as the fork already
+  does. The §1.2 row exposed a separate difference on already-aborted signals.
+  A reason of `null` now survives instead of becoming a DOMException.
+  Cancellation after arming still uses the host listener. Workerd's KJ bridge
+  can convert the reason on that path.
+
+### Tracing
+
+- [`a14d809f`](https://github.com/cloudflare/workerd/commit/a14d809f)
+  activates an existing span for a callback. `withActiveSpan` restores the
+  enclosing scope even on a throw and leaves the caller responsible for
+  ending the span. Ended spans can still parent new work. The local scope
+  uses Node async context or the browser await transform. It has no native
+  request ownership check for spans.
+- [Span links](https://github.com/cloudflare/workerd/commit/8555115b)
+  and [attribute arrays](https://github.com/cloudflare/workerd/commit/9a70081b8)
+  use separate optional recorder methods. The §1.12 probes exercise active
+  scopes, unread links on untraced spans, and conversion order. Host tests
+  cover validation, the 512-element input limits, snapshotting and atomic
+  attribute batches. The built-in OTLP recorder exports valid linked IDs.
+  Array and link attributes stay out of that export because the host policy
+  only approves scalar span attributes. The SDK's limits govern export.
+  The fork still marks recorded exceptions as errors, unlike [`e5826625`](https://github.com/cloudflare/workerd/commit/e5826625).
+
+### Reviewed differences and next probes
+
+1. **WebSocket delivery.** [Blob sends](https://github.com/cloudflare/workerd/commit/1749c93c)
+   and [bufferedAmount](https://github.com/cloudflare/workerd/commit/b58aedb7)
+   need an ordered write path. A text frame or close can overtake a hibernating
+   socket's asynchronous Blob conversion. A classic pair can expose the Blob
+   even with `binaryType = "arraybuffer"`. Local `bufferedAmount` is zero.
+   Hold the output gate and delay peer acceptance while mixing UTF-8 text,
+   sliced and empty Blobs, views and close. Measure when the transport actually
+   drains. Its current `send()` returns void.
+2. **Socket lifetime.** [`46d3b421`](https://github.com/cloudflare/workerd/commit/46d3b421)
+   adds a separate 32,768 classic socket limit. Only hibernatable sockets are
+   counted locally. Test quota recovery on handshake and abort, and confirm
+   wrappers can be collected. Check a pending close across two evictions
+   ([`a0acfece`](https://github.com/cloudflare/workerd/commit/a0acfece)).
+   Experimental [onHibernate](https://github.com/cloudflare/workerd/commit/84d8ee90)
+   needs root-only dispatch, cancellation, storage flush and socket drain
+   before the next placement. Local hosts do not dispatch it.
+3. **Delivery guarantees.** [Stub retry options](https://github.com/cloudflare/workerd/commit/ce669838)
+   are public. The fork still ignores them, including validation. Replaying
+   a call without delivery claims can duplicate its effects. Separately,
+   [`12846ed8`](https://github.com/cloudflare/workerd/commit/12846ed8) tests
+   workerd sharing one result for duplicate same-time alarm deliveries.
+   Direct local container calls serialize. The namespace scheduler issues
+   one delivery per actor at a time and a deliberate same-time rearm must
+   still run again.
+4. **SQLite.** Workerd moved to 3.54.1 with a CTE fix. Node 24.11.1 uses
+   3.50.4 and the browser uses sqlite-wasm 3.53.4. Check JSON subqueries,
+   CTE depth and authorizer differences before moving either engine.
+   [`6775f0a2`](https://github.com/cloudflare/workerd/commit/6775f0a2)
+   reuses one savepoint name. Depth suffixes already preserve nested rollback.
+   Restore `kvData` belongs to snapshot capabilities, separate from local
+   cold snapshots.
+5. **Gates and RPC.** [`86f3b950`](https://github.com/cloudflare/workerd/commit/86f3b950)
+   avoids recursive KJ destruction. In a Node probe, holding the first lock
+   across 100,000 later completed locks kept a waiter blocked. Release and
+   cancellation both produced the expected outcomes. Keep the JS chain.
+   The existing reentry tests cover the second callback in [`1a343eb9`](https://github.com/cloudflare/workerd/commit/1a343eb9).
+   Check entry order for mixed fetch and method calls on one Cap'n Web stub
+   before adopting any new transport assumptions.
+
+Flags @202 through @218 and a maximum compatibility date of 2026-12-30 ship
+with the release. Incoming Request.signal and the new module registry default
+from November 17. RPC signal transfer and pending-call disposal default from
+January 12, 2027. The local transport and compatibility policy remain unchanged.
 
 ## October 31 audit
 

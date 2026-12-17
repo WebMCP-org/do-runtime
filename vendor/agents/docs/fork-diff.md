@@ -261,7 +261,11 @@ with its runtime and tests.
 
 ## Supporting files and characterization tests
 
-These fork-only files change no SDK behavior:
+These files and fixtures change no SDK behavior:
+
+- `agents/src/tests/email-routing.test.ts` sets `canBeForwarded: true` on its
+  mock because the December Workers types require it and the mock implements
+  forwarding. Retire this edit when the upstream mock supplies the field.
 
 - The MIT notice for the Componentor LocalFolderDrive 3.3.1 code adapted in
   `browser-workspace/src/directory-handle-workspace.ts` ships as
