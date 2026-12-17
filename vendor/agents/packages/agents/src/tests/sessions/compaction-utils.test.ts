@@ -4,6 +4,7 @@ import { createCompactFunction, type SessionMessage } from "../../sessions";
 import { buildSummaryPrompt } from "../../sessions/compaction-helpers";
 import {
   COMPACTION_PREFIX,
+  OLDEST_PART,
   isCompactionMessage
 } from "../../sessions/compaction-helpers";
 
@@ -30,6 +31,41 @@ describe("createCompactFunction", () => {
       }
     });
     expect(await compact(conversation(5))).toBeNull();
+  });
+
+  it("compacts an oversized turn while protecting the opening and newest message", async () => {
+    const compact = createCompactFunction({
+      summarize: async () => "the summary",
+      protectHead: 1,
+      minTailMessages: 1
+    });
+    const messages = [
+      textMessage("first", "request"),
+      textMessage("middle", "x".repeat(120_000), "assistant"),
+      textMessage("last", "y".repeat(120_000), "assistant")
+    ];
+    expect(await compact(messages)).toEqual({
+      fromMessageId: "middle",
+      toMessageId: "middle",
+      summary: "the summary"
+    });
+
+    // A paged round left the newest message outside this batch. It still
+    // satisfies the tail minimum, so the range must be identical.
+    const oldest = Object.assign(messages.slice(0, 2), {
+      [OLDEST_PART]: { messages: 1, tokens: 30_000 }
+    });
+    expect(await compact(oldest)).toEqual(await compact(messages));
+  });
+
+  it("rejects invalid protected message counts before cutting a range", () => {
+    const summarize = async () => "summary";
+    expect(() => createCompactFunction({ summarize, protectHead: -1 })).toThrow(
+      RangeError
+    );
+    expect(() =>
+      createCompactFunction({ summarize, minTailMessages: 1.5 })
+    ).toThrow(RangeError);
   });
 
   it("summarizes the middle and protects the head and tail", async () => {

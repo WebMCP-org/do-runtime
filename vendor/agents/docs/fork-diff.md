@@ -32,6 +32,11 @@ obsolete entries. Check the built exports as well as the TypeScript source.
   Retire when upstream exposes both failures. The seven tests under
   `agents/src/do-runtime-tests` also exercise transformed input locks,
   alarm ordering, facet dispatch and stale replies against the runtime.
+- **Compaction.** A few large tool turns can exhaust Rook's context window
+  while the default five protected messages prevent compaction. Expose the
+  two boundary counts inside the upstream algorithm, which alone sees
+  omitted pages and tool boundaries. Retire when upstream supports this.
+  See `compaction-utils.test.ts` and Rook's compaction boundary contract.
 - **Provider replay.** Sessions retain nonempty OpenAI encrypted reasoning
   and its grouping ID. Rook uses stateless requests and cannot recover
   discarded content after a write. Keep upstream handling for ordinary IDs

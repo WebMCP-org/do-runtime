@@ -225,9 +225,11 @@ session
   .compactAfter(80_000);
 ```
 
-`createCompactFunction` takes exactly two options. `summarize` calls the model with a prompt and returns its text. `keepRecentTokens` is the token budget for the recent tail kept verbatim, defaulting to 20,000. The first three messages are kept verbatim as the head, at least the last two are kept as the tail, and the boundaries are aligned so a tool call is never separated from its result.
+In `createCompactFunction`, `summarize` calls the model with a prompt and returns its text. `keepRecentTokens` is the token budget for the recent tail kept verbatim, defaulting to 20,000. The first three messages are kept verbatim as the head, at least the last two are kept as the tail, and the boundaries are aligned so a tool call is never separated from its result.
 
-A compaction function is handed at most the oldest 4 MiB of the visible history, counting each message as 1 KiB more than its stored size (a single oldest message larger than that is handed over alone). A long session that never compacted therefore compacts in rounds, each one starting from the previous summary. When a round holds only the oldest part, the newer messages it left out count toward the recent tail `createCompactFunction` keeps: inside the part it protects only what they fall short of `keepRecentTokens` and of its two-message minimum.
+The browser fork accepts two optional nonnegative integer counts, `protectHead` (default 3) and `minTailMessages` (default 2). Set both to 1 to keep the first and last messages while summarizing a large tool turn between them. Token and tool-group boundaries still apply.
+
+A compaction function is handed at most the oldest 4 MiB of the visible history, counting each message as 1 KiB more than its stored size (a single oldest message larger than that is handed over alone). A long session that never compacted therefore compacts in rounds, each one starting from the previous summary. When a round holds only the oldest part, the newer messages it left out count toward the recent tail `createCompactFunction` keeps: inside the part it protects only what they fall short of `keepRecentTokens` and of its minimum message count.
 
 Run it explicitly:
 

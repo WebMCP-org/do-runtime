@@ -283,6 +283,10 @@ export interface CompactOptions {
    * protected head are summarized into one overlay. Default 20,000.
    */
   keepRecentTokens?: number;
+  /** Opening messages kept verbatim. Defaults to 3. */
+  protectHead?: number;
+  /** Minimum recent messages kept across the entire path. Defaults to 2. */
+  minTailMessages?: number;
 }
 
 /**
@@ -348,6 +352,15 @@ function tailCutWithin(
 
 export function createCompactFunction(opts: CompactOptions) {
   const keepRecentTokens = opts.keepRecentTokens ?? 20_000;
+  const protectHead = opts.protectHead ?? PROTECT_HEAD;
+  const minTailMessages = opts.minTailMessages ?? MIN_TAIL_MESSAGES;
+  for (const count of [protectHead, minTailMessages]) {
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new RangeError(
+        "Compaction message counts must be nonnegative integers"
+      );
+    }
+  }
 
   return async (messages: SessionMessage[]): Promise<CompactResult | null> => {
     // A round of a long session gets only its oldest part. The messages
@@ -358,12 +371,12 @@ export function createCompactFunction(opts: CompactOptions) {
     const tailTokens = Math.max(0, keepRecentTokens - (leftOut?.tokens ?? 0));
     const tailMessages = Math.max(
       0,
-      MIN_TAIL_MESSAGES - (leftOut?.messages ?? 0)
+      minTailMessages - (leftOut?.messages ?? 0)
     );
-    if (messages.length <= PROTECT_HEAD + tailMessages) return null;
+    if (messages.length <= protectHead + tailMessages) return null;
 
     // 1. Find compression boundaries
-    const compressStart = alignBoundaryForward(messages, PROTECT_HEAD);
+    const compressStart = alignBoundaryForward(messages, protectHead);
     const compressEnd =
       tailMessages === 0
         ? tailCutWithin(messages, compressStart, tailTokens)
