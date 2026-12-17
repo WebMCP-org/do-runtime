@@ -1,6 +1,6 @@
 # Agents 0.32 to 0.37 review, December 16, 2026
 
-**The fork now targets [Agents 0.34.1 with Think 0.24](../../VENDOR.md).**
+**This review led to the Agents 0.34.1 checkpoint.** See the [0.37 integration](../../../../docs/cloudflare-sync-2026-12-17.md) for the current status.
 The [integration report](../../../../docs/cloudflare-sync-2026-12-16.md)
 records the changes, tests against Rook, and migration results for 0.35.1
 and 0.37.0. The comparisons and original review plan below describe the

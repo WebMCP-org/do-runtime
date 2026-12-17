@@ -1,4 +1,6 @@
-# Current SDK fork audit
+# Historical SDK fork audit
+
+See the [current fork inventory](../fork-diff.md) for Agents 0.37.
 
 Audited 2026-09-12 (Pacific), after merging Agents 0.23 / Think 0.18 with
 [the released continuation fixes](https://github.com/WebMCP-org/do-runtime/pull/61),
@@ -197,4 +199,4 @@ adopted native chat updates. Think now broadcasts canonical history at its two
 compaction change-listener cases. Native socket tests cover manual, automatic,
 direct-overlay and virtual-facet delivery; React tests preserve active sender
 and observer parts through that replacement. See the
-[current divergence](../fork-diff.md#compaction-chat-synchronization).
+[historical divergence](../fork-diff.md#retired-patches).

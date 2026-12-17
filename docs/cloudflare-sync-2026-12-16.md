@@ -1,5 +1,9 @@
 # Cloudflare review, December 16, 2026
 
+The [December 17 integration](cloudflare-sync-2026-12-17.md) continues from
+this checkpoint on a separate branch. It tests Agents 0.37 with existing
+storage and identifies the Rook source changes needed before adoption.
+
 **Review the runtime and SDK separately. The SDK candidate stops at Agents
 0.34.1.** The runtime uses the [December 16 workerd release](https://github.com/cloudflare/workerd/releases/tag/v1.20261216.1)
 and Workers types 5.20261216.1. It has no SDK dependency. The SDK candidate
