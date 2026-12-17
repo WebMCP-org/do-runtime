@@ -124,6 +124,16 @@ fork-only file is `src/tests/helpers.test.ts`.
 
 ## Chat, replay and recovery
 
+AI Chat and Think backport [#2865](https://github.com/cloudflare/agents/pull/2865)
+(`40cb0022`). A late tool answer can update its own message but must never
+start inference for another reply. The shared controller tracks all targets
+in a batch. Existing storage holds the latest turn's reply ID so an appended
+status note does not prevent recovery. Older records fall back to the last
+message. Rook also needs Stop to survive an outstanding write and a fresh
+approval to resume an unexecuted call after a cancelled facet lease. Retire
+this adaptation when upstream passes the chat turn races, Think client tool
+tests and Stop and child cancellation cases in `hooks.test.ts`.
+
 Think keeps a nullable W3C `traceparent` in each durable submission. The
 browser runtime can resume the parent when the alarm drains that submission.
 Idempotent resubmission retains the original parent and existing rows remain
