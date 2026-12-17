@@ -76,6 +76,33 @@ sqlTest("exec returns a cursor over the rows, with column names", ({ sql }) => {
   ]);
 });
 
+sqlTest("using closes a partial query even when its scope throws", ({ sql }) => {
+  const cursor = sql.exec("SELECT 1 AS id UNION ALL SELECT 2");
+  expect(() => {
+    using partial = cursor;
+    partial.next();
+    throw new Error("stop");
+  }).toThrow("stop");
+  expect(cursor.rowsRead).toBe(1);
+  expect(cursor.toArray()).toEqual([]);
+});
+
+test("another actor cannot consume or close an active cursor", async () => {
+  const owner = await newFixture();
+  const other = await newFixture();
+  const cursor = await owner.ctx.run(() => owner.sql.exec("SELECT 1 AS id UNION ALL SELECT 2"));
+  await other.ctx.run(() => {
+    expect(() => cursor.next()).toThrow(/different Durable Object/);
+    expect(() => cursor.close()).toThrow(/different Durable Object/);
+    expect(() => cursor[Symbol.dispose]()).toThrow(/different Durable Object/);
+  });
+  await owner.ctx.run(() => {
+    expect(cursor.next().value).toEqual({ id: 1 });
+    cursor.close();
+    expect(cursor.rowsRead).toBe(1);
+  });
+});
+
 sqlTest("a cursor is iterable, and iterating consumes it", ({ sql }) => {
   sql.exec("CREATE TABLE things (id INTEGER)");
   sql.exec("INSERT INTO things VALUES (1), (2), (3)");

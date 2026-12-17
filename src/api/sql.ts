@@ -51,7 +51,7 @@
  * Spec: §1.4, §2.4 in docs/decisions.md.
  */
 
-import { requireInputLock } from "../io/io-context";
+import { requireInputLock, tryCurrentIoContext } from "../io/io-context";
 import type { IoContext } from "../io/io-context";
 import type { SqlIngestResult, SqliteDatabase, SqlValue } from "../util/sqlite";
 
@@ -517,6 +517,7 @@ export interface SqlStorageOwner {
 
 /** The rows a cursor walks, plus the counters that outlive them. */
 type CursorState = {
+  readonly ctx: IoContext;
   readonly columnNames: string[];
   readonly rawRows: readonly (readonly SqlStorageValue[])[];
   readonly rowsWritten: number;
@@ -597,14 +598,14 @@ Object.defineProperty(RowIterator.prototype, Symbol.toStringTag, {
  */
 export class Cursor<T extends SqlRow = SqlRow> implements SqlStorageCursor<T> {
   readonly #columnNames: string[];
-  readonly #rawRows: readonly (readonly SqlStorageValue[])[];
+  #state: CursorState | undefined;
   readonly #rowsWritten: number;
   #position = 0;
 
   constructor(state?: CursorState) {
     if (state === undefined) throw new Error(CURSOR_NOT_CONSTRUCTIBLE_MESSAGE);
     this.#columnNames = state.columnNames;
-    this.#rawRows = state.rawRows;
+    this.#state = state.rawRows.length === 0 ? undefined : state;
     this.#rowsWritten = state.rowsWritten;
   }
 
@@ -643,12 +644,23 @@ export class Cursor<T extends SqlRow = SqlRow> implements SqlStorageCursor<T> {
     if (row === undefined) {
       throw new Error("Expected exactly one result from SQL query, but got no results.");
     }
-    if (this.#position < this.#rawRows.length) {
-      // Upstream drops the query here before throwing, so the statement cannot be reused.
-      this.#position = this.#rawRows.length;
+    if (this.#state !== undefined) {
+      this.#position = this.#state.rawRows.length;
+      this.#state = undefined;
       throw new Error("Expected exactly one result from SQL query, but got multiple results.");
     }
     return row;
+  }
+
+  /** ← workerd 6bf27f03. Drop unread rows without advancing the counter. */
+  close(): void {
+    if (this.#state === undefined) return;
+    this.#checkOwner(this.#state);
+    this.#state = undefined;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   /**
@@ -673,10 +685,20 @@ export class Cursor<T extends SqlRow = SqlRow> implements SqlStorageCursor<T> {
     return this.#rowsWritten;
   }
 
+  #checkOwner(state: CursorState): void {
+    const current = tryCurrentIoContext();
+    if (current !== undefined && current !== state.ctx) {
+      throw new Error("Cannot use a SQL cursor from a different Durable Object.");
+    }
+    requireInputLock(state.ctx, "SQL cursor");
+  }
+
   #nextRaw(): readonly SqlStorageValue[] | undefined {
-    const raw = this.#rawRows[this.#position];
-    if (raw === undefined) return undefined;
-    this.#position += 1;
+    const state = this.#state;
+    if (state === undefined) return undefined;
+    this.#checkOwner(state);
+    const raw = state.rawRows[this.#position++];
+    if (this.#position === state.rawRows.length) this.#state = undefined;
     return raw;
   }
 
@@ -744,6 +766,7 @@ export class SqlStorage implements globalThis.SqlStorage {
     // load-bearing for CREATE TRIGGER, whose body legitimately contains semicolons.
     const result = db.run({ regulate: regulateUntrustedStatement }, query, ...sqlBindings);
     return new Cursor<T>({
+      ctx: this.#ctx,
       columnNames: [...result.columnNames],
       rawRows: result.rawRows.map((row) => row.map(toSqlStorageValue)),
       rowsWritten: result.rowsWritten,
