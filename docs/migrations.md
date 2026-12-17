@@ -10,7 +10,7 @@ Start by identifying what changed:
 | Add, rename, transfer, or delete a Durable Object class on Cloudflare | Cloudflare deployment configuration | Update Wrangler's `exports`, or the legacy `migrations` array if the Worker still uses it. |
 | Change an application SQL table | The application | Generate and run a Drizzle migration in the actor constructor. |
 | Change the JSON shape stored by `Agent.state` | The application | Version the state and override `migratePersistedState()` in the Rook Agents SDK fork. |
-| Change an Agents SDK internal `cf_agents_*` table | The Agents SDK | Upgrade the SDK. Its `_ensureSchema()` runs automatically. |
+| Change an Agents SDK internal `cf_agents_*` table | The Agents SDK | Upgrade the SDK. Its release and capability migrations run automatically. |
 | Change a `do-runtime` internal `_cf_*` table | `do-runtime` | Upgrade this package. Runtime storage migration runs before actor construction. |
 
 ## Understand the Wrangler declaration
@@ -200,8 +200,10 @@ load stored state rather than merging `initialState`:
 
 ## Leave package-owned schemas alone
 
-The Agents SDK calls its versioned `_ensureSchema()` during construction. Rook
-must not create or alter `cf_agents_*` tables itself.
+Agents 0.37 runs release migrations during construction. Lifecycle capabilities
+also own their schemas and run migrations during startup. Rook must leave
+`cf_agents_*` tables to the SDK. See the [upgrade rehearsal](cloudflare-sync-2026-12-17.md)
+for the storage fixtures and remaining consumer checks.
 
 `do-runtime` opens and versions its own `_cf_*` storage before constructing the
 actor. Application SQL cannot read or write the runtime's `PRAGMA user_version`,

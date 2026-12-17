@@ -1,15 +1,16 @@
 /**
  * From the do-runtime repo root, after pnpm build and pnpm --dir vendor/agents install:
- *   node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents [0.35.1|0.37.0]
+ *   node scripts/rehearse-sdk-migration.mjs                  # local vendor candidate
+ *   node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents [0.37.0|0.35.1]
  * Requires Node 24, git and tar. No network or application storage. The source archives
  * and every database live in a fresh temporary directory. We use the current
  * checkout's installed third-party dependencies for all three builds.
  * First check two cold starts on the 0.34 fork with 0.32 storage. For each
- * upstream migration, throw after the Agent and subclass steps ran. The next
+ * candidate migration, throw after the Agent and subclass steps ran. The next
  * two constructors run without lifecycle startup, to test retries during carry.
  * We then run the full startup twice and deliver AI Chat's overdue root alarms.
- * Think alarms stay parked so we can inspect work without invoking a model.
- * This characterizes upstream behavior, including a queued prompt left unanswered.
+ * Finally drain queued Think submissions on roots with a mock streaming model.
+ * This characterizes candidate behavior, including a queued prompt left unanswered.
  * A successful run is not evidence that the candidate is safe to deploy.
  */
 import { createRequire } from "node:module";
@@ -21,16 +22,16 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 const root = process.cwd();
 const upstream = process.argv[2];
-assert(upstream, "Pass the path to a local upstream cloudflare/agents clone");
+const fork34 = "e8300bc378c8266c8bd79cc1d38270d72560db48";
 const fork32 = "def1db41935d125830263ebde6b2697ba07e0273";
 const targets = new Map([
   ["0.35.1", "8f26a43edbb4ff274a1fbf9f3e7793bee1bf8cee"],
   ["0.37.0", "c0b41c0c2c0b839eb3232860bf87afc0134960d6"],
 ]);
-const target = process.argv[3] ?? "0.35.1";
+const target = process.argv[3] ?? "0.37.0";
 const commit = targets.get(target);
 assert(commit, "Expected an upstream release of 0.35.1 or 0.37.0");
-console.log("Rehearsing migration to agents@" + target);
+console.log("Rehearsing migration to", upstream ? "upstream" : "vendor", "agents@" + target);
 const workspace = root + "/vendor/agents";
 
 const esbuild = createRequire(workspace + "/packages/agents/package.json")("esbuild");
@@ -38,6 +39,13 @@ const { createActorContainer, platformTimer, noFacets, installActorScope } = awa
   root + "/dist/index.js"
 );
 const { createNodeSqlProvider } = await import(root + "/dist/backends/node-sqlite.js");
+const { captureWorkerTraceparent, withWorkerTraceparent } = await import(
+  root + "/dist/cloudflare-workers.js"
+);
+// Use distinct values to distinguish the fork's submission column from app metadata.
+const parent = "00-11111111111111111111111111111111-2222222222222222-01";
+const migratedParent = "00-33333333333333333333333333333333-4444444444444444-01";
+const freshParent = "00-55555555555555555555555555555555-6666666666666666-01";
 const dir = fs.mkdtempSync(path.join(tmpdir(), "do-sdk-migration-"));
 process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
 function extract(repo, commit, subdir, paths) {
@@ -57,15 +65,20 @@ const fork = (commit) =>
     commit,
     sources.map((p) => "vendor/agents/packages/" + p),
   ) + "/vendor/agents/packages";
-const next =
+const candidatePaths = [...sources, "agents/scripts/build-extension-runtime.ts", "ai-chat/src"];
+const next = dir + "/next/packages";
+if (upstream) {
   extract(
     upstream,
     commit,
     "next",
-    [...sources, "agents/scripts/build-extension-runtime.ts", "ai-chat/src"].map(
-      (p) => "packages/" + p,
-    ),
-  ) + "/packages";
+    candidatePaths.map((p) => "packages/" + p),
+  );
+} else {
+  for (const name of candidatePaths) {
+    fs.cpSync(workspace + "/packages/" + name, next + "/" + name, { recursive: true });
+  }
+}
 // Generate the extension bundle in the scratch copy with upstream's build step.
 fs.symlinkSync(workspace + "/packages/agents/node_modules", next + "/agents/node_modules", "dir");
 execFileSync(process.execPath, ["scripts/build-extension-runtime.ts"], { cwd: next + "/agents" });
@@ -101,6 +114,7 @@ async function sdk(label, packages) {
     outfile: out,
     keepNames: true,
     conditions: ["workerd", "worker"],
+    alias: { "@cloudflare/codemode": workspace + "/packages/codemode/src" },
     banner: {
       js: 'import {createRequire as __createRequire} from "node:module";const require=__createRequire(import.meta.url);',
     },
@@ -124,7 +138,7 @@ async function sdk(label, packages) {
 }
 
 const { Think: Future, Agent: NewRoot, AIChatAgent } = await sdk("candidate", next);
-const local = await sdk("034", workspace + "/packages");
+const baseline = await sdk("034", fork(fork34));
 const release = (file) =>
   JSON.parse(fs.readFileSync(next + "/agents/src/tests/helpers/release-dumps/" + file + ".json"));
 const actions = release("action-and-agent-tool-rows");
@@ -203,14 +217,17 @@ async function seed(actor, storage) {
   ]);
   await actor.queue("later", { type: "queue" }, { id: "queued" });
   await actor.schedule(3600, "later", { type: "schedule" });
-  await actor.submitMessages(
-    [{ id: "q", role: "user", parts: [{ type: "text", text: "queued turn" }] }],
-    {
-      submissionId: "queue-sub",
-      idempotencyKey: "idempotent",
-      metadata: { custom: "meta" },
-    },
+  await withWorkerTraceparent(parent, () =>
+    actor.submitMessages(
+      [{ id: "q", role: "user", parts: [{ type: "text", text: "queued turn" }] }],
+      {
+        submissionId: "queue-sub",
+        idempotencyKey: "idempotent",
+        metadata: { custom: "meta", traceparent: migratedParent },
+      },
+    ),
   );
+  assert.equal(sql.exec("SELECT traceparent FROM cf_think_submissions").one().traceparent, parent);
 
   // Starting a new stream reclaims the prior one. Keep its actual rows too
   // so one migration sees both a completed and a partially streamed reply.
@@ -299,9 +316,9 @@ async function withContainer(directory, facet, fn, Root) {
   }
 }
 async function checkForkUpgrade(open, jobs, queued, before, facet) {
-  // Open the fork's existing format on the proposed pin before testing
-  // either upstream migration. Use new actor instances on both starts.
-  class AuditThink extends local.Think {
+  // Check the intermediate fork before the direct migration cases.
+  // Use new actor instances on both starts.
+  class AuditThink extends baseline.Think {
     async later() {}
   }
   const start = (loseWake = false) =>
@@ -341,7 +358,7 @@ async function checkForkUpgrade(open, jobs, queued, before, facet) {
           submission: await actor.inspectSubmission("queue-sub"),
         };
       });
-    }, local.Agent);
+    }, baseline.Agent);
   // Lose the physical alarm between cold starts but keep its job.
   const checkWake = (drop) =>
     open((c, s, host) =>
@@ -419,7 +436,7 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
     );
   const queued = await jobs();
   if (!dump) assert.deepEqual(queued.map((r) => r.capability).sort(), ["queue", "scheduler"]);
-  if (Next === local.Think) return checkForkUpgrade(open, jobs, queued, before, facet);
+  if (Next === baseline.Think) return checkForkUpgrade(open, jobs, queued, before, facet);
   let checkpoint;
   // A subclass hook is last inside the real constructor transaction.
   class FailLate extends Next {
@@ -448,8 +465,52 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
   assert.deepEqual(await read(), before);
 
   const replies = [];
+  const turns = [];
+  const ambientParents = [];
+  const modelParents = [];
   const New = class AuditThink extends Next {
     async later() {}
+    async beforeTurn({ requestId }) {
+      const submission = await this.inspectSubmission(requestId);
+      const app = submission?.metadata;
+      turns.push({ requestId, app, active: this.activeTurnMetadata });
+      // Only the test server supplied this metadata. Bind the invocation
+      // itself, since a scope inside beforeTurn ends before the model runs.
+      const model = this.getModel();
+      return {
+        model: {
+          ...model,
+          doStream(options) {
+            ambientParents.push(captureWorkerTraceparent());
+            return withWorkerTraceparent(app.traceparent, () => model.doStream(options));
+          },
+        },
+      };
+    }
+    getModel() {
+      return {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: "mock",
+        supportedUrls: {},
+        async doStream() {
+          modelParents.push(captureWorkerTraceparent());
+          return {
+            stream: ReadableStream.from([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t" },
+              { type: "text-delta", id: "t", delta: "queued answer" },
+              { type: "text-end", id: "t" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop" },
+                usage: { inputTokens: { total: 3 }, outputTokens: { total: 2 } },
+              },
+            ]),
+          };
+        },
+      };
+    }
     async onChatMessage() {
       const chunks = [
         { type: "start" },
@@ -478,11 +539,12 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
   assert.deepEqual(await jobs(), queued);
   assert.deepEqual(await retry(), migrated);
 
-  const start = () =>
+  const submissionIds = before.tables.cf_think_submissions?.map((row) => row.submission_id);
+  const start = (drain = chat) =>
     open(async (c, s) => {
       const actor = await c.start((ctx, env) => new New(ctx, env));
       await c.run(() => actor.__unsafe_ensureInitialized());
-      if (chat && !facet) {
+      if (drain && !facet) {
         for (let i = 0; i < 6; i++) {
           const alarm = await c.run(() => s.getAlarm());
           if (alarm == null || alarm > Date.now() + 200) break;
@@ -500,9 +562,7 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
               degraded: actor.getOnStartDegradations(),
               messages: await actor.getMessages(),
               submissions: await Promise.all(
-                before.tables.cf_think_submissions.map((row) =>
-                  actor.inspectSubmission(row.submission_id),
-                ),
+                submissionIds.map((id) => actor.inspectSubmission(id)),
               ),
             };
         return { ...data, ...snapshot(s) };
@@ -595,6 +655,58 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
       note =
         "queued work retained, createdAt Date -> " +
         (assistant.createdAt instanceof Date ? "Date" : typeof assistant.createdAt);
+      if (!facet) {
+        // Enqueue through the candidate too. Reopen before the alarm and
+        // again after it, so neither request relies on live turn context.
+        await open(async (c) => {
+          const actor = await c.start((ctx, env) => new New(ctx, env));
+          await c.run(() => actor.__unsafe_ensureInitialized());
+          await c.run(() =>
+            withWorkerTraceparent(parent, () =>
+              actor.submitMessages(
+                [{ id: "fresh", role: "user", parts: [{ type: "text", text: "new turn" }] }],
+                { submissionId: "new-sub", metadata: { traceparent: freshParent } },
+              ),
+            ),
+          );
+        });
+        submissionIds.push("new-sub");
+        await start(true);
+        const settled = await start();
+        assert.deepEqual(
+          turns.map((turn) => turn.requestId),
+          submissionIds,
+        );
+        assert.equal(ambientParents.length, 2);
+        assert.deepEqual(modelParents, [migratedParent, freshParent]);
+        for (const [index, sub] of settled.submissions.entries()) {
+          assert.equal(sub.status, "completed");
+          assert.deepEqual(
+            sub.metadata,
+            index === 0 ? again.submissions[0].metadata : { traceparent: freshParent },
+          );
+          assert.deepEqual(turns[index].app, sub.metadata);
+          const answers = settled.messages.filter((m) => m.id === sub.messageId);
+          assert.equal(answers.length, 1);
+          assert(answers[0].parts.some((part) => part.text === "queued answer"));
+        }
+        assert.deepEqual(
+          replies,
+          settled.submissions.map((sub) => [sub.submissionId, "completed", sub.messageId]),
+        );
+        const answer = settled.messages.at(-1);
+        note += "; new answer metadata " + (Object.keys(answer.metadata ?? {}).join(",") || "none");
+        note +=
+          "; migrated/new ambient parent " +
+          ambientParents
+            .map((value) => (value === parent ? "resumed" : value ? "different" : "absent"))
+            .join("/");
+        note +=
+          "; model parent restored via inspectSubmission both, activeTurnMetadata " +
+          turns
+            .map((turn) => (turn.active?.traceparent === turn.app.traceparent ? "yes" : "no"))
+            .join("/");
+      }
     }
   }
   console.log(chat ? "QUEUE GAP" : "CHECKED", label, facet ? "facet" : "root", note);
@@ -672,10 +784,10 @@ function checkSteps(before, after, facet, chat) {
 }
 const original = await sdk("032", fork(fork32));
 for (const facet of [false, true])
-  await exercise(original.Think, original.Agent, "032", facet, undefined, local.Think);
+  await exercise(original.Think, original.Agent, "032", facet, undefined, baseline.Think);
 for (const [label, { Think, Agent }] of [
   ["032", original],
-  ["034", local],
+  ["034", baseline],
 ]) {
   for (const facet of [false, true]) await exercise(Think, Agent, label, facet);
   if (label === "034")
