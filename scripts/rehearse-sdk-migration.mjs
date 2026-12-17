@@ -1,0 +1,693 @@
+/**
+ * From the do-runtime repo root, after pnpm build and pnpm --dir vendor/agents install:
+ *   node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents [0.35.1|0.37.0]
+ * Requires Node 24, git and tar. No network or application storage. The source archives
+ * and every database live in a fresh temporary directory. We use the current
+ * checkout's installed third-party dependencies for all three builds.
+ * First check two cold starts on the 0.34 fork with 0.32 storage. For each
+ * upstream migration, throw after the Agent and subclass steps ran. The next
+ * two constructors run without lifecycle startup, to test retries during carry.
+ * We then run the full startup twice and deliver AI Chat's overdue root alarms.
+ * Think alarms stay parked so we can inspect work without invoking a model.
+ * This characterizes upstream behavior, including a queued prompt left unanswered.
+ * A successful run is not evidence that the candidate is safe to deploy.
+ */
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import path from "node:path";
+import { strict as assert } from "node:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+const root = process.cwd();
+const upstream = process.argv[2];
+assert(upstream, "Pass the path to a local upstream cloudflare/agents clone");
+const fork32 = "def1db41935d125830263ebde6b2697ba07e0273";
+const targets = new Map([
+  ["0.35.1", "8f26a43edbb4ff274a1fbf9f3e7793bee1bf8cee"],
+  ["0.37.0", "c0b41c0c2c0b839eb3232860bf87afc0134960d6"],
+]);
+const target = process.argv[3] ?? "0.35.1";
+const commit = targets.get(target);
+assert(commit, "Expected an upstream release of 0.35.1 or 0.37.0");
+console.log("Rehearsing migration to agents@" + target);
+const workspace = root + "/vendor/agents";
+
+const esbuild = createRequire(workspace + "/packages/agents/package.json")("esbuild");
+const { createActorContainer, platformTimer, noFacets, installActorScope } = await import(
+  root + "/dist/index.js"
+);
+const { createNodeSqlProvider } = await import(root + "/dist/backends/node-sqlite.js");
+const dir = fs.mkdtempSync(path.join(tmpdir(), "do-sdk-migration-"));
+process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+function extract(repo, commit, subdir, paths) {
+  const destination = path.join(dir, subdir);
+  fs.mkdirSync(destination);
+  const bytes = execFileSync("git", ["-C", repo, "archive", commit, ...paths], {
+    maxBuffer: 80 * 1024 * 1024,
+  });
+  execFileSync("tar", ["x", "-C", destination], { input: bytes });
+  return destination;
+}
+const sources = ["agents/package.json", "agents/src", "think/package.json", "think/src"];
+const fork = (commit) =>
+  extract(
+    root,
+    commit,
+    commit,
+    sources.map((p) => "vendor/agents/packages/" + p),
+  ) + "/vendor/agents/packages";
+const next =
+  extract(
+    upstream,
+    commit,
+    "next",
+    [...sources, "agents/scripts/build-extension-runtime.ts", "ai-chat/src"].map(
+      (p) => "packages/" + p,
+    ),
+  ) + "/packages";
+// Generate the extension bundle in the scratch copy with upstream's build step.
+fs.symlinkSync(workspace + "/packages/agents/node_modules", next + "/agents/node_modules", "dir");
+execFileSync(process.execPath, ["scripts/build-extension-runtime.ts"], { cwd: next + "/agents" });
+// Use gated platform calls just as conformance/node/host.ts does.
+
+const current = new AsyncLocalStorage();
+const platform = { setTimeout, clearTimeout, setInterval, clearInterval, fetch, crypto, WebSocket };
+installActorScope(globalThis, () => current.getStore()?.globals ?? platform);
+async function sdk(label, packages) {
+  const out = dir + "/" + label + ".mjs";
+  const { exports, version } = JSON.parse(fs.readFileSync(packages + "/agents/package.json"));
+  assert.equal(version, { "032": "0.32.0", "034": "0.34.1", candidate: target }[label]);
+  const mappings = new Map();
+  for (const [name, target] of Object.entries(exports)) {
+    const file = target.import?.replace("./dist/", "/src/").replace(/\.js$/, ".ts");
+    if (file && fs.existsSync(packages + "/agents" + file))
+      mappings.set(name.replace(/^\./, "agents"), packages + "/agents" + file);
+  }
+  await esbuild.build({
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    bundle: true,
+    stdin: {
+      contents:
+        'export { Think } from "./think/src/think.ts"; export {Agent} from "./agents/src/index.ts";' +
+        (label === "candidate" ? 'export {AIChatAgent} from "./ai-chat/src/index.ts";' : ""),
+      resolveDir: packages,
+    },
+    nodePaths: ["packages/think", "packages/agents", "."].map((p) =>
+      path.resolve(workspace, p, "node_modules"),
+    ),
+    outfile: out,
+    keepNames: true,
+    conditions: ["workerd", "worker"],
+    banner: {
+      js: 'import {createRequire as __createRequire} from "node:module";const require=__createRequire(import.meta.url);',
+    },
+    plugins: [
+      {
+        name: "sdk",
+        setup(build) {
+          build.onResolve({ filter: /^agents(\/|$)/ }, ({ path }) => {
+            if (!mappings.has(path)) throw Error("no mapping for " + path);
+            return { path: mappings.get(path) };
+          });
+          build.onResolve({ filter: /^cloudflare:/ }, ({ path }) => ({
+            path: root + "/dist/" + path.replace(":", "-") + ".js",
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+  return import(out);
+}
+
+const { Think: Future, Agent: NewRoot, AIChatAgent } = await sdk("candidate", next);
+const local = await sdk("034", workspace + "/packages");
+const release = (file) =>
+  JSON.parse(fs.readFileSync(next + "/agents/src/tests/helpers/release-dumps/" + file + ".json"));
+const actions = release("action-and-agent-tool-rows");
+const sample = release("think");
+const facetSample = release("think-subagent");
+const oldSchema = "cf_agents:schema_version";
+const progress = "cf:chat-recovery:progress";
+
+function snapshot({ sql, kv }) {
+  const ddl = [
+    ...sql.exec(
+      "select type,name,sql from sqlite_master where tbl_name glob 'cf_*' or tbl_name='think_config' order by type,name",
+    ),
+  ];
+  const tables = Object.fromEntries(
+    ddl
+      .filter((d) => d.type === "table")
+      .map(({ name }) => [name, [...sql.exec("SELECT * FROM " + name)]]),
+  );
+  return { ddl, tables, kv: Object.fromEntries(kv.list()) };
+}
+function insert(sql, table, row) {
+  sql.exec(
+    "INSERT INTO " +
+      table +
+      " (" +
+      Object.keys(row).join(",") +
+      ") VALUES (" +
+      Object.keys(row)
+        .map(() => "?")
+        .join(",") +
+      ")",
+    ...Object.values(row),
+  );
+}
+const shipped = (dump, table) => dump.tables[table].rows;
+// Boot the fork and use its own writers. Supplement with the upstream release's
+// actual approval, ledger and tool rows plus task examples in each renamed state.
+async function seed(actor, storage) {
+  const { sql, kv } = storage;
+  await actor.__unsafe_ensureInitialized();
+  await actor._appendMessageToHistory({
+    id: "u",
+    role: "user",
+    parts: [{ type: "text", text: "hello" }],
+  });
+  await actor._appendMessageToHistory({
+    id: "a",
+    role: "assistant",
+    parts: [{ type: "text", text: "welcome" }],
+    metadata: { durationMs: 117, status: "completed" },
+  });
+  for (const table of [
+    "cf_think_action_ledger",
+    "cf_think_action_pending_approvals",
+    "cf_agent_tool_runs",
+  ]) {
+    for (const row of shipped(actions, table)) insert(sql, table, row);
+  }
+  for (const status of ["completed", "failed", "cancelled", "waiting"]) {
+    const run = {
+      ...shipped(sample, "cf_agents_task_runs")[0],
+      run_id: "task-" + status,
+      definition: "myTask",
+      retain: 1,
+      state: status,
+      generation: null,
+      next_at: status === "waiting" ? Date.now() + 3600000 : null,
+      settled_at: status === "waiting" ? null : Date.now(),
+    };
+    insert(sql, "cf_agents_task_runs", run);
+  }
+
+  kv.put("cf_think_deferred_resolved_pauses", [
+    ["tool-1", { executionId: "done", output: { ok: true } }],
+  ]);
+  await actor.queue("later", { type: "queue" }, { id: "queued" });
+  await actor.schedule(3600, "later", { type: "schedule" });
+  await actor.submitMessages(
+    [{ id: "q", role: "user", parts: [{ type: "text", text: "queued turn" }] }],
+    {
+      submissionId: "queue-sub",
+      idempotencyKey: "idempotent",
+      metadata: { custom: "meta" },
+    },
+  );
+
+  // Starting a new stream reclaims the prior one. Keep its actual rows too
+  // so one migration sees both a completed and a partially streamed reply.
+  let held;
+  for (const tag of ["settled", "partial"]) {
+    const id = actor._startResumableStream(tag);
+    const stream = actor._resumableStream;
+    for (const chunk of [
+      { type: "start", messageId: "reply-" + tag },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "reply " + tag },
+    ])
+      stream.storeChunk(id, JSON.stringify(chunk));
+    stream.flushBuffer();
+    if (tag === "settled") {
+      actor._completeResumableStream(id, "completed");
+      held = snapshot(storage);
+    } else {
+      for (const table of ["cf_agents_streams", "cf_agents_stream_blocks"]) {
+        for (const row of held.tables[table]) insert(sql, table, row);
+      }
+    }
+  }
+  const written = await actor.getMessages();
+  assert.equal(written.length, 2);
+  for (const message of written) {
+    assert(message.createdAt instanceof Date);
+    assert.equal(message.createdAt.toISOString(), message.metadata.createdAt);
+  }
+  return snapshot(storage);
+}
+async function withContainer(directory, facet, fn, Root) {
+  const sql = createNodeSqlProvider({ directory });
+  const options = {
+    id: "audit",
+    uniqueKey: "rehearsal",
+    exports: {},
+    env: {},
+    ports: { sql, alarms: { async scheduleRun() {} }, facets: noFacets, timer: platformTimer },
+  };
+  const root = await createActorContainer(options);
+  // Each facet has a separate SQLite database. Bind its parent namespace to
+  // a real root Agent, with awaitIo on calls crossing back to the facet.
+  const tree = root.facetTree;
+  const id = facet ? tree.getId(0, "child") : undefined;
+  if (facet && Root) {
+    class ProbeHub extends Root {}
+    const hub = root.entry(await root.start((ctx, env) => new ProbeHub(ctx, env)));
+    await hub.__unsafe_ensureInitialized();
+    options.exports = {
+      ProbeHub: {
+        get: () =>
+          new Proxy(hub, {
+            get: (_, method) =>
+              typeof hub[method] !== "function"
+                ? hub[method]
+                : (...args) => actor.awaitIo(current.run(root, () => hub[method](...args))),
+          }),
+        idFromName: () => root.state.id,
+      },
+    };
+  }
+  const actor = facet
+    ? await createActorContainer({
+        ...options,
+        id: "child-audit",
+        ports: { ...options.ports, sql: { open: () => sql.open("facet-" + id) } },
+        facet: { tree, id, depth: 1 },
+      })
+    : root;
+  try {
+    return await current.run(actor, () => fn(actor, actor.state.storage, root));
+  } finally {
+    try {
+      await actor.drainWaitUntil();
+      await new Promise((resolve) => setImmediate(resolve));
+      await actor.drainWaitUntil();
+      if (facet) {
+        await root.drainWaitUntil();
+        await root.waitOutputLocks();
+      }
+      await actor.waitOutputLocks();
+    } finally {
+      sql.close();
+    }
+  }
+}
+async function checkForkUpgrade(open, jobs, queued, before, facet) {
+  // Open the fork's existing format on the proposed pin before testing
+  // either upstream migration. Use new actor instances on both starts.
+  class AuditThink extends local.Think {
+    async later() {}
+  }
+  const start = (loseWake = false) =>
+    open(async (c, s, host) => {
+      // The root may already be warm when a cold child reopens.
+      if (facet && loseWake)
+        await current.run(host, () => host.run(() => host.state.storage.deleteAlarm()));
+      const actor = await c.start((ctx, env) => new AuditThink(ctx, env));
+      return c.run(async () => {
+        await actor.__unsafe_ensureInitialized();
+        assert.deepEqual(actor.getOnStartDegradations(), []);
+        const messages = await actor.getMessages();
+        assert.deepEqual(
+          messages.map((m) => m.id),
+          ["u", "a"],
+        );
+        for (const message of messages) {
+          assert(message.createdAt instanceof Date);
+          assert.equal(message.createdAt.toISOString(), message.metadata.createdAt);
+        }
+        const saved = snapshot(s);
+        if (facet) assert(!saved.tables.cf_agents_jobs.some((row) => row.fn === "wake"));
+        for (const name of [
+          "cf_agents_session_messages",
+          "cf_think_submissions",
+          "cf_agents_task_runs",
+          "cf_think_action_pending_approvals",
+          "cf_think_action_ledger",
+          "cf_agent_tool_runs",
+          "cf_agents_streams",
+          "cf_agents_stream_blocks",
+        ])
+          assert.deepEqual(saved.tables[name], before.tables[name]);
+        return {
+          messages,
+          approvals: await actor.pendingApprovals(),
+          submission: await actor.inspectSubmission("queue-sub"),
+        };
+      });
+    }, local.Agent);
+  // Lose the physical alarm between cold starts but keep its job.
+  const checkWake = (drop) =>
+    open((c, s, host) =>
+      current.run(host, () =>
+        host.run(async () => {
+          const storage = host.state.storage;
+          const mirrors = snapshot(storage).tables.cf_agents_jobs.filter(
+            (row) => row.fn === "wake",
+          );
+          assert.equal(mirrors.length, 1);
+          const wake = mirrors[0];
+          const task = before.tables.cf_agents_task_runs.find(
+            (row) => row.run_id === "task-waiting",
+          );
+          assert.equal(wake.time, task.next_at);
+          assert.equal(JSON.parse(wake.payload).runId, task.run_id);
+          assert.equal(Boolean(JSON.parse(wake.payload).owner_path), facet);
+          const alarm = await storage.getAlarm();
+          assert(alarm !== null && alarm <= wake.time);
+          if (drop && !facet) await storage.deleteAlarm();
+        }),
+      ),
+    );
+  const first = await start();
+  await checkWake(true);
+  assert.equal(first.submission.status, "pending");
+  assert.equal(first.approvals.length, 1);
+  assert.deepEqual(await start(true), first);
+  await checkWake(false);
+  assert.deepEqual(await jobs(), queued);
+  console.log(
+    "CHECKED 032 -> 034",
+    facet ? "facet" : "root",
+    "two cold starts, queued work and dates retained",
+  );
+}
+
+async function exercise(Think, Agent, label, facet, dump, Next = Future) {
+  const chat = Next === AIChatAgent;
+
+  const directory = fs.mkdtempSync(dir + "/audit-");
+  const open = (fn, Root) => withContainer(directory, facet, fn, Root);
+  const Legacy = class AuditThink extends Think {
+    async later() {}
+  };
+  const before = await open(async (c, s) => {
+    if (dump) {
+      await c.start(() => ({ async alarm() {} }));
+      return c.run(async () => {
+        for (const entry of dump.master) if (entry.sql) s.sql.exec(entry.sql);
+        for (const [table, { rows }] of Object.entries(dump.tables))
+          for (const row of rows) insert(s.sql, table, row);
+        for (const [k, v] of Object.entries(dump.kv)) s.kv.put(k, v);
+        if (!facet && dump.alarm) await s.setAlarm(dump.alarm);
+        return snapshot(s);
+      });
+    }
+    if (facet)
+      await c.run(() => {
+        for (const [k, v] of Object.entries(facetSample.kv))
+          if (k.startsWith("cf_agents_")) s.kv.put(k, v);
+      });
+    const actor = await c.start((ctx, env) => new Legacy(ctx, env));
+    return c.run(() => seed(actor, s));
+  }, Agent);
+  assert.equal(before.kv[oldSchema], 14);
+  assert(Object.hasOwn(before.kv, progress));
+  const jobs = () =>
+    open((c, s, host) =>
+      current.run(host, () =>
+        host.run(() =>
+          snapshot(host.state.storage).tables.cf_agents_jobs?.filter((row) => row.fn === "later"),
+        ),
+      ),
+    );
+  const queued = await jobs();
+  if (!dump) assert.deepEqual(queued.map((r) => r.capability).sort(), ["queue", "scheduler"]);
+  if (Next === local.Think) return checkForkUpgrade(open, jobs, queued, before, facet);
+  let checkpoint;
+  // A subclass hook is last inside the real constructor transaction.
+  class FailLate extends Next {
+    _releaseMigrationSteps() {
+      return [
+        ...super._releaseMigrationSteps(),
+        (s) => {
+          checkpoint = snapshot(s);
+          throw Error("audit failure after last step");
+        },
+      ];
+    }
+  }
+  await assert.rejects(
+    open(async (c) => c.start((ctx, env) => new FailLate(ctx, env))),
+    /audit failure after last step/,
+  );
+  assert(checkpoint);
+  assert(!Object.hasOwn(checkpoint.kv, progress));
+  assert(
+    checkpoint.ddl.some(
+      (row) => row.name === "cf_agents_task_runs" && row.sql.includes("status TEXT"),
+    ),
+  );
+  const read = () => open((c, s) => c.run(() => snapshot(s)));
+  assert.deepEqual(await read(), before);
+
+  const replies = [];
+  const New = class AuditThink extends Next {
+    async later() {}
+    async onChatMessage() {
+      const chunks = [
+        { type: "start" },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "recovered reply" },
+        { type: "text-end", id: "t" },
+        { type: "finish", finishReason: "stop" },
+      ];
+      return new Response(
+        chunks.map((chunk) => "data: " + JSON.stringify(chunk) + "\n\n").join("") +
+          "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } },
+      );
+    }
+    async onChatResponse(result) {
+      replies.push([result.requestId, result.status, result.message.id]);
+    }
+  };
+  const retry = () =>
+    open(async (c, s) => {
+      await c.start((ctx, env) => new New(ctx, env));
+      return c.run(() => snapshot(s));
+    });
+  const migrated = await retry();
+  checkSteps(before, migrated, facet, chat);
+  assert.deepEqual(await jobs(), queued);
+  assert.deepEqual(await retry(), migrated);
+
+  const start = () =>
+    open(async (c, s) => {
+      const actor = await c.start((ctx, env) => new New(ctx, env));
+      await c.run(() => actor.__unsafe_ensureInitialized());
+      if (chat && !facet) {
+        for (let i = 0; i < 6; i++) {
+          const alarm = await c.run(() => s.getAlarm());
+          if (alarm == null || alarm > Date.now() + 200) break;
+          const outcome = await c.deliverAlarm(alarm, 0);
+
+          assert.equal(outcome.outcome, "ok");
+          await c.drainWaitUntil();
+        }
+      }
+      return c.run(async () => {
+        const data = chat
+          ? { messages: actor.messages }
+          : {
+              approvals: await actor.pendingApprovals(),
+              degraded: actor.getOnStartDegradations(),
+              messages: await actor.getMessages(),
+              submissions: await Promise.all(
+                before.tables.cf_think_submissions.map((row) =>
+                  actor.inspectSubmission(row.submission_id),
+                ),
+              ),
+            };
+        return { ...data, ...snapshot(s) };
+      });
+    }, NewRoot);
+  const started = await start();
+  const again = await start();
+  assert(!Object.hasOwn(started.kv, oldSchema));
+  assert(!Object.hasOwn(again.kv, oldSchema));
+  if (!dump) {
+    const after = await jobs();
+    assert.equal(after.length, queued.length);
+    for (const row of queued) {
+      const job = after.find((j) => j.id === row.id);
+      const expected = { ...row, attempts: 0, held_since: null };
+      if (facet && row.capability === "scheduler") {
+        // On a facet, a root wake hands the job off to the child.
+        assert(job.time < row.time);
+        expected.time = job.time;
+        expected.payload = JSON.stringify({ ...JSON.parse(row.payload), handover_time: row.time });
+      }
+      assert.deepEqual(job, expected);
+    }
+  }
+  // Undefined optional provider fields disappear in the persisted JSON.
+  assert.deepEqual(
+    again.messages,
+    chat ? JSON.parse(JSON.stringify(started.messages)) : started.messages,
+  );
+  assert.deepEqual(again.submissions, started.submissions);
+  assert.deepEqual(again.approvals, started.approvals);
+  const messages = again.messages;
+  const runs = again.tables.cf_agents_task_runs;
+  let note = "";
+  if (chat) {
+    const stream = shipped(dump, "cf_agents_streams")[0];
+    const id = JSON.parse(stream.metadata).messageId;
+    assert.deepEqual(replies, [["open-long", "completed", id]]);
+    const receipts = again.kv["cf:chat-recent-terminals"];
+    assert.deepEqual(
+      receipts.map((row) => [row.requestId, row.messageIds, row.outcome]),
+      [["open-long", ["u-open-long"], "completed"]],
+    );
+    assert.equal(messages.filter((m) => m.id === "u-open-queued").length, 1);
+    assert.equal(messages.filter((m) => m.id === id).length, 1);
+    assert(
+      messages
+        .find((m) => m.id === id)
+        .parts.some((part) => part.text?.includes("recovered reply")),
+    );
+    assert.equal(runs.filter((row) => ["pending", "running"].includes(row.status)).length, 0);
+    note = "open-long answered, u-open-queued remains stored without a turn";
+  } else {
+    assert.deepEqual(started.degraded, []);
+    assert.deepEqual(again.degraded, []);
+    const approval = before.tables.cf_think_action_pending_approvals[0];
+    assert.deepEqual(again.approvals, [
+      {
+        executionId: approval.execution_id,
+        source: "action",
+        descriptor: JSON.parse(approval.descriptor_json),
+      },
+    ]);
+    assert.deepEqual(again.tables.cf_think_submissions, facet ? [] : undefined);
+    for (const row of before.tables.cf_think_submissions) {
+      const sub = again.submissions.find((sub) => sub.submissionId === row.submission_id);
+      assert.equal(sub.status, row.status === "running" ? "pending" : row.status);
+      assert.equal(sub.createdAt, row.created_at);
+      assert.equal(sub.messageId, row.message_id ?? undefined);
+      assert.equal(sub.idempotencyKey, row.idempotency_key ?? undefined);
+      assert.deepEqual(sub.metadata, row.metadata_json ? JSON.parse(row.metadata_json) : undefined);
+      assert.equal(runs.filter((r) => r.run_id === row.submission_id).length, 1);
+    }
+    if (dump) {
+      assert.equal(
+        runs.filter((r) => r.run_id === "open-long" && r.status === "running").length,
+        1,
+      );
+      const streams = again.tables.cf_agents_streams__c_think_2dharness;
+      assert.deepEqual(streams.map((r) => r.state).sort(), ["completed", "streaming"]);
+      assert(streams.every((r) => r.tag === "open-long"));
+      note = "active turn carried, completed submission retained, open-sub pending";
+    } else {
+      const assistant = messages.find((m) => m.id === "a");
+      const old = JSON.parse(
+        before.tables.cf_agents_session_messages.find((r) => r.id === "a").content,
+      );
+      assert.deepEqual(assistant.metadata, old.metadata);
+      assert.equal(new Date(assistant.createdAt).toISOString(), old.metadata.createdAt);
+      note =
+        "queued work retained, createdAt Date -> " +
+        (assistant.createdAt instanceof Date ? "Date" : typeof assistant.createdAt);
+    }
+  }
+  console.log(chat ? "QUEUE GAP" : "CHECKED", label, facet ? "facet" : "root", note);
+}
+
+function checkSteps(before, after, facet, chat) {
+  const tables = after.tables;
+  assert.deepEqual(tables.cf_agents_chat_progress, facet ? [] : undefined);
+  assert(!Object.hasOwn(after.kv, progress));
+  for (const table of [
+    "cf_agents_jobs",
+    "cf_agents_session_messages",
+    "cf_agents_task_steps",
+    "cf_think_submissions",
+  ])
+    assert.deepEqual(tables[table], before.tables[table]);
+  const runs = tables.cf_agents_task_runs;
+  assert.equal(
+    tables.cf_agents_task_runs.filter((r) =>
+      ["task-completed", "task-failed", "task-cancelled", "task-waiting"].includes(r.run_id),
+    ).length,
+    before.tables.cf_agents_task_runs.filter((r) => r.definition === "myTask").length,
+  );
+  const renamed = { failed: "error", cancelled: "aborted", waiting: "pending" };
+  for (const { state, ...row } of before.tables.cf_agents_task_runs) {
+    const run = runs.find((r) => r.run_id === row.run_id);
+    assert.equal(run.status, renamed[state] ?? state);
+    for (const [key, value] of Object.entries(row)) assert.deepEqual(run[key], value);
+  }
+  const rows = before.tables.cf_agents_streams;
+  const settled = rows.filter((r) => r.state !== "streaming");
+  for (const table of ["cf_agents_streams", "cf_agents_stream_blocks"]) {
+    const moves = (row) => !facet && !chat && settled.some((r) => r.stream_id === row.stream_id);
+    assert.deepEqual(
+      tables[table],
+      before.tables[table].filter((row) => !moves(row)),
+    );
+    assert.deepEqual(
+      tables[table + "__c_think_2dharness"] ?? [],
+      before.tables[table].filter(moves),
+    );
+  }
+  if (chat) return;
+  for (const name of [
+    "cf_think_action_ledger",
+    "cf_think_action_pending_approvals",
+    "cf_agent_tool_runs",
+  ]) {
+    if (before.tables[name]) assert.deepEqual(tables[name], facet ? [] : undefined);
+  }
+  const pending = before.tables.cf_think_action_pending_approvals[0];
+  const decision = runs.find((r) => r.run_id === "__cf_decision:" + pending.execution_id);
+  assert.equal(decision.status, "pending");
+  assert.deepEqual(JSON.parse(decision.input).input, JSON.parse(pending.input_json));
+  for (const row of before.tables.cf_agent_tool_runs) {
+    const run = runs.find((r) => r.run_id === row.run_id);
+    assert.equal(run.status, row.status);
+    assert.equal(run.definition, "__cf_agent_tool");
+  }
+  for (const row of before.tables.cf_think_action_ledger ?? []) {
+    const run = runs.find((r) => r.run_id === "__cf_effect:" + row.key);
+    assert.equal(run.status, "completed");
+    assert.deepEqual(JSON.parse(run.result).value, JSON.parse(row.result_json).value);
+  }
+  if (before.kv.cf_think_deferred_resolved_pauses) {
+    assert(!Object.hasOwn(after.kv, "cf_think_deferred_resolved_pauses"));
+    const run = runs.find((r) => r.run_id === "__cf_decision:migrated_done_tool-1");
+    assert.equal(run.status, "completed");
+    assert.deepEqual(JSON.parse(run.metadata).resolvedPause, {
+      toolCallId: "tool-1",
+      executionId: "done",
+      output: { ok: true },
+    });
+  }
+}
+const original = await sdk("032", fork(fork32));
+for (const facet of [false, true])
+  await exercise(original.Think, original.Agent, "032", facet, undefined, local.Think);
+for (const [label, { Think, Agent }] of [
+  ["032", original],
+  ["034", local],
+]) {
+  for (const facet of [false, true]) await exercise(Think, Agent, label, facet);
+  if (label === "034")
+    for (const facet of [false, true])
+      await exercise(Think, Agent, "034-dump", facet, facet ? facetSample : sample);
+}
+for (const facet of [false, true])
+  await exercise(
+    Future,
+    NewRoot,
+    "chat",
+    facet,
+    release(facet ? "chat-subagent" : "chat"),
+    AIChatAgent,
+  );

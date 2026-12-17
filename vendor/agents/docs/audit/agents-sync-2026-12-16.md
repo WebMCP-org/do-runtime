@@ -1,9 +1,11 @@
 # Agents 0.32 to 0.37 review, December 16, 2026
 
-Keep [the installed SDK pin](../../VENDOR.md) while testing isolated fixes.
-The next useful integration target is **Agents 0.34.1 with Think 0.24**.
-It is the storage baseline expected by the next release's migration and gives
-us a smaller place to test recovery before replacing the chat engine.
+**The fork now targets [Agents 0.34.1 with Think 0.24](../../VENDOR.md).**
+The [integration report](../../../../docs/cloudflare-sync-2026-12-16.md)
+records the changes, tests against Rook, and migration results for 0.35.1
+and 0.37.0. The comparisons and original review plan below describe the
+starting tree at `def1db41`. Use them to reproduce the scope of this review.
+Recompute overlap against the new pin before the next integration.
 
 The [upstream range](https://github.com/cloudflare/agents/compare/be1749221ab3efc8be4e976d8e7d8344d1446032...c0b41c0c2c0b839eb3232860bf87afc0134960d6)
 ends at the commit behind the annotated `agents@0.37.0` tag.
@@ -13,9 +15,8 @@ paths and 592 touch a path where our fork differs from 0.32. The ledger
 assigns each SHA to the first release containing it. Paths are relative to
 the first parent, with renames counted as delete/add. Fork overlap includes
 deliberate omissions. Most recommendations come from the paths. The 40
-review notes identify specific comparisons or tests to make. This is a
-planning audit with selected patch and source checks. No SDK merge, upgrade
-test or Rook build was performed for this audit.
+review notes identify specific comparisons or tests to make. The ledger records
+initial triage. The implementation and test results supersede those plans.
 
 ## How much will need reconciling?
 
@@ -42,7 +43,7 @@ Counts are by path, so a move like `resumable-stream.ts` to `reply-stream.ts`
 looks like a removal. This excludes root tooling and docs. A textual merge
 can succeed while leaving the wrong behavior.
 
-## First changes to test on the current fork
+## Initial checks against the 0.32 fork
 
 - [#2829](https://github.com/cloudflare/agents/pull/2829) keeps setup stacks
   in server logs. At `def1db41`, Lifecycle.fetch returns a stack in an HTTP

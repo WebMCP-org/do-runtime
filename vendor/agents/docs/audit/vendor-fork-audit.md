@@ -15,6 +15,9 @@ no runtime divergence: the auto-continuation fix composes with the fork's Stop-a
 and 0.27's socket-close protection release overlaps the fork's reopen reset.
 The October 31 refresh moves it to Agents 0.32 / Think 0.23
 ([`be174922`](https://github.com/cloudflare/agents/tree/be1749221ab3efc8be4e976d8e7d8344d1446032)).
+The [December 16 integration](../../../../docs/cloudflare-sync-2026-12-16.md)
+moves the baseline to Agents 0.34.1 / Think 0.24.0 and records the upgrade
+and restart checks. The earlier measurements below retain their original scope.
 [VENDOR.md](../../VENDOR.md) owns provenance and the
 [current inventory](../fork-diff.md) records retained owners and retirement
 conditions. Historical audits remain in Git.
