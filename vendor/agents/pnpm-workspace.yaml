@@ -24,7 +24,7 @@ peerDependencyRules:
 patchedDependencies:
   vitest-browser-react@2.3.0: patches/vitest-browser-react+2.3.0.patch
 allowBuilds:
-  # pi-ai 1.4's provider SDKs (@earendil-works/pi-ai); the faux provider path
+  # pi-ai 1.6's provider SDKs (@earendil-works/pi-ai); the faux provider path
   # never invokes these, so their postinstall/native builds are not needed.
   "@google/genai": false
   protobufjs: false

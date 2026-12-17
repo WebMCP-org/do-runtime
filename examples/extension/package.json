@@ -7,6 +7,7 @@
     "e2e": "node scripts/e2e.mjs"
   },
   "dependencies": {
+    "@cloudflare/computer": "0.10.0",
     "@cloudflare/think": "file:../../vendor/agents/packages/think",
     "@mcp-b/do-runtime": "workspace:*",
     "@modelcontextprotocol/server": "2.4.0",

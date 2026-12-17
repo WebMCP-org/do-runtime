@@ -9,7 +9,7 @@
     "tools"
   ],
   "type": "module",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "license": "MIT",
   "repository": {
     "directory": "packages/think",
@@ -33,7 +33,7 @@
     "@chat-adapter/slack": "4.38.0",
     "@chat-adapter/state-memory": "4.38.0",
     "@chat-adapter/telegram": "4.38.0",
-    "@cloudflare/computer": "^0.8.0",
+    "@cloudflare/computer": "^0.10.0",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -56,8 +56,8 @@
     "@chat-adapter/discord": "4.38.0",
     "@chat-adapter/slack": "4.38.0",
     "@chat-adapter/telegram": "4.38.0",
-    "@cloudflare/computer": "^0.8.0",
-    "agents": ">=0.28.0 <1.0.0",
+    "@cloudflare/computer": "^0.10.0",
+    "agents": ">=0.34.0 <1.0.0",
     "ai": "^7.0.0",
     "react": "^19.0.0",
     "zod": "^4.0.0"
@@ -66,16 +66,16 @@
     "@ai-sdk/react": {
       "optional": true
     },
-    "@chat-adapter/telegram": {
-      "optional": true
-    },
-    "react": {
+    "@chat-adapter/discord": {
       "optional": true
     },
     "@chat-adapter/slack": {
       "optional": true
     },
-    "@chat-adapter/discord": {
+    "@chat-adapter/telegram": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },

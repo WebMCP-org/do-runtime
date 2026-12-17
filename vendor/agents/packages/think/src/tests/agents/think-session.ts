@@ -65,6 +65,7 @@ import {
 import type {
   ChatRecoveryTaskInput,
   ClientToolSchema,
+  OutgoingMessage,
   ResumableStream,
   TurnQueue
 } from "agents/chat";
@@ -766,6 +767,12 @@ export class ThinkTestAgent extends Think {
   private _streamChunkDelayMs: number | null = null;
   private _holdAgentToolModel = false;
   private _cancellationErrorForTest: string | null = null;
+  // Runs once, on the first inference that does not stall, before it yields
+  // its `afterChunks`-th chunk.
+  private _midStreamHookForTest: {
+    afterChunks: number;
+    run: () => Promise<void>;
+  } | null = null;
   private _agentToolOutputForTest = new Map<string, unknown>();
   private _responseLog: ChatResponseResult[] = [];
   private _recoveryHookForTest: ChatRecoveryOptions | "throw" | null = null;
@@ -911,12 +918,24 @@ export class ThinkTestAgent extends Think {
     connectionId: string,
     message: string | ArrayBuffer | ArrayBufferView
   ): Promise<void> {
+    await this._delayNextSubAgentConnectionSend();
+    await super._cf_sendToSubAgentConnection(connectionId, message);
+  }
+
+  override async _cf_sendManyToSubAgentConnection(
+    connectionId: string,
+    messages: ReadonlyArray<string | ArrayBuffer | ArrayBufferView>
+  ): Promise<void> {
+    await this._delayNextSubAgentConnectionSend();
+    await super._cf_sendManyToSubAgentConnection(connectionId, messages);
+  }
+
+  private async _delayNextSubAgentConnectionSend(): Promise<void> {
     if (this._nextSubAgentConnectionSendDelayMs > 0) {
       const delayMs = this._nextSubAgentConnectionSendDelayMs;
       this._nextSubAgentConnectionSendDelayMs = 0;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
-    await super._cf_sendToSubAgentConnection(connectionId, message);
   }
 
   /** Slow the streamed turn so the parent tails it while it's still live. */
@@ -1800,7 +1819,7 @@ export class ThinkTestAgent extends Think {
     result: TestChatResult;
     gatewayModels: string[];
   }> {
-    this._stringModelForTest = "@cf/meta/llama-3.1-8b-instruct";
+    this._stringModelForTest = "@cf/qwen/qwen3.8-27b";
     this._missingAIBindingForTest = true;
     this._gatewayModels = [];
     this._turnConfigOverride = { model: createMockModel("from override") };
@@ -1818,7 +1837,7 @@ export class ThinkTestAgent extends Think {
     const gateway = Promise.resolve({ id: "async" });
     this.getGateway = () => gateway as unknown as GatewayOptions;
     try {
-      this.resolveModel("@cf/meta/llama-3.1-8b-instruct");
+      this.resolveModel("@cf/qwen/qwen3.8-27b");
       return "resolved";
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
@@ -2342,7 +2361,8 @@ export class ThinkTestAgent extends Think {
       !this._errorConfig &&
       !this._stripTextResponseForTest &&
       this._stallAfterChunks == null &&
-      this._streamChunkDelayMs == null
+      this._streamChunkDelayMs == null &&
+      this._midStreamHookForTest == null
     )
       return result;
 
@@ -2379,6 +2399,8 @@ export class ThinkTestAgent extends Think {
         : [];
     const chunkDelayMs = this._streamChunkDelayMs;
     const abortAll = () => this.cancelAllChats();
+    let midStreamHook = willStall ? null : this._midStreamHookForTest;
+    if (midStreamHook) this._midStreamHookForTest = null;
 
     return {
       toUIMessageStream(options?: {
@@ -2440,6 +2462,14 @@ export class ThinkTestAgent extends Think {
                   const { done, value } = await iterator.next();
                   if (done) return { done: true as const, value: undefined };
                   chunkCount++;
+                  if (
+                    midStreamHook &&
+                    chunkCount === midStreamHook.afterChunks
+                  ) {
+                    const { run } = midStreamHook;
+                    midStreamHook = null;
+                    await run();
+                  }
                   if (config && chunkCount >= config.afterChunks) {
                     shouldThrow = true;
                   }
@@ -3149,6 +3179,66 @@ export class ThinkTestAgent extends Think {
         finalAssistantText
       };
     } finally {
+      this._stallAfterChunks = null;
+      this._stallAttemptsRemaining = null;
+      this.chatStreamStallTimeoutMs = 0;
+    }
+  }
+
+  /**
+   * #2780: stall the first inference so recovery continues the interrupted
+   * assistant message. While that continuation streams, recover its stream
+   * twice, as a reconnect and a fiber recovery each can, then let it finish.
+   */
+  async testRecoverContinuationStreamForTest(): Promise<{
+    leaf: { id: string; partTypes: string[] };
+    recorded: { messageId: string | null; basePartCount: number | null };
+    afterRecovery: Array<{ id: string; partsJson: string }>;
+    finalAssistantIds: string[];
+  }> {
+    const assistants = async () =>
+      (await this.getMessages()).filter((m) => m.role === "assistant");
+    const internals = this as unknown as {
+      _persistOrphanedStream(streamId: string): Promise<void>;
+    };
+    this._stallAfterChunks = 3;
+    this._stallAttemptsRemaining = 1;
+    this.chatStreamStallTimeoutMs = 50;
+    try {
+      await this.testChat("stall, then continue");
+      const leaf = (await assistants()).at(-1);
+      if (!leaf) throw new Error("the stalled turn persisted no assistant");
+      let recorded: { messageId: string | null; basePartCount: number | null } =
+        { messageId: null, basePartCount: null };
+      let afterRecovery: Array<{ id: string; partsJson: string }> = [];
+      // Chunks 1-4 (start, start-step, text-start, text-delta) are stored.
+      this._midStreamHookForTest = {
+        afterChunks: 5,
+        run: async () => {
+          const streamId = this._resumableStream.activeStreamId;
+          if (!streamId) throw new Error("no active continuation stream");
+          recorded = {
+            messageId: this._resumableStream.getStreamMessageId(streamId),
+            basePartCount:
+              this._resumableStream.getStreamBasePartCount(streamId)
+          };
+          await internals._persistOrphanedStream(streamId);
+          await internals._persistOrphanedStream(streamId);
+          afterRecovery = (await assistants()).map((m) => ({
+            id: m.id,
+            partsJson: JSON.stringify(m.parts)
+          }));
+        }
+      };
+      await runRecoveryWorkForTest(this, "_chatRecoveryContinue");
+      return {
+        leaf: { id: leaf.id, partTypes: leaf.parts.map((p) => p.type) },
+        recorded,
+        afterRecovery,
+        finalAssistantIds: (await assistants()).map((m) => m.id)
+      };
+    } finally {
+      this._midStreamHookForTest = null;
       this._stallAfterChunks = null;
       this._stallAttemptsRemaining = null;
       this.chatStreamStallTimeoutMs = 0;
@@ -9337,6 +9427,74 @@ export class ThinkProgrammaticTestAgent extends Think {
     await internals._persistOrphanedStream(streamId);
   }
 
+  /**
+   * Persist a recovery continuation's orphaned chunks (no `start.messageId`,
+   * as `_alignStreamStartId` leaves them) `times` times onto a leaf assistant
+   * message that already holds one part (`leafParts` overrides that part and
+   * `chunks` the continuation's chunks after `start`). `deleteLeaf` deletes
+   * the leaf before the first persist.
+   */
+  async persistContinuationOrphanForTest(
+    requestId: string,
+    leafId: string,
+    times: number,
+    options: {
+      startMessageId?: string;
+      leafMetadata?: Record<string, unknown>;
+      startMetadata?: Record<string, unknown>;
+      leafParts?: UIMessage["parts"];
+      chunks?: Array<Record<string, unknown>>;
+      deleteLeaf?: boolean;
+    } = {}
+  ): Promise<void> {
+    const leafParts: UIMessage["parts"] = options.leafParts ?? [
+      { type: "text", text: "earlier", state: "done" }
+    ];
+    await this.session.appendMessage({
+      id: leafId,
+      role: "assistant",
+      parts: leafParts,
+      ...(options.leafMetadata && { metadata: options.leafMetadata })
+    } as UIMessage);
+    const internals = this as unknown as {
+      _resumableStream: {
+        start(
+          requestId: string,
+          options: {
+            messageId?: string;
+            basePartCount?: number;
+            continuation?: boolean;
+          }
+        ): string;
+        storeChunk(streamId: string, body: string): unknown;
+      };
+      _persistOrphanedStream(streamId: string): Promise<void>;
+    };
+    const streamId = internals._resumableStream.start(requestId, {
+      messageId: leafId,
+      basePartCount: leafParts.length,
+      continuation: true
+    });
+    for (const chunk of [
+      {
+        type: "start",
+        ...(options.startMessageId && { messageId: options.startMessageId }),
+        ...(options.startMetadata && { messageMetadata: options.startMetadata })
+      },
+      ...(options.chunks ?? [
+        { type: "text-start", id: "t2" },
+        { type: "text-delta", id: "t2", delta: "continued" },
+        { type: "text-end", id: "t2" }
+      ])
+    ]) {
+      internals._resumableStream.storeChunk(streamId, JSON.stringify(chunk));
+    }
+    if (options.deleteLeaf) await this.session.deleteMessages([leafId]);
+    for (let i = 0; i < times; i++) {
+      await internals._persistOrphanedStream(streamId);
+    }
+  }
+
   async continueRecoveredChatForTest(requestId: string): Promise<void> {
     await this._chatRecoveryContinueDetached({
       recoveredRequestId: requestId
@@ -10305,6 +10463,48 @@ export class ThinkAsyncHookTestAgent extends Think {
 
 export class ThinkRecoveryTestAgent extends Think {
   override chatRecovery: ChatRecoveryConfig = true;
+
+  private _recoveryReceipts: Extract<
+    OutgoingMessage,
+    { type: "cf_agent_use_chat_response" }
+  >[] = [];
+
+  override broadcast(
+    msg: string | ArrayBuffer | ArrayBufferView,
+    without?: string[]
+  ): void {
+    if (typeof msg === "string") {
+      const frame = JSON.parse(msg) as OutgoingMessage;
+      if (frame.type === CHAT_MESSAGE_TYPES.USE_CHAT_RESPONSE && frame.done) {
+        this._recoveryReceipts.push(frame);
+      }
+    }
+    super.broadcast(msg, without);
+  }
+
+  async getRecoveryReceiptsForTest() {
+    return this._recoveryReceipts;
+  }
+
+  async seedInterruptedContinuationForTest(
+    requestId: string,
+    messageId: string
+  ) {
+    const streamId = this._startResumableStream(requestId, {
+      continuation: true,
+      messageId,
+      basePartCount: 1
+    });
+    for (const chunk of [
+      { type: "start", messageMetadata: { resumed: true } },
+      { type: "text-start", id: "t2" },
+      { type: "text-delta", id: "t2", delta: "continued" },
+      { type: "text-end", id: "t2" }
+    ]) {
+      this._resumableStream.storeChunk(streamId, JSON.stringify(chunk));
+    }
+    this._resumableStream.flushBuffer();
+  }
 
   private _recoveryContexts: Array<{
     incidentId: string;

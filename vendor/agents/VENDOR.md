@@ -2,14 +2,14 @@
 
 Upstream: <https://github.com/cloudflare/agents>
 
-Release pin: `agents@0.32.0`
-(`be1749221ab3efc8be4e976d8e7d8344d1446032`).
+Release pin: `agents@0.34.1`
+(`9802cee151094fce642ec1a91c968b74929f1393`).
 
-The package versions match the 0.32 release:
+The package versions match the 0.34.1 release:
 
-- `agents@0.32.0`
-- `@cloudflare/think@0.23.0`
-- `@cloudflare/ai-chat@0.12.2`
+- `agents@0.34.1`
+- `@cloudflare/think@0.24.0`
+- `@cloudflare/ai-chat@0.12.3`
 - `@cloudflare/voice@0.5.0`
 - `@cloudflare/shell@0.5.0`
 - `@cloudflare/codemode@0.5.6`

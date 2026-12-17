@@ -107,4 +107,79 @@ describe("Think chat recovery after forced Durable Object eviction", () => {
       "Continued response."
     );
   });
+
+  it("recovers an interrupted continuation into one durable assistant and sends its receipt", async () => {
+    const name = `evict-continuation-${crypto.randomUUID()}`;
+    let agent = await recoveryAgent(name);
+    const requestId = "req-continuation";
+    const assistantId = "leaf";
+    await agent.persistTestMessage({
+      id: "user",
+      role: "user",
+      parts: [{ type: "text", text: "answer this" }]
+    });
+    await agent.persistTestMessage({
+      id: assistantId,
+      role: "assistant",
+      parts: [{ type: "text", text: "earlier", state: "done" }],
+      metadata: { applicationFact: "kept" }
+    });
+    await agent.seedInterruptedContinuationForTest(requestId, assistantId);
+    await agent.insertInterruptedFiber(`__cf_internal_chat_turn:${requestId}`, {
+      __cfThinkChatFiberSnapshot: {
+        kind: "think-chat-turn",
+        version: 1,
+        requestId,
+        recoveryRootRequestId: "req-root",
+        originMessageIds: ["user"],
+        continuation: true,
+        latestMessageId: assistantId,
+        latestMessageRole: "assistant",
+        latestUserMessageId: "user",
+        startedAt: Date.now()
+      },
+      user: null
+    });
+
+    await evictDurableObject(agent as unknown as DurableObjectStub);
+    agent = await recoveryAgent(name);
+    await waitFor(
+      async () => (await agent.getRecoveryReceiptsForTest()).length > 0
+    );
+    await waitFor(async () => (await agent.getActiveFibers()).length === 0);
+    expect(await agent.getRecoveryReceiptsForTest()).toMatchObject([
+      {
+        outcome: "completed",
+        messageIds: ["user"],
+        continuation: true,
+        assistantMessageId: assistantId
+      }
+    ]);
+    expect(await agent.getTurnCallCount()).toBe(1);
+
+    // Re-read from SQLite, independent of the just-completed turn's cache.
+    await evictDurableObject(agent as unknown as DurableObjectStub);
+    agent = await recoveryAgent(name);
+    const messages = (await agent.getStoredMessages()) as Array<
+      UIMessage & { createdAt: Date }
+    >;
+    const assistants = messages.filter(
+      (message) => message.role === "assistant"
+    );
+    expect(assistants.map((message) => message.id)).toEqual([assistantId]);
+    const [assistant] = assistants;
+    expect(
+      assistant.parts
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+    ).toEqual(["earlier", "continued", "Continued response."]);
+    expect(assistant.metadata).toMatchObject({
+      applicationFact: "kept",
+      resumed: true,
+      createdAt: assistant.createdAt.toISOString(),
+      status: "completed",
+      durationMs: expect.any(Number)
+    });
+    expect(await agent.getTurnCallCount()).toBe(0);
+  });
 });
