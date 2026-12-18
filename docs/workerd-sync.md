@@ -53,6 +53,14 @@ records verification and the separate SDK review.
   Two integration cases route terminal cleanup through a real actor and
   scheduler, reopen the scheduler database and check both outcomes. Workerd's
   backend-only `blockTransaction()` hook has no local equivalent.
+- [`12846ed8`](https://github.com/cloudflare/workerd/commit/12846ed8) tests
+  workerd's existing alarm deduplication. `ActorContainer.deliverAlarm()`
+  now shares the outcome of a pending or running delivery with callers
+  requesting the same time. A new time replaces only a pending delivery.
+  Success waits for SQLite to flush the deferred deletion. A later delivery
+  can run a same-time rearm queued by the scheduler. Writing an unchanged
+  timestamp to SQLite alone issues no new scheduling request. Workerd's
+  per-request cancellation and drain have no local equivalent.
 
 ### SQL and Web APIs
 
@@ -115,12 +123,7 @@ records verification and the separate SDK review.
    before the next placement. Local hosts do not dispatch it.
 3. **Delivery guarantees.** [Stub retry options](https://github.com/cloudflare/workerd/commit/ce669838)
    are public. The fork still ignores them, including validation. Replaying
-   a call without delivery claims can duplicate its effects. Separately,
-   [`12846ed8`](https://github.com/cloudflare/workerd/commit/12846ed8) tests
-   workerd sharing one result for duplicate same-time alarm deliveries.
-   Direct local container calls serialize. The namespace scheduler issues
-   one delivery per actor at a time and a deliberate same-time rearm must
-   still run again.
+   a call without delivery claims can duplicate its effects.
 4. **SQLite.** Workerd moved to 3.54.1 with a CTE fix. Node 24.11.1 uses
    3.50.4 and the browser uses sqlite-wasm 3.53.4. Check JSON subqueries,
    CTE depth and authorizer differences before moving either engine.

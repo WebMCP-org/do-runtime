@@ -1641,7 +1641,7 @@ describe("a break travels down", () => {
 describe("alarms", () => {
   // Alarm times sit a minute out. setAlarm() clamps a past time to now, so a time a slow runner
   // overtakes before the write lands is stored as a different alarm and the delivery is canceled.
-  test("delivery runs the handler and is strictly serialised", async () => {
+  test("duplicate pending deliveries share one alarm handler", async () => {
     const scheduledTimes: Array<number | null> = [];
     const { container, stub, instance } = await counterContainer({
       ports: {
@@ -1662,13 +1662,120 @@ describe("alarms", () => {
     await container.waitOutputLocks();
     expect(scheduledTimes.at(-1)).toBe(scheduled);
 
+    // ← workerd 12846ed8. Retry count belongs to the first request.
     const first = container.deliverAlarm(scheduled, 0);
-    const second = container.deliverAlarm(scheduled, 0);
-    await Promise.all([first, second]);
+    const second = container.deliverAlarm(scheduled, 1);
+    const result = await first;
+    expect(result.outcome).toBe("ok");
+    expect(await second).toEqual(result);
+    expect(instance.alarmInfo.map((info) => info?.retryCount)).toEqual([0]);
+    expect(await container.run(() => instance.ctx.storage.get<number>("runs"))).toBe(1);
+    expect(container.quiescence().activityLeases).toBe(0);
+  });
 
-    // Two deliveries, never overlapping: `_cf_executingScheduleRowId` upstream is safe only
-    // because of this (§1.8, §2.3).
-    expect(await container.run(() => instance.ctx.storage.get<number>("runs"))).toBe(2);
+  test("a running alarm shares its outcome and preserves a same-time rearm", async () => {
+    const { container, stub, instance } = await counterContainer();
+    const scheduled = Date.now() + 60_000;
+    await stub.arm(scheduled);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const handler = vi.spyOn(instance, "alarm").mockImplementationOnce(async () => {
+      await instance.ctx.storage.setAlarm(scheduled);
+      entered.resolve();
+      await resume.promise;
+    });
+    const first = container.deliverAlarm(scheduled, 1);
+    await entered.promise;
+    const waiter = container.deliverAlarm(scheduled, 2);
+    resume.resolve();
+    const result = await first;
+    expect(result.outcome).toBe("ok");
+    expect(await waiter).toEqual(result);
+    expect(handler).toHaveBeenCalledOnce();
+
+    // The namespace scheduler can issue a fresh delivery once the first one finishes.
+    expect((await container.deliverAlarm(scheduled, 0)).outcome).toBe("ok");
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(instance.alarmInfo.map((info) => info?.retryCount)).toEqual([0]);
+  });
+
+  test("a failed alarm shares its retry decision and can then be retried", async () => {
+    const { container, stub, instance } = await counterContainer();
+    const scheduled = Date.now() + 60_000;
+    await stub.arm(scheduled);
+    const handler = vi.spyOn(instance, "alarm").mockRejectedValueOnce(new Error("handler failed"));
+    const first = container.deliverAlarm(scheduled, 0);
+    const waiter = container.deliverAlarm(scheduled, 0);
+    const result = await first;
+    expect(result.errorDescription).toContain("handler failed");
+    // ← WorkerInterface::AlarmResult::asOutcome omits the owner's error description.
+    expect(await waiter).toEqual({
+      outcome: "exception",
+      retry: true,
+      retryCountsAgainstLimit: true,
+    });
+    expect(handler).toHaveBeenCalledOnce();
+    expect((await container.deliverAlarm(scheduled, 1)).outcome).toBe("ok");
+    expect(instance.alarmInfo.map((info) => info?.retryCount)).toEqual([1]);
+  });
+
+  test("a new time replaces only the scheduled delivery, canceling its waiters", async () => {
+    const { container, stub, instance } = await counterContainer();
+    const time = Date.now() + 60_000;
+    await stub.arm(time);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const handler = vi.spyOn(instance, "alarm").mockImplementationOnce(async () => {
+      await instance.ctx.storage.setAlarm(time + 2);
+      entered.resolve();
+      await resume.promise;
+    });
+    const running = container.deliverAlarm(time, 0);
+    await entered.promise;
+    const scheduled = container.deliverAlarm(time + 1, 0);
+    const waiter = container.deliverAlarm(time + 1, 1);
+    const replacement = container.deliverAlarm(time + 2, 0);
+    const duplicate = container.deliverAlarm(time, 1);
+
+    // Both cancellations settle before the first handler finishes.
+    const canceled = await Promise.race([Promise.all([scheduled, waiter]), portHop()]);
+    resume.resolve();
+    const outcome = { outcome: "canceled", retry: false, retryCountsAgainstLimit: true };
+    expect(canceled).toEqual([outcome, outcome]);
+    expect(handler).toHaveBeenCalledOnce();
+    expect((await running).outcome).toBe("ok");
+    expect(await duplicate).toEqual(await running);
+    expect((await replacement).outcome).toBe("ok");
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(instance.alarmInfo.map((info) => info?.scheduledTime)).toEqual([time + 2]);
+    expect(container.quiescence().activityLeases).toBe(0);
+  });
+
+  test("a failed pre-handler reschedule rejects all waiters and releases the delivery", async () => {
+    const scheduleRun = vi.fn(async () => {});
+    const { container, stub } = await counterContainer({
+      ports: { ...options().ports, alarms: { scheduleRun } },
+    });
+    const scheduled = Date.now() + 60_000;
+    await stub.arm(scheduled);
+    const refused = new Error("reschedule failed");
+    scheduleRun.mockRejectedValueOnce(refused);
+    const first = container.deliverAlarm(scheduled - 1, 0);
+    const waiter = container.deliverAlarm(scheduled - 1, 1);
+    await expect(first).rejects.toBe(refused);
+    await expect(waiter).rejects.toBe(refused);
+    expect(scheduleRun).toHaveBeenCalledTimes(2);
+    expect((await container.deliverAlarm(scheduled - 1, 2)).outcome).toBe("canceled");
+    expect(container.quiescence().activityLeases).toBe(0);
+  });
+
+  test("success waits for the alarm deletion before a subsequent delivery", async () => {
+    const { container, stub, instance } = await counterContainer();
+    const scheduled = Date.now() + 60_000;
+    await stub.arm(scheduled);
+    await container.deliverAlarm(scheduled, 0);
+    expect(await container.deliverAlarm(scheduled, 0)).toMatchObject({ outcome: "canceled" });
+    expect(instance.alarmInfo).toHaveLength(1);
   });
 
   test("a completed delivery reports success and no retry", async () => {

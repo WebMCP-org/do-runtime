@@ -532,6 +532,8 @@ export interface ActorContainer {
    * ← `WorkerInterface::runAlarm(scheduledTime, retryCount)`
    * (`io/worker-interface.h:107`), which is what `AlarmScheduler` calls and what
    * `ServiceWorkerGlobalScope::runAlarm` answers. Strictly serialised (§1.8).
+   * Equal times share a scheduled or running delivery. A new time replaces
+   * the scheduled delivery but never interrupts the running one.
    *
    * It reports rather than throws, because the two bits the scheduler's ladder
    * turns on — retry, and whether the retry counts against the limit — are not
@@ -1290,6 +1292,11 @@ function asFacetTransport(entry: FacetEntry, owner: ActorContainerImpl): Fetcher
 // =======================================================================================
 // ActorContainerImpl
 
+type AlarmDelivery = PromiseWithResolvers<AlarmResult> & {
+  readonly scheduledTime: number;
+  readonly retryCount: number;
+};
+
 class ActorContainerImpl implements ActorContainer {
   readonly #actor: ActorImpl;
   readonly #ctx: IoContext;
@@ -1304,8 +1311,9 @@ class ActorContainerImpl implements ActorContainer {
   readonly facetTree: FacetTree;
   readonly globals: ActorGlobalScope;
 
-  /** ← §1.8's "delivery is strictly serialized", measured. One at a time, in order. */
-  #alarmTail: Promise<unknown> = Promise.resolve();
+  /** ← Worker::Actor::Impl, one running alarm and at most one successor. */
+  #runningAlarm: AlarmDelivery | undefined;
+  #scheduledAlarm: AlarmDelivery | undefined;
 
   constructor(
     options: ActorContainerOptions,
@@ -1586,14 +1594,45 @@ class ActorContainerImpl implements ActorContainer {
    * `_cf_executingScheduleRowId` upstream depends on.
    */
   deliverAlarm(scheduledTime: number, retryCount: number): Promise<AlarmResult> {
-    // A delivery queued behind the previous one is not an event yet; the lease covers the wait.
+    // ← WorkerEntrypoint::runAlarmImpl and Worker::Actor::getAlarm (12846ed8).
+    // A duplicate gets AlarmOutcome, without the owner's error description.
+    const running = this.#runningAlarm;
+    const scheduled = this.#scheduledAlarm;
+    for (const existing of [running, scheduled]) {
+      if (existing?.scheduledTime !== scheduledTime) continue;
+      return existing.promise.then(({ outcome, retry, retryCountsAgainstLimit }) => ({
+        outcome,
+        retry,
+        retryCountsAgainstLimit,
+      }));
+    }
+
+    const next = { scheduledTime, retryCount, ...Promise.withResolvers<AlarmResult>() };
+    this.#scheduledAlarm = next;
+    scheduled?.resolve({ outcome: "canceled", retry: false, retryCountsAgainstLimit: true });
+    // Publish before acquireActivity() can notify a re-entrant observer.
     const release = this.acquireActivity();
-    const delivery = this.#alarmTail.then(
-      () => this.#deliverAlarmImpl(scheduledTime, retryCount),
-      () => this.#deliverAlarmImpl(scheduledTime, retryCount),
-    );
-    this.#alarmTail = delivery.catch(() => undefined);
-    return delivery.finally(release);
+    if (!running && !scheduled) queueMicrotask(() => void this.#runScheduledAlarms());
+    return next.promise.finally(release);
+  }
+
+  async #runScheduledAlarms(): Promise<void> {
+    while (this.#scheduledAlarm) {
+      const delivery = this.#scheduledAlarm;
+      this.#scheduledAlarm = undefined;
+      this.#runningAlarm = delivery;
+      try {
+        const result = await this.#deliverAlarmImpl(delivery.scheduledTime, delivery.retryCount);
+        // The deferred deleter writes after the handler's own output-gate wait.
+        // Flush it before acknowledging success and admitting another delivery.
+        if (result.outcome === "ok") await this.#ctx.waitForOutputLocks();
+        delivery.resolve(result);
+      } catch (error) {
+        delivery.reject(error);
+      } finally {
+        this.#runningAlarm = undefined;
+      }
+    }
   }
 
   async abandonAlarm(scheduledTime: number): Promise<number | null> {
