@@ -194,6 +194,7 @@ describe("reconnect-driven stream resume", () => {
         return (
           <div>
             <div data-testid="message-count">{chat.messages.length}</div>
+            <div data-testid="error">{chat.error?.message}</div>
             <div data-testid="streaming">{String(chat.isServerStreaming)}</div>
           </div>
         );
@@ -230,6 +231,9 @@ describe("reconnect-driven stream resume", () => {
           container.querySelector('[data-testid="message-count"]')?.textContent
         ).toBe("0");
       });
+      expect(
+        container.querySelector('[data-testid="error"]')?.textContent
+      ).toBe("Network connection lost.");
       expect(warnSpy).not.toHaveBeenCalled();
     }
   );

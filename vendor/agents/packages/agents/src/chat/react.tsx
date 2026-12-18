@@ -1332,9 +1332,11 @@ export function useAgentChat<
   // without a request having started since (see the returned status).
   // Both are a chat's: they name it, and say nothing about another chat
   // this hook is pointed at later.
-  const keptErrorRef = useRef<{ chatId: string | null; error: Error } | null>(
-    null
-  );
+  const keptErrorRef = useRef<{
+    chatId: string | null;
+    error: Error;
+    observed?: true;
+  } | null>(null);
   // The chat whose request, sent from this tab, has not streamed, failed
   // or ended yet.
   const sendPendingRef = useRef<{ chatId: string | null } | null>(null);
@@ -3073,13 +3075,13 @@ export function useAgentChat<
             // here just as we keep a failed local reply across an idle resume.
             const observed = streamStateRef.current;
             if (
-              data.done &&
               observed.status === "observing" &&
               observed.streamId === data.id
             ) {
               keptErrorRef.current = {
                 chatId: stableChatIdRef.current,
-                error: new Error(data.body || "Stream error")
+                error: new Error(data.body || "Stream error"),
+                observed: true
               };
               setSendPendingTick((tick) => tick + 1);
             }
@@ -3204,7 +3206,9 @@ export function useAgentChat<
           // (e.g. `continueLastTurn()`). Register it so `stop()` cancels it,
           // like the resume-fallback path does (#2803).
           if (result.isStreaming) {
-            keptErrorRef.current = null;
+            // Observing more of a reply must not dismiss a local client
+            // error that survived a reconnect (#1914).
+            if (keptErrorRef.current?.observed) keptErrorRef.current = null;
             customTransport.observeServerTurn(data.id);
           }
           if (result.messagesUpdate) {
