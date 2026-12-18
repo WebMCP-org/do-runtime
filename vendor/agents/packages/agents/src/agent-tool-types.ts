@@ -486,6 +486,8 @@ export type AgentToolEvent =
       kind: "aborted";
       runId: string;
       reason?: string;
+      /** Only false confirms that the child has exited. */
+      childStillRunning?: boolean;
     }
   | {
       kind: "interrupted";

@@ -154,6 +154,7 @@ const DETACHED_SILENT_CANCEL_REASON =
 const DETACHED_NOTIFY_CALLBACK = "_cfDetachedNotifyFinish";
 /** What an awaited run's task keeps as metadata: today's display fields. */
 type AgentToolTaskMeta = {
+  childStop?: { confirmed: true };
   agentType: string;
   parentToolCallId?: string;
   inputPreview?: TaskJson;
@@ -2184,6 +2185,22 @@ export class AgentToolParent {
     return open.size;
   }
 
+  // The parent can settle before a child finishes cancelling. Keep the
+  // confirmation on the same retained task and publish it to connected tabs.
+  confirmAgentToolStopped(runId: string): boolean {
+    const run = this.inspectAgentTool(runId);
+    if (run?.status !== "aborted") return false;
+    if (run.childStillRunning === false) return true;
+    if (!this.host.tasks.patchMetadata(runId, "childStop", { confirmed: true }))
+      return false;
+    this._broadcastAgentToolTerminal(run.parentToolCallId, Date.now(), {
+      ...run,
+      status: "aborted",
+      childStillRunning: false
+    });
+    return true;
+  }
+
   /** Every run this agent keeps, awaited and detached, oldest first. */
   listAgentToolRuns(): AgentToolRunSnapshot[] {
     return this._listAgentToolRuns().map((row) => this._snapshot(row));
@@ -2261,6 +2278,8 @@ export class AgentToolParent {
       gaveUp !== undefined && typeof gaveUp === "object"
         ? (gaveUp as unknown as RunAgentToolResult)
         : this._agentToolTaskResult(record);
+    if (result?.status === "aborted" && meta.childStop?.confirmed === true)
+      result.childStillRunning = false;
     // Read from the record in hand for a settled run; an open run keeps it
     // in its checkpoint (one read, only for a run still open).
     const placeBase =
@@ -2568,14 +2587,16 @@ export class AgentToolParent {
    * Reconstruct the typed interrupted cause (`reason` / `childStillRunning`,
    * #1630 follow-up) from a stored row so a row→result/event rebuild — e.g. a
    * reconnect replay — carries the same fields a live client saw. Only
-   * `interrupted` rows store a cause; everything else yields `{}` (the columns
-   * are cleared whenever a row settles to a hard terminal).
+   * `interrupted` rows store a cause. An aborted child may still be
+   * stopping, until its parent confirms otherwise.
    */
   private _agentToolInterruptedExtrasFromRow(row: {
     status: AgentToolRunStatus;
     interrupted_reason: string | null;
     child_still_running: number | null;
   }): { reason?: AgentToolInterruptedReason; childStillRunning?: boolean } {
+    if (row.status === "aborted")
+      return { childStillRunning: row.child_still_running !== 0 };
     if (row.status !== "interrupted") return {};
     return {
       ...(row.interrupted_reason !== null
@@ -3278,7 +3299,12 @@ export class AgentToolParent {
       this._broadcastAgentToolEvent(
         parentToolCallId,
         sequence,
-        { kind: "aborted", runId: result.runId, reason: result.error },
+        {
+          kind: "aborted",
+          runId: result.runId,
+          reason: result.error,
+          childStillRunning: result.childStillRunning
+        },
         replay,
         connection
       );

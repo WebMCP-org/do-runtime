@@ -380,7 +380,15 @@ function applyToRun<Part extends AgentToolRunPart>(
       return { ...seeded, status: "error", error: event.error };
     case "aborted":
       if (!seeded) return undefined;
-      return { ...seeded, status: "aborted", error: event.reason };
+      // An older replay may finish after the live shutdown confirmation.
+      const confirmed =
+        seeded.status === "aborted" && seeded.childStillRunning === false;
+      return {
+        ...seeded,
+        status: "aborted",
+        error: event.reason,
+        childStillRunning: confirmed ? false : event.childStillRunning
+      };
     case "interrupted":
       if (!seeded) return undefined;
       return {

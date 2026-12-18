@@ -569,3 +569,33 @@ describe("AgentToolProgressEmitter", () => {
     });
   });
 });
+
+it("keeps a confirmed stop when a stale aborted frame finishes replaying", () => {
+  const runId = "run";
+  const start = frame(0, {
+    kind: "started",
+    runId,
+    agentType: "Child",
+    order: 0
+  });
+  const stop = frame(1, { kind: "aborted", runId, reason: "stop" });
+  const confirmed = frame(2, {
+    kind: "aborted",
+    runId,
+    reason: "stop",
+    childStillRunning: false
+  });
+  expect(agentToolEventDedupeKey(stop)).not.toBe(
+    agentToolEventDedupeKey(confirmed)
+  );
+  let state = applyAgentToolEvent(createAgentToolEventState(), start);
+  state = applyAgentToolEvent(state, stop);
+  expect(state.runsById[runId].childStillRunning).not.toBe(false);
+  state = applyAgentToolEvent(state, confirmed);
+  state = applyAgentToolEvent(state, { ...stop, replay: true });
+  expect(state.runsByToolCallId["tool-1"][0]).toMatchObject({
+    status: "aborted",
+    childStillRunning: false,
+    error: "stop"
+  });
+});

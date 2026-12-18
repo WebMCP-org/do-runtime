@@ -3565,6 +3565,11 @@ export class Agent<
     return this._agentTools.cancelAgentTool(runId, reason);
   }
 
+  /** Call only after verifying that the aborted run's child has stopped. */
+  protected confirmAgentToolStopped(runId: string): boolean {
+    return this._agentTools.confirmAgentToolStopped(runId);
+  }
+
   hasAgentToolRun<T extends Agent>(
     cls: SubAgentClass<T>,
     runId: string
