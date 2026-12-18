@@ -1,5 +1,9 @@
 # Rook with Agents 0.37.1 and components 0.85
 
+This report covers the original 0.85 builds. See the
+[cleanup results](rook-0.37-cleanup-2026-12-18.md) for the newer
+parser and provider changes on both component branches.
+
 Use this pair to review the SDK upgrade with the passkey work in
 [Rook #287](https://github.com/WebMCP-org/rook/pull/287). Use the
 [0.84 pair](cloudflare-sync-2026-12-18.md#candidate-verification)

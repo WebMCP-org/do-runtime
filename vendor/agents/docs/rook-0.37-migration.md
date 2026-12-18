@@ -1,7 +1,7 @@
 # Rook consumer migration to Agents 0.37
 
-Use local Rook branch `alex/rook-agents-037-current` at `4b22a064a` with
-do-runtime branch `alex/agents-037-integration` at `0b6b96a1`.
+Use local Rook branch `alex/rook-agents-037-current` at `8087202e4` with
+do-runtime branch `alex/agents-037-integration` at `1f8b605c`.
 The Rook port started at `0e398ee0c` after
 [PR #293](https://github.com/WebMCP-org/rook/pull/293) and includes the
 [coverage cleanup in #294](https://github.com/WebMCP-org/rook/pull/294)
@@ -25,12 +25,15 @@ Computer 0.10.0 requirement as the first 0.37 build.
 
 Both pairs use the same runtime and SDK. The versions in this table are
 the sources the local components were built from. The published components
-still declare the older SDK peers.
+import a Think schedule entry that this fork has retired. Use the matching
+local build until the new packages are released. The
+[cleanup report](../../../docs/rook-0.37-cleanup-2026-12-18.md)
+records the versions, checksums and coverage for these revisions.
 
-| Local Rook branch                                    | Local design-system branch                     | Scope                                                                                                                                                                            |
-| ---------------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `alex/rook-agents-037-current` at `4b22a064a`        | `alex/agents-037-components-084` at `2e7e5178` | SDK upgrade alone, including the full [release rehearsal](../../../docs/cloudflare-sync-2026-12-18.md#candidate-verification).                                                   |
-| `alex/rook-agents-037-components-085` at `4944b97cb` | `alex/agents-037-components-085` at `35ce2290` | Integration preview with [Rook #287](https://github.com/WebMCP-org/rook/pull/287) at `0b1ba0394` and [design-system #376](https://github.com/WebMCP-org/design-system/pull/376). |
+| Local Rook branch                                    | Local design-system branch                      | Scope                                                                                                                                                                            |
+| ---------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `alex/rook-agents-037-current` at `8087202e4`        | `alex/agents-037-components-084` at `99265903e` | SDK upgrade alone. See the earlier [release rehearsal](../../../docs/cloudflare-sync-2026-12-18.md#candidate-verification).                                                      |
+| `alex/rook-agents-037-components-085` at `6c5bd4f1c` | `alex/agents-037-components-085` at `27b0540f3` | Integration preview with [Rook #287](https://github.com/WebMCP-org/rook/pull/287) at `0b1ba0394` and [design-system #376](https://github.com/WebMCP-org/design-system/pull/376). |
 
 The 0.85 UI requires a Passwords settings host and removes
 `EmployeePasskeyVault`. Pairing it with the SDK-only branch produced three
@@ -131,8 +134,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         assert count == expected, (path, count)
         return updated
     workspace = rewrite(catalog, 6 if cli.exists() else 4)
-    if cli.exists() and list(packages.glob("mcp-b-react-components-*.tgz")):
-        (ui,) = packages.glob("mcp-b-react-components-*.tgz")
+    if cli.exists():
+        builds = list(packages.glob("mcp-b-react-components-*.tgz"))
+        assert len(builds) == 1, "Pack exactly one matching component build for Rook"
+        (ui,) = builds
         version = ui.name.removeprefix("mcp-b-react-components-").removesuffix(".tgz")
         old = f'"@mcp-b/react-components": {version}'
         assert old in workspace, "Choose the component build matching the Rook checkout"
@@ -152,19 +157,23 @@ PY
 
 For the coordinated build, change to a clean design-system checkout
 from the [pairing table](#choose-the-matching-component-branch). Use
-a separate tarball directory for each pairing. Skip this block to
-exercise the published UI with its older peer declarations as a control.
+a separate tarball directory for each pairing. Build and test with the
+candidate installed. Restore the two temporary files before packing so
+the component manifest does not contain loopback URLs. After restoring
+them, pnpm can reinstall the published SDK. Repeat the installer before
+running any further source checks in that checkout.
 
 ```sh
 install_rook_candidate
 pnpm exec vp check
 pnpm exec vp run @mcp-b/react-components#build
+pnpm exec vp test --run --retry=0
+git restore -- pnpm-workspace.yaml pnpm-lock.yaml
 pnpm -C packages/react-components pack --pack-destination "$ROOK_TARBALLS"
 ```
 
-Change to the matching clean Rook checkout. The installer picks up the
-component tarball if present. For a subsequent control build, first
-recreate the SDK directory with the runtime commands above.
+Change to the matching clean Rook checkout. The installer checks the
+component version against the catalog before writing either manifest.
 
 ```sh
 install_rook_candidate
@@ -230,6 +239,14 @@ pnpm exec playwright test --project=browser --workers=1 --retries=0 \
   surfaces a confirmed allowance limit and its reset time. Temporary
   throttling still follows Think's retry policy. The provider SDK can
   spend about a minute retrying before classification.
+  Think checks HTTP status and the nested provider response before
+  compacting history. Rook leaves ordinary failures unclassified so a
+  503 mentioning the context window takes the transient recovery path.
+- **Schedules.** The editor and directory import the parser from
+  `agents/schedules/declared-timing`. Pass the full `ParsedDeclaredSchedule`
+  to the form, including `normalizedSchedule`. Creation and edits share
+  one validation path. The directory still requires the timezone in a
+  wall-clock expression and checks the saved revision after async work.
 - **Overdue follow-ups.** After a cold start, the alarm can reach model
   selection before Chrome reports the current profile and managed policy.
   The root waits for the first report for up to fifteen seconds, covering
