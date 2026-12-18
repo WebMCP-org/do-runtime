@@ -1480,6 +1480,72 @@ export class Probe extends DurableObject<ProbeEnv> {
     return order;
   }
 
+  /** ← workerd 1749c93c and b58aedb7. Submit all frames under one output lock. */
+  async socketWriteBatch(
+    mode: "classic" | "classic-default" | "hibernatable-send" | "hibernatable-receive",
+  ) {
+    const [sender, peer] = socketPair();
+    const frames: unknown[] = [];
+    const closed = Promise.withResolvers<void>();
+    if (mode === "hibernatable-receive") {
+      this.ctx.acceptWebSocket(peer);
+      peer.serializeAttachment({ id: "batch" });
+    } else {
+      if (mode !== "classic-default") peer.binaryType = "arraybuffer";
+      peer.addEventListener("message", (event) => {
+        frames.push(event.data);
+      });
+      peer.addEventListener("close", (event) => {
+        frames.push({ code: event.code, reason: event.reason, wasClean: event.wasClean });
+        closed.resolve();
+      });
+    }
+    if (mode === "hibernatable-send") this.ctx.acceptWebSocket(sender);
+    else sender.accept();
+
+    const write = this.ctx.storage.put("ws-output", true);
+    const amounts = [sender.bufferedAmount];
+    const bytes = new Uint8Array([99, 1, 2, 3, 99]);
+    // Separate parts force a real asynchronous read in Node, even for ten bytes.
+    const slice = new Blob([..."_0123456789_"]).slice(1, -1);
+    for (const data of [
+      "é🪶",
+      bytes.subarray(1, 4),
+      slice,
+      "next",
+      new Blob(),
+      new DataView(bytes.buffer, 2, 2),
+      new Uint8Array([6]).buffer,
+      "end",
+    ]) {
+      sender.send(data);
+      amounts.push(sender.bufferedAmount);
+    }
+    bytes.fill(0);
+    sender.close(4001, "done");
+    const afterClose = captureError(() => sender.send("late"))?.name;
+    amounts.push(sender.bufferedAmount);
+    await write;
+    if (mode === "hibernatable-receive") return { amounts, afterClose };
+
+    // The output lock can clear, but nothing reads the pair until accept().
+    await this.ctx.storage.sync();
+    await scheduler.wait(1);
+    const waiting = sender.bufferedAmount;
+    peer.accept();
+    await closed.promise;
+    // Decode after close so Blob conversion cannot reorder the observations.
+    const delivered = [];
+    for (const frame of frames) {
+      if (frame instanceof Blob) {
+        delivered.push({ blob: [...new Uint8Array(await frame.arrayBuffer())] });
+      } else if (frame instanceof ArrayBuffer) {
+        delivered.push({ buffer: [...new Uint8Array(frame)] });
+      } else delivered.push(frame);
+    }
+    return { amounts, afterClose, waiting, drained: sender.bufferedAmount, delivered };
+  }
+
   acceptanceSemantics(): Record<string, unknown> {
     const [, twice] = socketPair();
     this.ctx.acceptWebSocket(twice);

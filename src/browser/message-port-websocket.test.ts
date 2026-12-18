@@ -328,6 +328,10 @@ describe("MessagePortWebSocket", () => {
         const pair = new container.globals.WebSocketPair();
         container.state.acceptWebSocket(pair[1]);
         pair[1].send("initial state");
+        // The wire takes bytes. Even a Blob sent before the 101 must arrive as an ArrayBuffer.
+        pair[1].send(new Uint8Array([1, 2]));
+        pair[1].send(new Blob([new Uint8Array([3, 4])]));
+        pair[1].send("ready");
         return new Response(null, { status: 101, webSocket: pair[0] });
       });
       await container.waitOutputLocks();
@@ -336,7 +340,14 @@ describe("MessagePortWebSocket", () => {
       client.addEventListener("message", (event) => received.push(event.data));
 
       bridgeWebSocket(runtime, bridge);
-      await vi.waitFor(() => expect(received).toEqual(["initial state"]));
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          "initial state",
+          new Uint8Array([1, 2]).buffer,
+          new Uint8Array([3, 4]).buffer,
+          "ready",
+        ]),
+      );
     } finally {
       bridge.close();
       client.close();

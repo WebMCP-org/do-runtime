@@ -84,6 +84,17 @@ records verification and the separate SDK review.
   A reason of `null` now survives instead of becoming a DOMException.
   Cancellation after arming still uses the host listener. Workerd's KJ bridge
   can convert the reason on that path.
+- [Blob sends](https://github.com/cloudflare/workerd/commit/1749c93c)
+  retain their place ahead of later frames and close while the runtime reads
+  their bytes. The shared probe sends a segmented Blob and closes before the
+  read completes. Classic peers receive a Blob by default and can select
+  `binaryType = "arraybuffer"`. Hibernation handlers and the MessagePort
+  transport receive bytes.
+- [bufferedAmount](https://github.com/cloudflare/workerd/commit/b58aedb7)
+  counts payload bytes, including UTF-8 text and the selected part of a view.
+  The mixed-frame probe queues 29 bytes. Local tests also hold the output gate
+  and delay peer acceptance. After handoff to an external transport the runtime
+  can only report additional buffering if that transport exposes it.
 
 ### Tracing
 
@@ -105,15 +116,7 @@ records verification and the separate SDK review.
 
 ### Reviewed differences and next probes
 
-1. **WebSocket delivery.** [Blob sends](https://github.com/cloudflare/workerd/commit/1749c93c)
-   and [bufferedAmount](https://github.com/cloudflare/workerd/commit/b58aedb7)
-   need an ordered write path. A text frame or close can overtake a hibernating
-   socket's asynchronous Blob conversion. A classic pair can expose the Blob
-   even with `binaryType = "arraybuffer"`. Local `bufferedAmount` is zero.
-   Hold the output gate and delay peer acceptance while mixing UTF-8 text,
-   sliced and empty Blobs, views and close. Measure when the transport actually
-   drains. Its current `send()` returns void.
-2. **Socket lifetime.** [`46d3b421`](https://github.com/cloudflare/workerd/commit/46d3b421)
+1. **Socket lifetime.** [`46d3b421`](https://github.com/cloudflare/workerd/commit/46d3b421)
    adds a separate 32,768 classic socket limit. Only hibernatable sockets are
    counted locally. Test quota recovery on handshake and abort, and confirm
    wrappers can be collected. Check a pending close across two evictions
@@ -121,17 +124,17 @@ records verification and the separate SDK review.
    Experimental [onHibernate](https://github.com/cloudflare/workerd/commit/84d8ee90)
    needs root-only dispatch, cancellation, storage flush and socket drain
    before the next placement. Local hosts do not dispatch it.
-3. **Delivery guarantees.** [Stub retry options](https://github.com/cloudflare/workerd/commit/ce669838)
+2. **Delivery guarantees.** [Stub retry options](https://github.com/cloudflare/workerd/commit/ce669838)
    are public. The fork still ignores them, including validation. Replaying
    a call without delivery claims can duplicate its effects.
-4. **SQLite.** Workerd moved to 3.54.1 with a CTE fix. Node 24.11.1 uses
+3. **SQLite.** Workerd moved to 3.54.1 with a CTE fix. Node 24.11.1 uses
    3.50.4 and the browser uses sqlite-wasm 3.53.4. Check JSON subqueries,
    CTE depth and authorizer differences before moving either engine.
    [`6775f0a2`](https://github.com/cloudflare/workerd/commit/6775f0a2)
    reuses one savepoint name. Depth suffixes already preserve nested rollback.
    Restore `kvData` belongs to snapshot capabilities, separate from local
    cold snapshots.
-5. **Gates and RPC.** [`86f3b950`](https://github.com/cloudflare/workerd/commit/86f3b950)
+4. **Gates and RPC.** [`86f3b950`](https://github.com/cloudflare/workerd/commit/86f3b950)
    avoids recursive KJ destruction. In a Node probe, holding the first lock
    across 100,000 later completed locks kept a waiter blocked. Release and
    cancellation both produced the expected outcomes. Keep the JS chain.

@@ -87,6 +87,24 @@ describe("incoming frames", () => {
     expect(seen).toEqual(["one:gated", "two:gated"]);
   });
 
+  test("a raw transport can reuse its view while an earlier Blob is decoding", async () => {
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    accepted.binaryType = "arraybuffer";
+    Reflect.set(accepted, "binaryType", "invalid");
+    expect(accepted.binaryType).toBe("arraybuffer");
+    const seen: (number[] | string)[] = [];
+    accepted.onmessage = (event) => seen.push([...new Uint8Array(event.data)]);
+    accepted.onclose = () => seen.push("close");
+    const bytes = new Uint8Array([1, 2, 3]);
+    socket.dispatchEvent(new MessageEvent("message", { data: new Blob(["a", "b", "c"]) }));
+    socket.dispatchEvent(new MessageEvent("message", { data: bytes.subarray(1) }));
+    bytes.fill(0);
+    socket.dispatchEvent(new CloseEvent("close"));
+    await ctx.drainWaitUntil();
+    expect(seen).toEqual([[97, 98, 99], [2, 3], "close"]);
+  });
+
   test("§1.8 socket handler attributes retain objects but only invoke functions", async () => {
     // ← workerd 7e5a277b, websocket-handlers-test.js
     const { ctx, socket } = newFixture();
@@ -452,9 +470,11 @@ describe("outgoing messages", () => {
     await quiesce();
     expect(socket.sent).toEqual([]);
     expect(socket.closed).toEqual([]);
+    expect(accepted.bufferedAmount).toBe(4);
 
     write.resolve();
     await quiesce();
+    expect(accepted.bufferedAmount).toBe(0);
     expect(socket.sent).toEqual(["last"]);
     expect(socket.closed).toEqual([1001]);
   });

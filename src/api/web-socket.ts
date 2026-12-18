@@ -18,6 +18,8 @@ export interface RawWebSocket {
   send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void;
   close(code?: number, reason?: string): void;
   readonly readyState?: number;
+  /** Bytes the transport still holds after send() returns, when available. */
+  readonly bufferedAmount?: number;
   binaryType?: string;
 }
 
@@ -192,7 +194,7 @@ function completeOwnClose(state: SocketMetadata): void {
 }
 
 /** Raw listeners follow transport ownership without retaining a released actor wrapper. */
-type SocketReceiver = { socket: AcceptedWebSocket };
+type SocketReceiver = { socket: AcceptedWebSocket; reading?: Promise<void> };
 
 const metadata = new WeakMap<object, SocketMetadata>();
 
@@ -284,13 +286,26 @@ function cloneMessageData(data: unknown): string | ArrayBuffer | Blob {
   return String(data);
 }
 
+function payloadBytes(message: string | ArrayBuffer | Blob): number {
+  if (typeof message === "string") return textEncoder.encode(message).byteLength;
+  return message instanceof Blob ? message.size : message.byteLength;
+}
+
 class MemoryWebSocketEndpoint extends EventTarget implements RawWebSocket {
   peer!: MemoryWebSocketEndpoint;
   #sentClose = false;
+  bufferedAmount = 0;
 
-  send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void {
+  // AcceptedWebSocket already took an owned snapshot before queuing.
+  send(data: string | ArrayBuffer | Blob, bytes = payloadBytes(data)): void {
     if (this.#sentClose) return;
-    this.peer.dispatchEvent(new MessageEvent("message", { data: cloneMessageData(data) }));
+    this.bufferedAmount += bytes;
+    this.peer.dispatchEvent(new MessageEvent("message", { data }));
+  }
+
+  // A pair drains as the peer reads, even if accept() came after send().
+  consumed(event: MessageEvent<string | ArrayBuffer>): void {
+    this.peer.bufferedAmount -= payloadBytes(event.data);
   }
 
   close(code = 1000, reason = ""): void {
@@ -336,7 +351,7 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   declare readonly OPEN: 1;
   declare readonly CLOSING: 2;
   declare readonly CLOSED: 3;
-  readonly bufferedAmount = 0;
+  #queuedBytes = 0;
   readonly extensions = "";
   readonly protocol = "";
   readonly url = "";
@@ -424,7 +439,7 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
       const target = this.#receiver;
       for (const type of SOCKET_EVENTS) {
         socket.addEventListener(type, (event: Event) => {
-          target.socket.#receive(type, event);
+          target.socket.#read(type, event);
         });
       }
     }
@@ -434,12 +449,16 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     return this.#readyState;
   }
 
+  get bufferedAmount(): number {
+    return this.#queuedBytes + (this.#socket.bufferedAmount ?? 0);
+  }
+
   get binaryType(): "blob" | "arraybuffer" {
     return this.#binaryType;
   }
 
   set binaryType(value: "blob" | "arraybuffer") {
-    this.#binaryType = value;
+    if (value === "blob" || value === "arraybuffer") this.#binaryType = value;
   }
 
   accept(): void {
@@ -456,13 +475,19 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
 
   send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void {
     if (this.#released) return;
-    if (this.#delivery.mode === "hibernatable" && this.#ownClose) {
+    if (this.#ownClose && !this.#ctx?.isAborted()) {
       throw new TypeError("Can't call WebSocket send() after close().");
     }
+    const message = cloneMessageData(data);
+    const bytes = payloadBytes(message);
+    this.#queuedBytes += bytes;
     if (this.#peerClose || this.#readyState === AcceptedWebSocket.CLOSED) return;
     this.#markPairUsed();
-    const message = cloneMessageData(data);
-    this.#enqueue(() => this.#socket.send(message));
+    this.#enqueue(() => {
+      if (this.#socket instanceof MemoryWebSocketEndpoint) this.#socket.send(message, bytes);
+      else this.#socket.send(message);
+      this.#queuedBytes -= bytes;
+    });
   }
 
   /** Internal hibernation replies share the pump without waiting on unrelated storage. */
@@ -562,7 +587,8 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     host.#readyState = this.#readyState;
     host.#ownClose = this.#ownClose;
     host.#peerClose = this.#peerClose;
-    host.#binaryType = this.#binaryType;
+    // This half now carries wire frames to the host, including MessagePorts.
+    host.#binaryType = "arraybuffer";
     this.#markPairUsed();
     if (this.#pairState !== undefined) {
       this.#pairState.coupled = true;
@@ -639,6 +665,41 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     else socket.close();
   }
 
+  // Blob reads in the JS host can take several turns. Keep later frames
+  // (including close) behind the read, following the receiver if it moves
+  // into a Response in the meantime. Other traffic stays synchronous.
+  #read(type: SocketEvent, event: Event): void {
+    const target = this.#receiver;
+    const data: unknown = type === "message" ? (event as MessageEvent).data : undefined;
+    // Host transports may reuse a view as soon as their listener returns.
+    // Pair frames already own a snapshot taken at send().
+    if (
+      !(this.#socket instanceof MemoryWebSocketEndpoint) &&
+      (ArrayBuffer.isView(data) || data instanceof ArrayBuffer)
+    ) {
+      event = messageEvent(event as MessageEvent, cloneMessageData(data));
+    }
+    if (target.reading === undefined && !(data instanceof Blob)) {
+      this.#receive(type, event);
+      return;
+    }
+    const read = async () => {
+      if (data instanceof Blob) {
+        const bytes = await Blob.prototype.arrayBuffer.call(data);
+        event = messageEvent(event as MessageEvent, bytes);
+      }
+      target.socket.#receive(type, event);
+    };
+    const reading = (target.reading ?? Promise.resolve())
+      .then(read)
+      .catch(() => target.socket.#receive("error", new Event("error")));
+    target.reading = reading;
+    const complete = reading.then(() => {
+      if (target.reading === reading) delete target.reading;
+    });
+    this.#ctx?.addWaitUntil(complete);
+  }
+
   #receive(type: SocketEvent, event: Event): void {
     if (type === "close") {
       this.#receiveClose(event as CloseEvent);
@@ -648,7 +709,11 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     if (delivery.mode === "pending") this.#pending.push({ type, event });
     else if (delivery.mode === "classic") {
       this.#deliverClassic(type, event, delivery.criticalSection);
-    } else delivery.registry.receive(this, type, event);
+    } else {
+      if (type === "message" && this.#socket instanceof MemoryWebSocketEndpoint)
+        this.#socket.consumed(event as MessageEvent);
+      delivery.registry.receive(this, type, event);
+    }
   }
 
   #receiveClose(event: CloseEvent): void {
@@ -672,7 +737,9 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     criticalSection: CriticalSection | undefined,
   ): void {
     const deliver = (): void => {
-      this.dispatchEvent(cloneEventFor(type, event));
+      if (type === "message" && this.#socket instanceof MemoryWebSocketEndpoint)
+        this.#socket.consumed(event as MessageEvent);
+      this.dispatchEvent(cloneEventFor(type, event, this.#binaryType));
     };
     const ctx = this.#ctx;
     if (ctx === undefined) queueMicrotask(deliver);
@@ -880,16 +947,11 @@ export class HibernatableWebSocketRegistry {
         }
         return;
       }
-      const message = cloneMessageData(data);
-      if (message instanceof Blob) {
-        this.#ctx.addWaitUntil(
-          message.arrayBuffer().then((buffer) => {
-            this.#schedule(entry, "message", () => this.#dispatch.message(socket, buffer));
-          }),
-        );
-        return;
+      // The wrapper decodes Blob and view inputs before admitting the event.
+      if (typeof data !== "string" && !(data instanceof ArrayBuffer)) {
+        throw new TypeError("Expected a decoded WebSocket frame");
       }
-      this.#schedule(entry, "message", () => this.#dispatch.message(socket, message));
+      this.#schedule(entry, "message", () => this.#dispatch.message(socket, data));
       return;
     }
     if (type === "close") {
@@ -1127,14 +1189,20 @@ function isValidClose(code: number, reason: string): boolean {
   }
 }
 
-function cloneEventFor(type: SocketEvent, event: Event): Event {
+function messageEvent(source: MessageEvent, data: unknown): MessageEvent {
+  return new MessageEvent("message", {
+    data,
+    origin: source.origin,
+    lastEventId: source.lastEventId,
+  });
+}
+
+function cloneEventFor(type: SocketEvent, event: Event, binaryType: BinaryType): Event {
   if (type === "message") {
     const source = event as MessageEvent;
-    return new MessageEvent("message", {
-      data: source.data,
-      origin: source.origin,
-      lastEventId: source.lastEventId,
-    });
+    const data: unknown = source.data;
+    const binary = binaryType === "blob" && data instanceof ArrayBuffer;
+    return messageEvent(source, binary ? new Blob([data]) : data);
   }
   if (type === "close") {
     const source = event as CloseEvent;

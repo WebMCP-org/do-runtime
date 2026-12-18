@@ -627,3 +627,55 @@ it("a socket rehydrated after eviction can send to its client and delivers the c
     { id: "connection-id", event: "close", listed: false, tags: NOT_ACCEPTED },
   ]);
 });
+
+describe("§1.8 WebSocket write batch", () => {
+  // UTF-8 bytes, view lengths and Blob sizes. Neither close nor its reason counts.
+  const amounts = [0, 6, 9, 19, 23, 23, 25, 26, 29, 29];
+  const frames = [
+    "é🪶",
+    [1, 2, 3],
+    [...new TextEncoder().encode("0123456789")],
+    "next",
+    [],
+    [2, 3],
+    [6],
+    "end",
+  ];
+  const close = { code: 4001, reason: "done", wasClean: true };
+
+  for (const mode of ["classic", "classic-default", "hibernatable-send"]) {
+    it(`${mode} keeps unread bytes counted and uses the peer’s binaryType`, async () => {
+      const actor = await host.spawn(`ws-batch-${mode}`);
+      const key = mode === "classic-default" ? "blob" : "buffer";
+      expect(await actor.call("socketWriteBatch", mode)).toEqual({
+        amounts,
+        afterClose: "TypeError",
+        waiting: 29,
+        drained: 0,
+        delivered: [
+          ...frames.map((frame) => (typeof frame === "string" ? frame : { [key]: frame })),
+          close,
+        ],
+      });
+    });
+  }
+
+  it("delivers every Blob to webSocketMessage in order before webSocketClose", async () => {
+    const actor = await host.spawn("ws-batch-hibernatable-receive");
+    expect.soft(await actor.call("socketWriteBatch", "hibernatable-receive")).toEqual({
+      amounts,
+      afterClose: "TypeError",
+    });
+    const result = await eventually(
+      () => journal(actor),
+      (value) => value.events.some((event) => event.close),
+    );
+    expect(result.events.map((event) => event.message ?? event.close)).toEqual([
+      ...frames.map((value) => ({
+        kind: typeof value === "string" ? "string" : "ArrayBuffer",
+        value,
+      })),
+      close,
+    ]);
+  });
+});
