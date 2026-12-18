@@ -84,6 +84,11 @@ async function driveFixture(delay?: Promise<void>) {
   const { alarm } = await parent.rootState();
   expect(alarm).not.toBeNull();
   expect(alarm!).toBeLessThan(next);
+  // The queue clamps an overdue child wake to the next tick. This fixture
+  // delivers manually, so honor that deadline just as the scheduler does.
+  await expect
+    .poll(() => Date.now(), { interval: 1 })
+    .toBeGreaterThanOrEqual(alarm!);
   return { root, facet, stub, parent, instance, next, alarm: alarm! };
 }
 
