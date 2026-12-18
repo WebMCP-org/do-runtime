@@ -88,7 +88,7 @@ const frame = (
 
 const delta = (text: string) => ({ delta: text, id: "t0", type: "text-delta" });
 
-async function mount(name: string) {
+async function mount(name: string, retry = false) {
   const { agent, sentMessages, target } = createFakeAgent(name);
   /** The assistant bubbles of every render, as their texts. */
   const renders: string[][] = [];
@@ -101,6 +101,7 @@ async function mount(name: string) {
   function TestComponent() {
     const chat = useAgentChat({
       agent,
+      retryUnacknowledgedKey: retry ? name : undefined,
       getInitialMessages: null,
       messages: [] as UIMessage[],
       onError: (error) => void errors.push(error.message)
@@ -211,6 +212,88 @@ describe("a reply recovered after a restart, on the tab that asked", () => {
     cleanup();
   });
 
+  it.each([
+    "lost",
+    "accepted",
+    "stopped",
+    "changed",
+    "unidentified",
+    "expired",
+    "unscoped",
+    "cleared"
+  ] as const)(
+    "only resends a lost user frame after its own idle probe (%s)",
+    async (mode) => {
+      const h = await mount("lost-" + mode, mode !== "unscoped");
+      const frames = (type: string) =>
+        h.sentMessages
+          .map(
+            (m) =>
+              JSON.parse(m) as {
+                id: string;
+                probeId: string;
+                type: string;
+                requestIds?: string[];
+              }
+          )
+          .filter((m) => m.type === type);
+      const sends = () => frames("cf_agent_use_chat_request");
+      await vi.waitFor(() => expect(frames(RESUME_REQUEST)).toHaveLength(1));
+      dispatch(h.target, { type: "cf_agent_stream_resume_none" });
+      h.click("send");
+      await vi.waitFor(() => expect(sends()).toHaveLength(1));
+      const { id } = sends()[0];
+      if (mode === "accepted")
+        dispatch(h.target, { type: "cf_agent_stream_pending", id });
+      if (mode === "stopped") h.click("stop");
+      if (mode === "cleared")
+        dispatch(h.target, { type: "cf_agent_chat_clear" });
+      if (mode === "unidentified")
+        dispatch(h.target, { type: "cf_agent_stream_pending" });
+      h.target.dispatchEvent(new Event("close"));
+      h.target.dispatchEvent(new Event("open"));
+      dispatch(h.target, {
+        type: "cf_agent_chat_messages",
+        connect: true,
+        messages:
+          mode === "changed" ? [{ id: "other", role: "user", parts: [] }] : []
+      });
+      await vi.waitFor(() => expect(frames(RESUME_REQUEST)).toHaveLength(2));
+      const probe = frames(RESUME_REQUEST)[1];
+      if (mode === "lost") expect(probe.requestIds).toContain(id);
+      dispatch(h.target, {
+        type: "cf_agent_stream_resume_none",
+        reason: "idle",
+        probeId: "stale"
+      });
+      expect(sends()).toHaveLength(1);
+      const clock =
+        mode === "expired"
+          ? vi.spyOn(Date, "now").mockReturnValue(Date.now() + 65_000)
+          : undefined;
+      dispatch(h.target, {
+        type: "cf_agent_stream_resume_none",
+        reason: "idle",
+        probeId: probe.probeId
+      });
+      clock?.mockRestore();
+      if (mode === "lost") {
+        await vi.waitFor(() => expect(sends()).toHaveLength(2));
+        expect(sends()[1]).toEqual(sends()[0]);
+        dispatch(h.target, frame(id, { type: "start", messageId: "answer" }));
+        dispatch(h.target, frame(id, { type: "text-start", id: "t0" }));
+        dispatch(h.target, frame(id, delta("once")));
+        dispatch(
+          h.target,
+          frame(id, { type: "text-end", id: "t0" }, { done: true })
+        );
+        await vi.waitFor(() => expect(h.read("bubbles")).toBe('["once"]'));
+        expect(h.errors).toEqual([]);
+      } else {
+        expect(sends()).toHaveLength(1);
+      }
+    }
+  );
   it("is not an error while the reply is recovered: the status and the app's onError", async () => {
     const h = await mount("recovered-one-bubble");
     await vi.waitFor(() =>

@@ -666,6 +666,9 @@ export type UseAgentChatOptions<
    * @default true
    */
   syncMessagesToServer?: boolean;
+  /** Opt in to one resend on a correlated idle answer. Scope to a single
+   * authenticated conversation whose host deduplicates request ids. */
+  retryUnacknowledgedKey?: string;
   /**
    * Custom data to include in every chat request body.
    * Accepts a static object or a function that returns one (for dynamic values).
@@ -902,6 +905,7 @@ export function useAgentChat<
     resume = true, // Enable stream resumption by default
     cancelOnClientAbort = false,
     syncMessagesToServer = true,
+    retryUnacknowledgedKey,
     body: bodyOption,
     prepareSendMessagesRequest,
     throttle,
@@ -1310,6 +1314,7 @@ export function useAgentChat<
   customTransportRef.current.setAgent(agentRef.current);
   customTransportRef.current.setCancelOnClientAbort(cancelOnClientAbort);
   const customTransport = customTransportRef.current;
+  customTransport.retryUnacknowledgedKey = retryUnacknowledgedKey;
 
   // Use a stable Chat ID that doesn't change when _pk changes.
   // The AI SDK recreates the Chat when `id` changes, which would
@@ -1963,6 +1968,7 @@ export function useAgentChat<
     replayHydratedAssistantMessageIdsRef.current.clear();
     protectedStreamingAssistantRef.current = null;
     pendingBufferedSendIdsRef.current.clear();
+    customTransport.forgetPendingSend();
     customTransport.appliedChunks.clear();
     turnErrorsRef.current.clear();
     pendingTurnEndsRef.current = [];
@@ -2509,6 +2515,7 @@ export function useAgentChat<
           break;
 
         case MessageType.CF_AGENT_CHAT_MESSAGES: {
+          customTransport.checkTranscript(data.messages);
           setReceivedAt(destination);
           for (const message of data.messages) {
             serverMessagesRef.current.add(message);
@@ -2663,7 +2670,17 @@ export function useAgentChat<
           // correlated idle reason proves inactivity for that probe. The same
           // frame type also means another connection owns a continuation; older or
           // delayed unreasoned frames are likewise non-authoritative (#1914).
-          const handled = customTransport.handleStreamResumeNone(data);
+          const handled = customTransport.handleStreamResumeNone({
+            ...data,
+            onRetry(user) {
+              releaseHeldSocketError(false);
+              setMessages((previous) =>
+                previous.some((m) => m.id === user.id)
+                  ? previous
+                  : [...previous, user as ChatMessage]
+              );
+            }
+          });
           const answersIdleProbe =
             idleProbeId !== null && data.probeId === idleProbeId;
           if (answersIdleProbe) idleProbeId = null;
@@ -2817,6 +2834,7 @@ export function useAgentChat<
         }
 
         case MessageType.CF_AGENT_USE_CHAT_RESPONSE: {
+          customTransport.forgetPendingSend(data.id);
           // A frame of a reply this tab cleared while it streamed: it is
           // the cleared chat's, and is not drawn. Its last frame ends it.
           if (clearedRequestIdsRef.current.has(data.id)) {

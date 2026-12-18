@@ -70,6 +70,34 @@ export interface AgentConnection {
   ) => void;
 }
 
+// A Chrome port can look OPEN after its renderer disappeared. Keep only
+// the single unanswered user frame for a destination, across panel navigation.
+type PendingSend = {
+  sentAt: number;
+  id: string;
+  frame: string;
+  user: UIMessage;
+  previousId?: string;
+};
+const pendingSends = new Map<string, PendingSend>();
+
+function forgetSend(key: string, id?: string) {
+  if (id === undefined || pendingSends.get(key)?.id === id)
+    pendingSends.delete(key);
+}
+
+function rememberSend(key: string, send: PendingSend) {
+  pendingSends.set(key, send);
+  // Expire by id so a timer doesn't retain a large request or erase its successor.
+  setTimeout(forgetSend, RESUME_PENDING_TIMEOUT_MS, key, send.id);
+}
+
+type ResumeNone = {
+  probeId?: string;
+  reason?: string;
+  onRetry?: (message: UIMessage) => void;
+};
+
 export type WebSocketChatTransportOptions<
   ChatMessage extends UIMessage = UIMessage
 > = {
@@ -120,6 +148,28 @@ export class WebSocketChatTransport<
   ChatMessage extends UIMessage = UIMessage
 > implements ChatTransport<ChatMessage> {
   agent: AgentConnection;
+  retryUnacknowledgedKey?: string;
+
+  private get pendingSend() {
+    const key = this.retryUnacknowledgedKey;
+    return key ? pendingSends.get(key) : undefined;
+  }
+
+  forgetPendingSend(id?: string) {
+    const key = this.retryUnacknowledgedKey;
+    if (key) forgetSend(key, id);
+  }
+
+  checkTranscript(messages: readonly UIMessage[]) {
+    const lost = this.pendingSend;
+    if (
+      lost &&
+      (messages.at(-1)?.id !== lost.previousId ||
+        messages.some((m) => m.id === lost.user.id))
+    )
+      this.forgetPendingSend();
+  }
+
   private prepareBody?: WebSocketChatTransportOptions<ChatMessage>["prepareBody"];
   private activeRequestIds?: Set<string>;
   private cancelOnClientAbort: boolean;
@@ -138,9 +188,7 @@ export class WebSocketChatTransport<
   readonly appliedChunks = new AppliedChunkLedger();
   // Pending "no stream" resolver — called by handleStreamResumeNone
   // when onAgentMessage sees CF_AGENT_STREAM_RESUME_NONE.
-  private _resumeNoneResolver:
-    | ((data: { probeId?: string }) => boolean)
-    | null = null;
+  private _resumeNoneResolver: ((data: ResumeNone) => boolean) | null = null;
   // Keep-waiting hook (#1784) — set by whichever resume path is currently
   // awaiting, called by handleStreamPending when onAgentMessage sees
   // CF_AGENT_STREAM_PENDING. Extends the path's probe timeout so a slow
@@ -193,6 +241,7 @@ export class WebSocketChatTransport<
   cancelActiveServerTurn(): boolean {
     // Stop cancels every turn this transport knows about. A pending queued
     // turn may differ from the turn owning the attached stream.
+    this.forgetPendingSend();
     const pendingId = this._pendingServerTurnId;
     const activeId = this._activeServerTurnId;
     const requestIds = new Set([pendingId, activeId]);
@@ -226,7 +275,7 @@ export class WebSocketChatTransport<
    * away is then replayed to it.
    */
   resumeRequestIds(): { requestIds?: string[] } {
-    const requestId = this._activeServerTurnId;
+    const requestId = this.pendingSend?.id ?? this._activeServerTurnId;
     return requestId === null ? {} : { requestIds: [requestId] };
   }
 
@@ -334,6 +383,7 @@ export class WebSocketChatTransport<
    * so the caller can use its own fallback path.
    */
   handleStreamResuming(data: { id: string }): boolean {
+    this.forgetPendingSend(data.id);
     if (!this._resumeResolver) return false;
     this._resumeResolver(data);
     return true;
@@ -344,7 +394,7 @@ export class WebSocketChatTransport<
    * If reconnectToStream is waiting, resolves the promise with null
    * immediately (no 5-second timeout). Returns true if handled.
    */
-  handleStreamResumeNone(data: { probeId?: string } = {}): boolean {
+  handleStreamResumeNone(data: ResumeNone = {}): boolean {
     if (!this._resumeNoneResolver) return false;
     return this._resumeNoneResolver(data);
   }
@@ -357,6 +407,7 @@ export class WebSocketChatTransport<
    * after the short window). Returns true if a waiting path consumed it.
    */
   handleStreamPending(data: { id?: string } = {}): boolean {
+    this.forgetPendingSend(data.id);
     if (!this._onStreamPending) return false;
     this._onStreamPending(data);
     return true;
@@ -390,6 +441,8 @@ export class WebSocketChatTransport<
     metadata?: unknown;
   }): Promise<ReadableStream<UIMessageChunk>> {
     const requestId = nanoid(8);
+    const key = this.retryUnacknowledgedKey;
+    this.forgetPendingSend();
     const abortController = new AbortController();
     let completed = false;
     let requestSent = false;
@@ -416,6 +469,11 @@ export class WebSocketChatTransport<
       ...extraBody
     });
 
+    const frame = JSON.stringify({
+      id: requestId,
+      init: { method: "POST", body: bodyPayload },
+      type: MessageType.CF_AGENT_USE_CHAT_REQUEST
+    });
     // Track this request so the onAgentMessage handler skips it
     this.activeRequestIds?.add(requestId);
 
@@ -492,6 +550,7 @@ export class WebSocketChatTransport<
 
             if (data.type !== MessageType.CF_AGENT_USE_CHAT_RESPONSE) return;
             if (data.id !== requestId) return;
+            if (key) forgetSend(key, requestId);
 
             if (data.error) {
               finish(() =>
@@ -556,16 +615,25 @@ export class WebSocketChatTransport<
     // preserve it across the reconnect transcript replay. Only an explicit
     // false counts — non-PartySocket doubles return undefined (treated as sent).
     requestSent = true;
-    const sent = agent.send(
-      JSON.stringify({
+    const sent = agent.send(frame);
+    const user = options.messages.at(-1);
+    // Navigation can dispose the hook before its socket closes. PartySocket
+    // owns buffered frames; record only frames it reported sent.
+    if (
+      sent !== false &&
+      !completed &&
+      key &&
+      options.trigger === "submit-message" &&
+      user?.role === "user"
+    ) {
+      rememberSend(key, {
+        sentAt: Date.now(),
         id: requestId,
-        init: {
-          method: "POST",
-          body: bodyPayload
-        },
-        type: MessageType.CF_AGENT_USE_CHAT_REQUEST
-      })
-    );
+        frame,
+        user,
+        previousId: options.messages.at(-2)?.id
+      });
+    }
     if (sent === false && options.trigger === "submit-message") {
       const lastUserMessage = [...options.messages]
         .reverse()
@@ -597,13 +665,13 @@ export class WebSocketChatTransport<
     // shared handler.
     const activeIds = this.activeRequestIds;
     const probeId = nanoid(8);
+    const lost = this.pendingSend;
 
     return new Promise<ReadableStream<UIMessageChunk> | null>((resolve) => {
       let resolved = false;
       let timeout: ReturnType<typeof setTimeout> | undefined;
       let resumeResolver: ((data: { id: string }) => void) | null = null;
-      let resumeNoneResolver: ((data: { probeId?: string }) => boolean) | null =
-        null;
+      let resumeNoneResolver: ((data: ResumeNone) => boolean) | null = null;
       let onStreamPending: ((data: { id?: string }) => void) | null = null;
       let retryResumeProbe: (() => void) | null = null;
 
@@ -652,6 +720,31 @@ export class WebSocketChatTransport<
 
       resumeNoneResolver = (data) => {
         if (data.probeId && data.probeId !== probeId) return false;
+        // A timeout or an uncorrelated NONE is not proof of inactivity.
+        // Reuse the request id and bytes, never regenerate a tool response.
+        if (
+          lost &&
+          this.pendingSend === lost &&
+          Date.now() - lost.sentAt < RESUME_PENDING_TIMEOUT_MS &&
+          !activeIds?.has(lost.id) &&
+          data.reason === "idle" &&
+          data.probeId === probeId &&
+          data.onRetry
+        ) {
+          this.forgetPendingSend();
+          activeIds?.add(lost.id);
+          const stream = this._createResumeStream(lost.id);
+          try {
+            this.agent.send(lost.frame);
+          } catch {
+            void stream.cancel();
+            done(null);
+            return true;
+          }
+          data.onRetry(lost.user);
+          done(stream);
+          return true;
+        }
         done(null);
         return true;
       };
@@ -719,8 +812,7 @@ export class WebSocketChatTransport<
     let replayBatch: ReplayChunkBatch | null = null;
     const probeId = nanoid(8);
     let onResumeRef: ((data: { id: string }) => void) | null = null;
-    let onResumeNoneRef: ((data: { probeId?: string }) => boolean) | null =
-      null;
+    let onResumeNoneRef: ((data: ResumeNone) => boolean) | null = null;
     let onStreamPendingRef: (() => void) | null = null;
     let retryResumeProbeRef: (() => void) | null = null;
     let abortToolContinuationRef: (() => boolean) | null = null;
@@ -833,7 +925,7 @@ export class WebSocketChatTransport<
           timeout = setTimeout(() => finish(() => controller.close()), delay);
         };
 
-        const onResumeNone = (data: { probeId?: string }) => {
+        const onResumeNone = (data: ResumeNone) => {
           if (data.probeId && data.probeId !== probeId) return false;
           finish(() => controller.close());
           return true;
