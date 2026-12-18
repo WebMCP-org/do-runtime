@@ -132,10 +132,12 @@ obsolete entries. Check the built exports as well as the TypeScript source.
   must supply model capabilities and install the wrapper. Replace it when
   Computer handles these cases directly or the host owns the adapter.
   See `workspace-read-media.test.ts` and the Rook host tests.
-- **Schedules.** The editor uses a public export of the upstream declared
-  timing parser. Think keeps the existing editor name. Drop the alias when
-  the editor can import the parser directly. Keep the declared schedule
-  and parser tests in sync.
+- **Schedules.** Rook and the design system import the upstream parser
+  directly from `agents/schedules/declared-timing`. This browser-safe
+  entry lets the editor and worker validate the same grammar as the
+  scheduler. Drop the entry when upstream exports these functions.
+  Check `schedules/declared.test.ts` and the editor tests in both
+  component branches.
 - **Skills.** Rook uses a serializable summary and the same path-safe name
   predicate as the loader, including names with authoring warnings. Drop
   the exports once upstream exposes those contracts. Run the skill catalog,

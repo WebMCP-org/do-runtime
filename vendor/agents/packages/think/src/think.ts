@@ -1,10 +1,3 @@
-// Browser hosts can supply the media-aware Computer read tool and parse
-// schedules without reaching into the harness's private turn state.
-export {
-  tryParseDeclaredTaskSchedule,
-  type ParsedDeclaredSchedule,
-  type ParseDeclaredScheduleResult
-} from "./schedules";
 export {
   createWorkspaceReadTool,
   withWorkspaceReadMedia,
