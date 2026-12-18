@@ -16,6 +16,30 @@ Rook's application code is unchanged since `f698b0030`. The follow-up
 commits change two tests and the flake log. The earlier
 [verification results](#local-verification) apply to the revisions named there.
 
+### Candidate verification
+
+The [SHA-256 file](cloudflare-sync-2026-12-18.sha256) identifies the nine
+local packages and production ZIP used here. Rook built the ZIP at
+`f698b0030`. Its later test changes leave the extension code unchanged.
+Keep the published catalog pinned pending the [release checks](#storage-and-release-boundaries).
+
+| Check | Result |
+| --- | --- |
+| SDK | 7,565 passed and two upstream TODOs on both workerd pins. The optional Pyodide suite passed 34 separately. |
+| Runtime | 1,176 unit tests, 109 shared checks each on workerd, Node and both transformed runtimes, and 124 on Chromium. All 1,736 passed in the clean build and again in the development checkout. |
+| Examples | 117 passed, including cold actor replacement and service worker shutdown. |
+| Upgrades | Four storage rehearsals passed with the same [AI Chat drain requirement](migrations.md#drain-in-memory-ai-chat-turns-before-an-upgrade). |
+| Consumers | 801 component and 51 Storybook tests passed. Rook passed 1,545 integration, nine passkey, 122 companion and 185 standalone CLI checks. Two live Codex cases stayed off in both Rook and the CLI. |
+| Rook application and browser | Each of Chrome 145, 159 and 160 passed 162 application and 95 browser tests. All 771 passed with one worker per suite and retries disabled. The opt-in upgrade case ran separately with the earlier staging build. |
+| Production ZIP | 60 passed across both baselines and Chrome 145, 159 and 160. The managed storage schema also passed validation. |
+| Scheduled follow-ups | All three Chrome versions delivered both replies exactly once and reopened with an empty schedule. The panel was closed across the first deadline and Chrome across the second. |
+
+These counts overlap. The packaging, type, format, lint, workflow and
+export checks passed. The development check also rejected stale Workers
+types in a separate vendor install and an outdated peer rule.
+Rook's `pnpm peers check` still exits with the two [dependency mismatches](#local-verification)
+for Effect and AI. No live account, release or deployed profile changed.
+
 ### Reproduce the upstream comparison
 
 Cloudflare's [Agents release](https://github.com/cloudflare/agents/tree/4a34d575f859d6e65d786e386749d4a510c411d6)
@@ -85,7 +109,9 @@ One Chrome 145 Store upgrade at `6b67fb41` timed out after 20 seconds.
 The panel was still connecting to the directory. It had no transcript or
 model failure notice. Six independent repetitions there and six at
 `0b6b96a1` recovered the interrupted reply exactly once. Some successful
-runs also replaced the initial service worker. The cause of the timeout
+runs also replaced the initial service worker. One successful diagnostic
+run logged an error reading `onMessage` during startup. The earlier full
+ten-test release suite passed on a fresh profile. The cause of the timeout
 remains open in Rook's `docs/flaky-tests.md`. The original deadline and
 request counts remain in force.
 
