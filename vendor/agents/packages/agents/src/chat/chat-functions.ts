@@ -1469,11 +1469,12 @@ async function streamingTurn(
   if (!running) return null;
   const status = await deps.streams.status(chatTurnStreamId(running.runId));
   if (status?.state !== "streaming") return null;
-  // A recovery reuses the stream. Its cursor includes prior attempts,
-  // whose chunks have already become the stored reply. Wait for this
-  // attempt's first chunk before offering its replay (#1784).
+  // Its stream is open from before the host is asked for the reply. Until
+  // the reply starts there is nothing to offer: the tab waits, and is
+  // offered the stream at its first chunk or told there is none (#1784).
   const live = liveTurnsOf(deps.streams).get(deps.session ?? "");
-  return live?.requestId === running.runId && live.replyId() !== undefined
+  return status.cursor > 0 ||
+    (live?.requestId === running.runId && live.replyId() !== undefined)
     ? running.runId
     : null;
 }
@@ -1770,6 +1771,7 @@ export async function replayTurn(
   // The first chunk to replay: of a reply the attempt extends, its own
   // first (none yet: nothing).
   let from: number | undefined = extended ? extended.from : 0;
+  let replayedId: string | undefined;
   try {
     for (;;) {
       // What this isolate buffered is written first. A write that fails
@@ -1793,13 +1795,35 @@ export async function replayTurn(
             onUpToDate: () => stop.abort()
           })) {
             for (const item of batch) {
-              // As the live frame was: its seq, and a continuation's flag
-              // and message (#1733, D70); a continuation's start names no
-              // message (#1229).
-              const chunk =
-                extended && (item.chunk as { type?: unknown }).type === "start"
-                  ? { type: "start" }
-                  : item.chunk;
+              from = item.seq + 1;
+              let chunk = item.chunk;
+              if (
+                chunk !== null &&
+                typeof chunk === "object" &&
+                !Array.isArray(chunk) &&
+                chunk.type === "start"
+              ) {
+                if (extended) {
+                  // A continuation's start names no message (#1229).
+                  chunk = { type: "start" };
+                } else if (
+                  !continuation.continuation &&
+                  typeof chunk.messageId === "string"
+                ) {
+                  // Before recovery has a live attempt, one replay can span
+                  // several attempts of the same reply. A second fresh start
+                  // would make the tab discard the text it just rebuilt.
+                  if (chunk.messageId === replayedId) {
+                    if (chunk.messageMetadata === undefined) continue;
+                    chunk = {
+                      type: "message-metadata",
+                      messageMetadata: chunk.messageMetadata
+                    };
+                  } else {
+                    replayedId = chunk.messageId;
+                  }
+                }
+              }
               const text = frameText({
                 type: CHAT_MESSAGE_TYPES.USE_CHAT_RESPONSE,
                 id: requestId,
@@ -1810,7 +1834,6 @@ export async function replayTurn(
                 ...continuation
               } as { type: string });
               if (text !== undefined) sendIfOpen(connection, text);
-              from = item.seq + 1;
             }
             if (stop.signal.aborted) break;
           }

@@ -4222,13 +4222,22 @@ describe("chat functions over a minimal host", () => {
       stub,
       async (instance: ChatTurnHostObject, state) => {
         requestId = await cutOffIntoBackoff(instance);
+        // Another attempt began that same reply and was cut off before
+        // its model sent anything more.
+        const cut = await instance.streams.open(chatTurnStreamId(requestId));
+        cut.append({ type: "start", messageId: "a1" });
+        cut.append({
+          type: "start",
+          messageId: "a1",
+          messageMetadata: { attempt: 3 }
+        });
         instance.tabs.push(recordingTab("tab-watch", watched));
         // The next attempt streams some more and stays open.
         instance.host.respond = async () => {
-          // A tab that reconnects before the new attempt streams must not
-          // be offered the old attempt's chunks as a fresh reply.
+          // Resume while the recovered attempt still waits for its model.
           instance.tabs.push(waiting);
           await resumeChat(instance.deps, instance.lane, waiting, "early");
+          await replayTurn(instance.deps, waiting, requestId);
           return new ReadableStream({
             async start(controller) {
               controller.enqueue({ type: "text-start", id: "t2" } as never);
@@ -4260,7 +4269,6 @@ describe("chat functions over a minimal host", () => {
         await instance.sessions.session("s1").getMessage("a1")
       ).toMatchObject({ parts: [{ type: "text", text: "Part" }] });
 
-      await replayTurn(instance.deps, waiting, requestId);
       const back = recordingTab("tab-back", sent);
       instance.tabs.push(back);
       await resumeChat(instance.deps, instance.lane, back, "p1", [requestId]);
@@ -4328,16 +4336,21 @@ describe("chat functions over a minimal host", () => {
     });
     await alarm;
     expect(early[0]).toMatchObject({
-      type: "cf_agent_stream_pending",
-      id: requestId
-    });
-    expect(early[1]).toMatchObject({
       type: "cf_agent_stream_resuming",
       id: requestId
     });
-    expect(early.filter((frame) => frame.replay)).toEqual(
-      sent.filter((frame) => frame.replay)
-    );
+    // A tab rebuilding the reply starts it once, or the second start
+    // resets the text to empty.
+    expect(
+      early
+        .filter((frame) => frame.replay && frame.body)
+        .map((frame) => JSON.parse(String(frame.body)))
+    ).toEqual([
+      { type: "start", messageId: "a1" },
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "Part" },
+      { type: "message-metadata", messageMetadata: { attempt: 3 } }
+    ]);
   });
 
   it("the stored messages a recovery replay sends are the window the turn read, with no read of the whole chat", async () => {
