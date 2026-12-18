@@ -210,6 +210,26 @@ actor. Application SQL cannot read or write the runtime's `PRAGMA user_version`,
 matching workerd's pragma restrictions. Rook must not create or alter `_cf_*`
 tables either.
 
+## Drain in-memory AI Chat turns before an upgrade
+
+If the running version uses the in-memory queue in `@cloudflare/ai-chat`
+0.12.3, pause new admissions and let the old owner finish or cancel each
+accepted turn, including requests waiting behind the active one. Do this
+**before** stopping the old owner or taking the final snapshot. Checking
+only for active SQL runs can miss a waiting request.
+
+A `persisted: true` acknowledgment can mean that only the user's message
+reached the transcript. In the [rehearsal](../scripts/rehearse-sdk-migration.mjs),
+cancelling a waiting request changed which handler ran but left identical
+SQL, key-value data and alarm time. Recovery can expose that message to
+the active handler. If the old owner is already gone, reconcile uncertain
+work with application receipts before resubmitting. Replaying the transcript
+could execute a cancelled action.
+
+[AI Chat 0.12.4](../vendor/agents/packages/ai-chat/CHANGELOG.md#0124)
+stores new waiting requests durably. Rook's Think submissions use their
+own durable records.
+
 ## Verify an upgrade before release
 
 For every persisted shape that has shipped:

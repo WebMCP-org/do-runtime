@@ -10,7 +10,8 @@
  * two constructors run without lifecycle startup, to test retries during carry.
  * We then run the full startup twice and deliver AI Chat's overdue root alarms.
  * Finally drain queued Think submissions on roots with a mock streaming model.
- * This characterizes candidate behavior, including a queued prompt left unanswered.
+ * Compare live AI Chat cancellation with the 0.12.3 dumps. A queued user message
+ * reaches the recovered handler but has no independent durable request.
  * A successful run is not evidence that the candidate is safe to deploy.
  */
 import { createRequire } from "node:module";
@@ -57,7 +58,13 @@ function extract(repo, commit, subdir, paths) {
   execFileSync("tar", ["x", "-C", destination], { input: bytes });
   return destination;
 }
-const sources = ["agents/package.json", "agents/src", "think/package.json", "think/src"];
+const sources = [
+  "agents/package.json",
+  "agents/src",
+  "think/package.json",
+  "think/src",
+  "ai-chat/src",
+];
 const fork = (commit) =>
   extract(
     root,
@@ -65,7 +72,7 @@ const fork = (commit) =>
     commit,
     sources.map((p) => "vendor/agents/packages/" + p),
   ) + "/vendor/agents/packages";
-const candidatePaths = [...sources, "agents/scripts/build-extension-runtime.ts", "ai-chat/src"];
+const candidatePaths = [...sources, "agents/scripts/build-extension-runtime.ts"];
 const next = dir + "/next/packages";
 if (upstream) {
   extract(
@@ -105,7 +112,7 @@ async function sdk(label, packages) {
     stdin: {
       contents:
         'export { Think } from "./think/src/think.ts"; export {Agent} from "./agents/src/index.ts";' +
-        (label === "candidate" ? 'export {AIChatAgent} from "./ai-chat/src/index.ts";' : ""),
+        'export {AIChatAgent} from "./ai-chat/src/index.ts";',
       resolveDir: packages,
     },
     nodePaths: ["packages/think", "packages/agents", "."].map((p) =>
@@ -396,6 +403,99 @@ async function checkForkUpgrade(open, jobs, queued, before, facet) {
   );
 }
 
+function chatReply() {
+  const chunks = [
+    { type: "start" },
+    { type: "text-start", id: "t" },
+    { type: "text-delta", id: "t", delta: "recovered reply" },
+    { type: "text-end", id: "t" },
+    { type: "finish", finishReason: "stop" },
+  ];
+  return new Response(
+    chunks.map((chunk) => "data: " + JSON.stringify(chunk) + "\n\n").join("") +
+      "data: [DONE]\n\n",
+    { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } },
+  );
+}
+
+// Keep the active turn open until the second request is waiting. Check what
+// a cold reader could distinguish before and after a cancellation.
+async function checkChatQueue(Chat, cancel) {
+  const legacy = Chat === baseline.AIChatAgent;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const persisted = Promise.withResolvers();
+  const calls = [];
+  class Probe extends Chat {
+    async onChatMessage(_finish, { body }) {
+      calls.push(body.label);
+      started.resolve();
+      await release.promise;
+      return chatReply();
+    }
+  }
+  const tab = {
+    id: "tab",
+    send(data) {
+      const frame = JSON.parse(data);
+      if (frame.type === "cf_agent_stream_pending" && frame.id === "waiting-id" && frame.persisted)
+        persisted.resolve();
+    },
+  };
+  await withContainer(fs.mkdtempSync(dir + "/queue-"), false, async (c, storage) => {
+    const actor = await c.start((ctx, env) => new Probe(ctx, env));
+    await c.run(async () => {
+      await actor.__unsafe_ensureInitialized();
+      const send = (frame) => actor.onMessage(tab, JSON.stringify(frame));
+      const messages = [];
+      const submit = (id, messageId, label) => {
+        messages.push({ id: messageId, role: "user", parts: [{ type: "text", text: messageId }] });
+        return send({
+          type: "cf_agent_use_chat_request",
+          id,
+          init: { method: "POST", body: JSON.stringify({ messages, label }) },
+        });
+      };
+      const first = submit("active-id", "u1", "active-body");
+      await started.promise;
+      const second = submit("waiting-id", "u2", "waiting-body");
+      // The old fork acknowledges persistence before its turn runs. The new
+      // root handler returns as soon as the request has a durable run.
+      await (legacy ? persisted.promise : second);
+      const before = snapshot(storage);
+      const alarm = await storage.getAlarm();
+      if (cancel) await send({ type: "cf_agent_chat_request_cancel", id: "waiting-id" });
+      const after = snapshot(storage);
+      const nextAlarm = await storage.getAlarm();
+      release.resolve();
+      await Promise.all([first, second]);
+      assert(await actor.waitUntilStable({ timeout: 5000 }));
+      assert.deepEqual(calls, cancel ? ["active-body"] : ["active-body", "waiting-body"]);
+      const runs = before.tables.cf_agents_task_runs;
+      if (legacy) {
+        assert.deepEqual(runs.map((r) => JSON.parse(r.input).requestId), ["active-id"]);
+        assert(before.tables.cf_agents_session_messages.some((m) => m.id === "u2"));
+        assert.doesNotMatch(JSON.stringify(before), /waiting-id|waiting-body/);
+        // Cancel changes what runs, but leaves exactly the same durable state.
+        assert.deepEqual(after, before);
+        assert.equal(nextAlarm, alarm);
+      } else {
+        const task = runs.find((r) => r.run_id === "waiting-id");
+        assert.equal(task.status, "pending");
+        const input = JSON.parse(task.input);
+        assert.equal(input.questionId, "u2");
+        assert.equal(input.body.label, "waiting-body");
+        if (cancel) {
+          const receipts = after.kv["cf:chat-recent-terminals"];
+          const receipt = receipts.find((r) => r.requestId === "waiting-id");
+          assert.equal(receipt.outcome, "aborted");
+          assert(receipt.messageIds.includes("u2"));
+        }
+      }
+    });
+  });
+}
+
 async function exercise(Think, Agent, label, facet, dump, Next = Future) {
   const chat = Next === AIChatAgent;
 
@@ -464,6 +564,7 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
   const read = () => open((c, s) => c.run(() => snapshot(s)));
   assert.deepEqual(await read(), before);
 
+  const chatInputs = [];
   const replies = [];
   const turns = [];
   const ambientParents = [];
@@ -512,18 +613,8 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
       };
     }
     async onChatMessage() {
-      const chunks = [
-        { type: "start" },
-        { type: "text-start", id: "t" },
-        { type: "text-delta", id: "t", delta: "recovered reply" },
-        { type: "text-end", id: "t" },
-        { type: "finish", finishReason: "stop" },
-      ];
-      return new Response(
-        chunks.map((chunk) => "data: " + JSON.stringify(chunk) + "\n\n").join("") +
-          "data: [DONE]\n\n",
-        { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } },
-      );
+      chatInputs.push(this.messages.map((message) => message.id));
+      return chatReply();
     }
     async onChatResponse(result) {
       replies.push([result.requestId, result.status, result.message.id]);
@@ -599,7 +690,27 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
   let note = "";
   if (chat) {
     const stream = shipped(dump, "cf_agents_streams")[0];
-    const id = JSON.parse(stream.metadata).messageId;
+    assert(dump.rowsAreComplete);
+    const { messageId: id, originMessageIds } = JSON.parse(stream.metadata);
+    assert.deepEqual(originMessageIds, ["u-open-long"]);
+    const snapshots = facet
+      ? before.tables.cf_agents_runs.map((r) => JSON.parse(r.snapshot))
+      : before.tables.cf_agents_task_runs.map((r) => before.kv["__cf_chat_turn_snapshot:" + r.run_id]);
+    assert.deepEqual(
+      snapshots.map(({ __cfAIChatFiberSnapshot: s }) => [s.requestId, s.originMessageIds]),
+      [["open-long", ["u-open-long"]]],
+    );
+    const { cf_agents_session_messages: transcript, ...other } = before.tables;
+    assert.doesNotMatch(JSON.stringify([other, before.kv]), /u-open-queued/);
+    const ids = transcript.toSorted((a, b) => a.seq - b.seq).map((m) => m.id);
+    assert.deepEqual(ids.slice(-2), ["u-open-long", "u-open-queued"]);
+    // A resumed handler can already act on both messages. Inferring a second
+    // operation from the transcript risks repeating a tool effect.
+    assert.deepEqual(chatInputs, [[...ids, id, "cf_continue_checkpoint"]]);
+    assert.deepEqual(
+      messages.map((m) => m.id),
+      [...ids, id],
+    );
     assert.deepEqual(replies, [["open-long", "completed", id]]);
     const receipts = again.kv["cf:chat-recent-terminals"];
     assert.deepEqual(
@@ -614,7 +725,7 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
         .parts.some((part) => part.text?.includes("recovered reply")),
     );
     assert.equal(runs.filter((row) => ["pending", "running"].includes(row.status)).length, 0);
-    note = "open-long answered, u-open-queued remains stored without a turn";
+    note = "open-long saw u-open-queued in context, no separate turn or receipt";
   } else {
     assert.deepEqual(started.degraded, []);
     assert.deepEqual(again.degraded, []);
@@ -785,6 +896,10 @@ function checkSteps(before, after, facet, chat) {
     });
   }
 }
+for (const Chat of [baseline.AIChatAgent, AIChatAgent])
+  for (const cancel of [false, true]) await checkChatQueue(Chat, cancel);
+console.log("CHECKED AI Chat cancellation leaves 0.12.3 storage unchanged, candidate records abort");
+
 const original = await sdk("032", fork(fork32));
 for (const facet of [false, true])
   await exercise(original.Think, original.Agent, "032", facet, undefined, baseline.Think);

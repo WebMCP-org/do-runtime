@@ -94,10 +94,11 @@ with the installed dependencies and uses disposable SQLite files.
   deliberately overrides it inside a test adapter with different synthetic
   values to check that application metadata still round-trips. Production
   code never trusts message metadata to select the parent.
-- **AI Chat 0.12 has an upgrade gap.** The active request finished, but the
+- **AI Chat 0.12.3 has an upgrade gap.** The active request finished, but the
   queued prompt remained in the transcript without a runnable turn. The
-  two `QUEUE GAP` lines make this visible even on a successful run. Drain
-  that queue before upgrading an AI Chat consumer. Avoid replaying a
+  two `QUEUE GAP` lines make this visible even on a successful run. [Drain
+  that queue](migrations.md#drain-in-memory-ai-chat-turns-before-an-upgrade)
+  before upgrading an affected AI Chat consumer. Avoid replaying a
   transcript automatically because side effects may have occurred.
   Rook uses Think's durable submissions.
 
