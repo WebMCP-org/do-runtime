@@ -356,6 +356,22 @@ export type RunAgentToolResult<Output = unknown> = {
   childStillRunning?: boolean;
 };
 
+/** Retained parent-owned metadata and the accepted result for one run. */
+export type AgentToolRunSnapshot<Output = unknown> = AgentToolRunInfo &
+  Omit<RunAgentToolResult<Output>, "runId" | "agentType" | "status">;
+
+/** Whether execution is active or has not yet been confirmed stopped. */
+export function agentToolRunMayExecute(
+  run: Pick<AgentToolRunSnapshot, "status" | "childStillRunning">
+): boolean {
+  return (
+    run.status === "starting" ||
+    run.status === "running" ||
+    ((run.status === "interrupted" || run.status === "aborted") &&
+      run.childStillRunning !== false)
+  );
+}
+
 export type ChatCapableAgentClass<T extends Agent = Agent> = SubAgentClass<T>;
 
 export type AgentToolRunInspection<Output = unknown> = {

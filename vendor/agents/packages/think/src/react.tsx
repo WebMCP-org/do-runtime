@@ -10,7 +10,8 @@ export {
   getToolInput,
   getToolOutput,
   getToolApproval,
-  getAgentMessages
+  getAgentMessages,
+  useAgentChatHistory
 } from "agents/chat/react";
 
 export type {

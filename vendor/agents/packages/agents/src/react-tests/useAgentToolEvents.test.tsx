@@ -9,7 +9,7 @@
  *      finished run.
  *
  * Dedupe is client-side and keyed by `(parentToolCallId, runId, sequence)` via a
- * `seenRef`, so it is exercised here with a fake `EventTarget` "agent" (the hook
+ * per-socket set, so it is exercised here with a fake `EventTarget` "agent" (the hook
  * only needs `addEventListener`/`removeEventListener`) — the same lightweight
  * pattern `@cloudflare/ai-chat` uses for `useAgentChat`. No Worker required.
  *
@@ -46,6 +46,7 @@ function createToolAgent(): {
   agent: ToolAgent;
   dispatch: (message: AgentToolEventMessage) => void;
   raw: (data: unknown) => void;
+  close: () => void;
 } {
   const target = new EventTarget();
   const agent = {
@@ -56,7 +57,12 @@ function createToolAgent(): {
     target.dispatchEvent(new MessageEvent("message", { data }));
   const dispatch = (message: AgentToolEventMessage) =>
     raw(JSON.stringify(message));
-  return { agent, dispatch, raw };
+  return {
+    agent,
+    dispatch,
+    raw,
+    close: () => target.dispatchEvent(new Event("close"))
+  };
 }
 
 function evt(
@@ -76,6 +82,7 @@ function evt(
 }
 
 type RenderedState = {
+  collection: ReturnType<typeof useAgentToolEvents>["collection"];
   runsById: Record<string, AgentToolRunState>;
   unboundRuns: AgentToolRunState[];
   runsByToolCallId: Record<string, AgentToolRunState[]>;
@@ -88,12 +95,17 @@ function Harness({
   agent: ToolAgent;
   onReset?: (reset: () => void) => void;
 }) {
-  const { runsById, unboundRuns, runsByToolCallId, resetLocalState } =
-    useAgentToolEvents({ agent });
+  const {
+    runsById,
+    unboundRuns,
+    runsByToolCallId,
+    resetLocalState,
+    collection
+  } = useAgentToolEvents({ agent });
   onReset?.(resetLocalState);
   return (
     <div data-testid="state">
-      {JSON.stringify({ runsById, unboundRuns, runsByToolCallId })}
+      {JSON.stringify({ runsById, unboundRuns, runsByToolCallId, collection })}
     </div>
   );
 }
@@ -118,6 +130,54 @@ function delta(text: string): string {
 }
 
 describe("useAgentToolEvents", () => {
+  it("keeps stale runs through a failed replay and clears them on an empty successful one", async () => {
+    const { agent, dispatch, raw, close } = createToolAgent();
+    const { container } = await render(<Harness agent={agent} />);
+    const read = () => readState(container);
+    const ready = (runIds: string[]) =>
+      raw(
+        JSON.stringify({
+          type: "agent-tool-collection",
+          status: "ready",
+          runIds
+        })
+      );
+    expect(read().collection.status).toBe("loading");
+    dispatch(
+      evt(0, { kind: "started", runId: "r1", agentType: "A", order: 0 })
+    );
+    ready(["r1"]);
+    await vi.waitFor(() =>
+      expect(read().collection).toEqual({ status: "ready", stale: false })
+    );
+    close();
+    await vi.waitFor(() =>
+      expect(read().collection).toEqual({ status: "loading", stale: true })
+    );
+    raw(
+      JSON.stringify({
+        type: "agent-tool-collection",
+        status: "error",
+        error: "offline"
+      })
+    );
+    await vi.waitFor(() =>
+      expect(read().collection).toEqual({
+        status: "error",
+        stale: true,
+        error: "offline"
+      })
+    );
+    expect(read().runsById.r1.status).toBe("running");
+    close();
+    ready([]);
+    await vi.waitFor(() =>
+      expect(read().collection).toEqual({ status: "ready", stale: false })
+    );
+    expect(read().runsById).toEqual({});
+    expect(read().unboundRuns).toEqual([]);
+  });
+
   it("drops a REPLAY frame whose (parent, run, sequence) was already seen LIVE", async () => {
     const { agent, dispatch } = createToolAgent();
     const { container } = await render(<Harness agent={agent} />);

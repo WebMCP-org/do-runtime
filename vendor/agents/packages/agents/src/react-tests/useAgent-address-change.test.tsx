@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render as _render, cleanup } from "vitest-browser-react";
 import { Suspense, useEffect, useRef, useState } from "react";
-import { useAgent } from "../react";
+import { getAgentConnectionKey, useAgent } from "../react";
 import { getTestWorkerHost } from "./test-config";
 
 // Socket traffic legitimately lands outside act() in these tests.
@@ -34,12 +34,9 @@ describe("useAgent when the name changes", () => {
       useEffect(() => {
         setName = setNameState;
       }, []);
-      const agent = useAgent({
-        agent: "TestCallableAgent",
-        host,
-        name,
-        protocol
-      });
+      const options = { agent: "TestCallableAgent", host, name, protocol };
+      const agent = useAgent(options);
+      expect(agent.connectionKey).toBe(getAgentConnectionKey(options));
       const latest = useRef(agent);
       latest.current = agent;
       // Runs in the commit where the new socket has not identified yet.

@@ -1,6 +1,14 @@
 import type { PartySocket } from "partysocket";
 import { usePartySocket } from "partysocket/react";
-import { useCallback, useRef, use, useMemo, useState, useEffect } from "react";
+import {
+  useCallback,
+  useRef,
+  use,
+  useMemo,
+  useState,
+  useEffect,
+  useSyncExternalStore
+} from "react";
 import type { MCPServersState, RPCRequest, RPCResponse } from "./";
 import type {
   AgentConnectionError,
@@ -46,6 +54,7 @@ import {
 } from "./utils";
 import { MessageType } from "./types";
 
+export { agentToolRunMayExecute } from "./agent-tool-types";
 export type { AgentTransport } from "./websockets/transport-protocol";
 import {
   agentToolEventDedupeKey,
@@ -360,6 +369,28 @@ type RequiredArgsAgentMethodCall<AgentT> = <
 type AgentMethodCall<AgentT> = OptionalArgsAgentMethodCall<AgentT> &
   RequiredArgsAgentMethodCall<AgentT>;
 
+/** Stable across credential refresh, distinct for each route and transport. */
+export function getAgentConnectionKey<State>(
+  options: UseAgentOptions<State>
+): string {
+  const destination = socketDestinationKey({
+    ...options,
+    host: options.host || defaultSocketHost(),
+    path: buildSubPath(options.sub ?? [], options.path) || undefined,
+    ...(options.basePath
+      ? { basePath: normalizeBasePath(options.basePath) }
+      : {
+          party: camelCaseToKebabCase(options.agent),
+          prefix:
+            typeof options.prefix === "string"
+              ? normalizePrefix(options.prefix)
+              : "agents",
+          room: options.name || "default"
+        })
+  });
+  return JSON.stringify([destination, options.transport ?? "cf-websocket"]);
+}
+
 type UntypedAgentMethodCall = <T = unknown>(
   method: string,
   args?: unknown[],
@@ -376,6 +407,7 @@ export function useAgent<State = unknown>(
   name: string;
   /** Full root-first address chain, including leaf. Single entry when `sub` isn't set. */
   path: ReadonlyArray<{ agent: string; name: string }>;
+  connectionKey: string;
   identified: boolean;
   ready: Promise<void>;
   state: State | undefined;
@@ -396,6 +428,7 @@ export function useAgent<
   agent: string;
   name: string;
   path: ReadonlyArray<{ agent: string; name: string }>;
+  connectionKey: string;
   identified: boolean;
   ready: Promise<void>;
   state: State | undefined;
@@ -412,6 +445,7 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   agent: string;
   name: string;
   path: ReadonlyArray<{ agent: string; name: string }>;
+  connectionKey: string;
   identified: boolean;
   ready: Promise<void>;
   state: State | undefined;
@@ -1106,6 +1140,7 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   }) as PartySocket & {
     agent: string;
     name: string;
+    connectionKey: string;
     identified: boolean;
     ready: Promise<void>;
     state: State | undefined;
@@ -1117,6 +1152,9 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   };
   // Update the live-socket ref before anything below can use it.
   socketRef.current = agent;
+  // A child that subscribes after identification (or history hydration)
+  // still needs the replay sent at connect.
+  useEffect(() => toolStore(agent).listen(), [agent]);
 
   // `usePartySocket` swaps in a socket for new options in an effect, so for
   // at least one render after the destination changes (and for as long as
@@ -1324,6 +1362,7 @@ export function useAgent<State>(options: UseAgentOptions<unknown>): Omit<
   (
     agent as unknown as { path: ReadonlyArray<{ agent: string; name: string }> }
   ).path = fullPath;
+  agent.connectionKey = JSON.stringify([destination, transport]);
   agent.identified = identityIsCurrent && identity.identified;
   agent.ready = readyFor(destination).promise;
   agent.state = agentState;
@@ -1368,6 +1407,114 @@ type AgentToolEventAgent = Pick<
   "addEventListener" | "removeEventListener"
 >;
 
+type ToolCollection = {
+  status: "loading" | "ready" | "error";
+  stale: boolean;
+  error?: string;
+};
+
+function createToolStore(agent: AgentToolEventAgent) {
+  const subscribers = new Set<() => void>();
+  const seen = new Set<string>();
+  let state = createAgentToolEventState();
+  let snapshot = {
+    ...state,
+    collection: { status: "loading", stale: false } as ToolCollection
+  };
+  function publish(collection = snapshot.collection, visible = state) {
+    snapshot = { ...visible, collection };
+    for (const subscriber of subscribers) subscriber();
+  }
+
+  function onMessage(event: MessageEvent) {
+    if (typeof event.data !== "string" || !event.data.includes('"agent-tool-'))
+      return;
+    let message:
+      | AgentToolEventMessage
+      | {
+          type: "agent-tool-collection";
+          status: "ready" | "error";
+          error?: string;
+        };
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (message?.type === "agent-tool-collection") {
+      if (message.status === "ready")
+        publish({ status: "ready", stale: false });
+      if (message.status === "error") {
+        publish(
+          { status: "error", stale: true, error: message.error },
+          snapshot
+        );
+      }
+      return;
+    }
+    if (message?.type !== "agent-tool-event") return;
+    const key = agentToolEventDedupeKey(message);
+    if (seen.has(key)) return;
+    seen.add(key);
+    state = applyAgentToolEvent(state, message);
+    if (!snapshot.collection.stale) publish();
+  }
+
+  function onClose() {
+    // Retain the last successful view until a fresh replay can replace it,
+    // including a legitimately empty collection after the runs were cleared.
+    seen.clear();
+    state = createAgentToolEventState();
+    publish({ status: "loading", stale: true }, snapshot);
+  }
+
+  let listeners = 0;
+  function listen() {
+    if (++listeners === 1) {
+      agent.addEventListener("message", onMessage);
+      agent.addEventListener("close", onClose);
+    }
+    return () => {
+      if (--listeners === 0) {
+        agent.removeEventListener("message", onMessage);
+        agent.removeEventListener("close", onClose);
+      }
+    };
+  }
+
+  return {
+    listen,
+    subscribe(callback: () => void) {
+      const stop = listen();
+      subscribers.add(callback);
+      return () => {
+        subscribers.delete(callback);
+        stop();
+      };
+    },
+    getSnapshot: () => snapshot,
+    resetLocalState() {
+      seen.clear();
+      state = createAgentToolEventState();
+      publish();
+    }
+  };
+}
+
+const toolStores = new WeakMap<
+  AgentToolEventAgent,
+  ReturnType<typeof createToolStore>
+>();
+
+function toolStore(agent: AgentToolEventAgent) {
+  let store = toolStores.get(agent);
+  if (!store) {
+    store = createToolStore(agent);
+    toolStores.set(agent, store);
+  }
+  return store;
+}
+
 export function useAgentToolEvents<
   Part extends AgentToolRunPart = AgentToolRunPart
 >(options: {
@@ -1378,37 +1525,14 @@ export function useAgentToolEvents<
   unboundRuns: AgentToolRunState<Part>[];
   getRunsForToolCall(toolCallId: string): AgentToolRunState<Part>[];
   resetLocalState(): void;
+  collection: ToolCollection;
 } {
-  const { agent } = options;
-  const [state, setState] = useState<AgentToolEventState<Part>>(() =>
-    createAgentToolEventState<Part>()
-  );
-  const seenRef = useRef(new Set<string>());
-
-  useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      if (typeof event.data !== "string") return;
-      let message: AgentToolEventMessage;
-      try {
-        message = JSON.parse(event.data) as AgentToolEventMessage;
-      } catch {
-        return;
-      }
-      if (message.type !== "agent-tool-event") return;
-      const key = agentToolEventDedupeKey(message);
-      if (seenRef.current.has(key)) return;
-      seenRef.current.add(key);
-      setState((prev) => applyAgentToolEvent<Part>(prev, message));
-    };
-
-    agent.addEventListener("message", onMessage);
-    return () => agent.removeEventListener("message", onMessage);
-  }, [agent]);
-
-  const resetLocalState = useCallback(() => {
-    seenRef.current.clear();
-    setState(createAgentToolEventState<Part>());
-  }, []);
+  const store = toolStore(options.agent);
+  const state = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot
+  ) as AgentToolEventState<Part> & { collection: ToolCollection };
 
   const getRunsForToolCall = useCallback(
     (toolCallId: string) => state.runsByToolCallId[toolCallId] ?? [],
@@ -1418,6 +1542,6 @@ export function useAgentToolEvents<
   return {
     ...state,
     getRunsForToolCall,
-    resetLocalState
+    resetLocalState: store.resetLocalState
   };
 }

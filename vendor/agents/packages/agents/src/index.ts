@@ -230,6 +230,7 @@ export type {
 } from "./schedules/types";
 import { State } from "./state";
 export {
+  agentToolRunMayExecute,
   AGENT_TOOL_PROGRESS_PART,
   AGENT_TOOL_MILESTONE_PART
 } from "./agent-tool-types";
@@ -264,6 +265,7 @@ export type {
   AgentToolRunInfo,
   AgentToolRunInspection,
   AgentToolRunPart,
+  AgentToolRunSnapshot,
   AgentToolRunState,
   AgentToolRunStatus,
   AgentToolStoredChunk,
@@ -3570,6 +3572,15 @@ export class Agent<
   hasAgentToolRun(agentType: string, runId: string): boolean;
   hasAgentToolRun(classOrName: SubAgentClass | string, runId: string): boolean {
     return this._agentTools.hasAgentToolRun(classOrName, runId);
+  }
+
+  /** Retained parent records, without opening a child or replaying its stream. */
+  listAgentToolRuns() {
+    return this._agentTools.listAgentToolRuns();
+  }
+
+  inspectAgentTool(runId: string) {
+    return this._agentTools.inspectAgentTool(runId);
   }
 
   async clearAgentToolRuns(options?: {

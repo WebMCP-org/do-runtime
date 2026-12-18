@@ -296,6 +296,103 @@ export async function getAgentMessages<M extends UIMessage = UIMessage>(
   }
 }
 
+// When history loads over RPC, a native transcript or clear can arrive
+// before the chat subscribes. Hand the latest one to that exact hydration.
+// The normal resume probe handles streams, so no chunk log is retained.
+const hydrationReplay = new WeakMap<UIMessage[], MessageEvent>();
+
+/**
+ * Load one transcript per mounted native destination before creating a chat.
+ * Credential refresh and reconnect retain history; a new connectionKey retires
+ * the old request. Rejections remain observable to the caller's error boundary.
+ */
+export function useAgentChatHistory<
+  AgentT extends Pick<
+    AgentConnection,
+    "addEventListener" | "removeEventListener"
+  > & {
+    identified: boolean;
+    connectionKey: string;
+    connectionError: Error | null;
+    getHttpUrl(): string;
+  },
+  MessageT extends UIMessage = UIMessage
+>(
+  agent: AgentT,
+  loader?: (agent: AgentT) => Promise<MessageT[]>
+): MessageT[] | undefined {
+  const key = agent.connectionKey;
+  const selectedDestination = useRef({ key });
+  if (selectedDestination.current.key !== key)
+    selectedDestination.current = { key };
+  const destination = selectedDestination.current;
+  const [result, setResult] = useState<{
+    destination: { key: string };
+    messages?: MessageT[];
+    error?: unknown;
+  }>();
+  const request = useRef<{
+    destination: { key: string };
+    promise: Promise<MessageT[]>;
+  } | null>(null);
+  const current = useRef({ agent, loader });
+  current.current = { agent, loader };
+  useEffect(() => {
+    if (!agent.identified) return;
+    let retired = false;
+    const selected = current.current;
+    const load = async () => {
+      if (selected.loader) return selected.loader(selected.agent);
+      const url = new URL(selected.agent.getHttpUrl());
+      url.pathname += "/get-messages";
+      return getAgentMessages<MessageT>({ url: url.toString() });
+    };
+    if (request.current?.destination !== destination) {
+      let latest: MessageEvent | undefined;
+      const remember = (event: MessageEvent) => {
+        if (typeof event.data !== "string") return;
+        try {
+          const type = JSON.parse(event.data)?.type;
+          if (
+            type === MessageType.CF_AGENT_CHAT_MESSAGES ||
+            type === MessageType.CF_AGENT_CHAT_CLEAR
+          )
+            latest = event;
+        } catch {
+          // Other protocols share the socket.
+        }
+      };
+      selected.agent.addEventListener("message", remember);
+      const promise = load()
+        .then((messages) => {
+          if (latest) hydrationReplay.set(messages, latest);
+          return messages;
+        })
+        .finally(() => selected.agent.removeEventListener("message", remember));
+      request.current = { destination, promise };
+    }
+    const pending = request.current;
+    void pending.promise.then(
+      (messages) => {
+        if (!retired) setResult({ destination, messages });
+      },
+      (error: unknown) => {
+        if (request.current === pending) request.current = null;
+        if (!retired && current.current.agent.identified)
+          setResult({ destination, error });
+      }
+    );
+    return () => {
+      retired = true;
+    };
+  }, [destination, agent.identified]);
+  const active = result?.destination === destination ? result : undefined;
+  if (active?.messages !== undefined) return active.messages;
+  if (agent.identified && active && "error" in active) throw active.error;
+  if (agent.connectionError) throw agent.connectionError;
+  return undefined;
+}
+
 // ── END Standalone fetch ───────────────────────────────────────────
 
 type GetInitialMessagesOptions = {
@@ -737,6 +834,8 @@ export function useAgentChat<
   options: UseAgentChatOptions<State, ChatMessage>
 ): Omit<ReturnType<typeof useChat<ChatMessage>>, "addToolOutput"> & {
   clearHistory: () => void;
+  /** A server transcript or message update was applied to this destination. */
+  hasReceivedMessages: boolean;
   /**
    * Provide output for a tool call. Use this for tools that require user interaction
    * or client-side execution.
@@ -912,6 +1011,11 @@ export function useAgentChat<
   const agentUrl = address.urlString ? new URL(address.urlString) : null;
   const agentUrlString = address.urlString;
   const agentAddressKey = address.addressKey;
+  const destination = useMemo(
+    () => ({ key: agentAddressKey }),
+    [agentAddressKey]
+  );
+  const [receivedAt, setReceivedAt] = useState<typeof destination | null>(null);
 
   // Cache key for the request-dedup `requestCache` and the late-seed
   // effect. It uses the full root-first agent address when `useAgent`
@@ -1068,6 +1172,8 @@ export function useAgentChat<
         },
         initialMessagesCacheKey
       );
+  const hydratedMessages = useRef(optionsInitialMessages);
+  hydratedMessages.current = optionsInitialMessages;
   const initialMessages = initialMessagesPromise
     ? use(initialMessagesPromise)
     : (optionsInitialMessages ?? []);
@@ -2403,6 +2509,7 @@ export function useAgentChat<
           break;
 
         case MessageType.CF_AGENT_CHAT_MESSAGES: {
+          setReceivedAt(destination);
           for (const message of data.messages) {
             serverMessagesRef.current.add(message);
           }
@@ -2492,6 +2599,7 @@ export function useAgentChat<
         }
 
         case MessageType.CF_AGENT_MESSAGE_UPDATED:
+          setReceivedAt(destination);
           // Server updated a message (e.g., applied tool result)
           // Update the specific message in local state
           setMessages((prevMessages: ChatMessage[]) => {
@@ -3189,6 +3297,12 @@ export function useAgentChat<
     agent.addEventListener("message", onAgentMessage);
     agent.addEventListener("close", onAgentClose);
     agent.addEventListener("open", onAgentOpen);
+    const hydrated = hydratedMessages.current;
+    const replay = hydrated && hydrationReplay.get(hydrated);
+    if (replay && hydrated) {
+      hydrationReplay.delete(hydrated);
+      onAgentMessage(replay);
+    }
 
     return () => {
       disposed = true;
@@ -3215,6 +3329,7 @@ export function useAgentChat<
     };
   }, [
     agent,
+    destination,
     setMessages,
     resume,
     customTransport,
@@ -3640,6 +3755,7 @@ export function useAgentChat<
     clearError: clearErrorAndKept,
     resumeStream,
     messages: displayedMessages,
+    hasReceivedMessages: receivedAt === destination,
     isServerStreaming: effectiveIsServerStreaming,
     isStreaming,
     /**

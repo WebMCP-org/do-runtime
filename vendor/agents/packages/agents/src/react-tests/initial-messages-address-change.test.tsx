@@ -2,7 +2,11 @@ import { Suspense, act, useEffect, useState } from "react";
 import type { UIMessage } from "ai";
 import { cleanup, render } from "vitest-browser-react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useAgentChat } from "../chat/react";
+import {
+  useAgentChat,
+  useAgentChatHistory,
+  type UseAgentChatOptions
+} from "../chat/react";
 import { useAgent } from "../react";
 import { getTestWorkerHost } from "./test-config";
 
@@ -247,4 +251,96 @@ describe("useAgentChat when the agent address changes", () => {
 
     expect(getInitialMessages).not.toHaveBeenCalled();
   });
+});
+
+it("keeps native history across redial and ignores a retired address's late response", async () => {
+  let resolveFirst!: (messages: UIMessage[]) => void;
+  const first = new Promise<UIMessage[]>((resolve) => {
+    resolveFirst = resolve;
+  });
+  const reply = (id: string): UIMessage => ({ id, role: "user", parts: [] });
+  const loader = vi.fn(({ connectionKey }: { connectionKey: string }) =>
+    connectionKey === "a" ? first : Promise.resolve([reply(connectionKey)])
+  );
+  function History({
+    name,
+    online = true
+  }: {
+    name: string;
+    online?: boolean;
+  }) {
+    const messages = useAgentChatHistory(
+      {
+        connectionKey: name,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        identified: online,
+        connectionError: null,
+        getHttpUrl: () => ""
+      },
+      loader
+    );
+    return <div>{messages?.[0]?.id ?? "loading"}</div>;
+  }
+
+  const screen = await render(<History name="a" />);
+  expect(screen.container.textContent).toBe("loading");
+  await screen.rerender(<History name="b" />);
+  await vi.waitFor(() => expect(screen.container.textContent).toBe("b"));
+  await screen.rerender(<History name="b" online={false} />);
+  expect(screen.container.textContent).toBe("b");
+  await screen.rerender(<History name="b" />);
+  await act(async () => resolveFirst([reply("a")]));
+  expect(screen.container.textContent).toBe("b");
+  expect(loader).toHaveBeenCalledTimes(2);
+});
+
+it("adopts a server transcript delivered while the initial RPC is in flight", async () => {
+  const { host, protocol } = getTestWorkerHost();
+  function Chat({
+    agent,
+    messages
+  }: {
+    agent: UseAgentChatOptions["agent"];
+    messages: UIMessage[];
+  }) {
+    const chat = useAgentChat({
+      agent,
+      messages,
+      getInitialMessages: null,
+      resume: false
+    });
+    return (
+      <div>{chat.hasReceivedMessages ? chat.messages[0]?.id : "waiting"}</div>
+    );
+  }
+
+  function Surface() {
+    const agent = useAgent({
+      agent: "TestStateAgent",
+      name: "history-load",
+      host,
+      protocol
+    });
+    const messages = useAgentChatHistory(
+      agent,
+      async (socket): Promise<UIMessage[]> => {
+        socket.dispatchEvent(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "cf_agent_chat_messages",
+              messages: [{ id: "delivered", role: "user", parts: [] }]
+            })
+          })
+        );
+        return [];
+      }
+    );
+    return messages && <Chat agent={agent} messages={messages} />;
+  }
+
+  const screen = await render(<Surface />);
+  await vi.waitFor(() =>
+    expect(screen.container.textContent).toBe("delivered")
+  );
 });

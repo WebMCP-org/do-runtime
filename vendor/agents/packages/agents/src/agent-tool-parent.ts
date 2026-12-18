@@ -33,6 +33,7 @@ import type {
   AgentToolProgressSnapshot,
   AgentToolRunInfo,
   AgentToolRunInspection,
+  AgentToolRunSnapshot,
   AgentToolRunStatus,
   AgentToolStoredChunk,
   ChatCapableAgentClass,
@@ -2184,6 +2185,36 @@ export class AgentToolParent {
   }
 
   /** Every run this agent keeps, awaited and detached, oldest first. */
+  listAgentToolRuns(): AgentToolRunSnapshot[] {
+    return this._listAgentToolRuns().map((row) => this._snapshot(row));
+  }
+
+  inspectAgentTool(runId: string): AgentToolRunSnapshot | null {
+    const row = this._readAgentToolRun(runId);
+    return row && this._snapshot(row);
+  }
+
+  private _snapshot(row: AgentToolRunStorageRow): AgentToolRunSnapshot {
+    return {
+      ...this._resultFromAgentToolRow(row),
+      status: row.status,
+      displayOrder: row.display_order,
+      startedAt: row.started_at,
+      ...(row.completed_at !== null && { completedAt: row.completed_at }),
+      ...(row.parent_tool_call_id !== null && {
+        parentToolCallId: row.parent_tool_call_id
+      }),
+      ...(row.input_preview !== null && {
+        inputPreview: this._parseAgentToolJson(row.input_preview)
+      }),
+      ...(row.display_metadata !== null && {
+        display: this._parseAgentToolJson(
+          row.display_metadata
+        ) as AgentToolDisplayMetadata
+      })
+    };
+  }
+
   private _listAgentToolRuns(): AgentToolRunStorageRow[] {
     // One read for both definitions (a connect's replay, a clear).
     return this.host.tasks
@@ -3711,7 +3742,19 @@ export class AgentToolParent {
    * older run's child is asked.
    */
   async _replayAgentToolRuns(connection: Connection): Promise<void> {
-    const rows = this._listAgentToolRuns();
+    let rows: AgentToolRunStorageRow[];
+    try {
+      rows = this._listAgentToolRuns();
+    } catch (error) {
+      connection.send(
+        JSON.stringify({
+          type: "agent-tool-collection",
+          status: "error",
+          error: "Could not load delegated runs."
+        })
+      );
+      throw error;
+    }
     const stored = new Map<
       string,
       { adapter: AgentToolChildAdapter; chunks: AgentToolStoredChunk[] }
@@ -3809,6 +3852,15 @@ export class AgentToolParent {
         );
       }
     }
+    // An empty replay and a replay still in flight look identical to a
+    // subscriber. Signal enumeration separately from the upstream run events.
+    connection.send(
+      JSON.stringify({
+        type: "agent-tool-collection",
+        status: "ready",
+        runIds: rows.map((row) => row.run_id)
+      })
+    );
   }
 
   /**

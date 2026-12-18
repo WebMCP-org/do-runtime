@@ -79,6 +79,12 @@ type ThinkAgentToolTestStub = {
 };
 
 type ThinkAgentToolParentStub = DurableObjectStub & {
+  listAgentToolRuns(): Promise<
+    ReturnType<ThinkAgentToolParent["listAgentToolRuns"]>
+  >;
+  inspectAgentTool(
+    id: string
+  ): Promise<ReturnType<ThinkAgentToolParent["inspectAgentTool"]>>;
   runThinkChildThroughStallForTest(): Promise<{
     status: string;
     summary?: string;
@@ -959,8 +965,16 @@ describe("Think agent tools", () => {
     const parent = await freshParent();
     const runId = crypto.randomUUID();
 
+    expect(await parent.inspectAgentTool(runId)).toBeNull();
     const result = await parent.runThinkChild("parent Think probe", runId);
 
+    const retained = await parent.inspectAgentTool(runId);
+    expect(retained).toMatchObject({
+      ...result,
+      parentToolCallId: "think-tool-call",
+      inputPreview: "parent Think probe"
+    });
+    expect(await parent.listAgentToolRuns()).toEqual([retained]);
     expect(result).toMatchObject({
       runId,
       agentType: "ThinkTestAgent",
