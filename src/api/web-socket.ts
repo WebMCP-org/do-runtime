@@ -114,7 +114,6 @@ type SocketEvent = (typeof SOCKET_EVENTS)[number];
 
 type PairState = {
   used: boolean;
-  hibernationAccepted: boolean;
   /** One half went out in a Response, so the other half's peer is the network. */
   coupled?: true;
   /** Both halves, so coupling one can settle what the other already wrote. */
@@ -278,7 +277,9 @@ function deserializeAttachmentMethod(this: unknown): unknown {
 }
 
 function cloneMessageData(data: unknown): string | ArrayBuffer | Blob {
-  if (typeof data === "string" || data instanceof Blob) return data;
+  if (typeof data === "string") return data;
+  // The wire carries the Blob's bytes, independent of shadowed size or read methods.
+  if (data instanceof Blob) return Blob.prototype.slice.call(data);
   if (data instanceof ArrayBuffer) return data.slice(0);
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer;
@@ -450,6 +451,7 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   }
 
   get bufferedAmount(): number {
+    if (this.#released) return 0;
     return this.#queuedBytes + (this.#socket.bufferedAmount ?? 0);
   }
 
@@ -481,7 +483,9 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     const message = cloneMessageData(data);
     const bytes = payloadBytes(message);
     this.#queuedBytes += bytes;
-    if (this.#peerClose || this.#readyState === AcceptedWebSocket.CLOSED) return;
+    // A hibernation handler can write back on a pair until it replies with close.
+    if (this.#readyState === AcceptedWebSocket.CLOSED) return;
+    if (this.#peerClose && this.#pairState === undefined) return;
     this.#markPairUsed();
     this.#enqueue(() => {
       if (this.#socket instanceof MemoryWebSocketEndpoint) this.#socket.send(message, bytes);
@@ -546,16 +550,11 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     if (this.#delivery.mode !== "pending") {
       throw new Error(HIBERNATION_ALREADY_ACCEPTED_MESSAGE);
     }
-    if (
-      this.#ctx === undefined ||
-      (this.#pairState?.used === true && !this.#pairState.hibernationAccepted)
-    ) {
+    // ← DurableObjectState::acceptWebSocket requires the peer to be awaiting coupling.
+    if (this.#ctx === undefined || this.#pairState?.used) {
       throw new Error(HIBERNATION_PAIR_USED_MESSAGE);
     }
-    if (this.#pairState !== undefined) {
-      this.#pairState.used = true;
-      this.#pairState.hibernationAccepted = true;
-    }
+    this.#markPairUsed();
     this.#activateHibernation(registry, this.#ctx);
   }
 
@@ -626,10 +625,6 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     const pending = this.#pending;
     this.#pending = [];
     for (const item of pending) {
-      // ← the `accept()` read loop answers a close it finds queued, as it would
-      // one that arrives later; raw workerd fires `webSocketClose` on the other
-      // half after a late `accept()` with no echo from the handler.
-      if (item.type === "close") this.#answerPeerClose(item.event as CloseEvent);
       this.#deliverClassic(item.type, item.event, delivery.criticalSection);
     }
   }
@@ -701,34 +696,28 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   }
 
   #receive(type: SocketEvent, event: Event): void {
-    if (type === "close") {
-      this.#receiveClose(event as CloseEvent);
-      return;
-    }
     const delivery = this.#delivery;
     if (delivery.mode === "pending") this.#pending.push({ type, event });
     else if (delivery.mode === "classic") {
       this.#deliverClassic(type, event, delivery.criticalSection);
     } else {
-      if (type === "message" && this.#socket instanceof MemoryWebSocketEndpoint)
-        this.#socket.consumed(event as MessageEvent);
+      this.#beginDelivery(type, event);
       delivery.registry.receive(this, type, event);
     }
   }
 
-  #receiveClose(event: CloseEvent): void {
+  #beginDelivery(type: SocketEvent, event: Event): void {
+    if (type === "message" && this.#socket instanceof MemoryWebSocketEndpoint) {
+      this.#socket.consumed(event as MessageEvent);
+    }
+    if (type !== "close") return;
     if (this.#ownClose) {
       this.#readyState = AcceptedWebSocket.CLOSED;
     } else {
       this.#peerClose = true;
       this.#readyState = AcceptedWebSocket.CLOSING;
-      if (this.#delivery.mode === "classic") this.#answerPeerClose(event);
+      if (this.#delivery.mode === "classic") this.#answerPeerClose(event as CloseEvent);
     }
-    const delivery = this.#delivery;
-    if (delivery.mode === "pending") this.#pending.push({ type: "close", event });
-    else if (delivery.mode === "classic") {
-      this.#deliverClassic("close", event, delivery.criticalSection);
-    } else delivery.registry.receive(this, "close", event);
   }
 
   #deliverClassic(
@@ -737,8 +726,9 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     criticalSection: CriticalSection | undefined,
   ): void {
     const deliver = (): void => {
-      if (type === "message" && this.#socket instanceof MemoryWebSocketEndpoint)
-        this.#socket.consumed(event as MessageEvent);
+      // The read loop advances under the input gate. Earlier message handlers
+      // can still send replies even if the raw close frame is already queued.
+      this.#beginDelivery(type, event);
       this.dispatchEvent(cloneEventFor(type, event, this.#binaryType));
     };
     const ctx = this.#ctx;
@@ -1067,7 +1057,7 @@ export class HibernatableWebSocketRegistry {
   }
 
   #createPair(): RuntimeWebSocketPair {
-    const pairState: PairState = { used: false, hibernationAccepted: false };
+    const pairState: PairState = { used: false };
     const left = new MemoryWebSocketEndpoint();
     const right = new MemoryWebSocketEndpoint();
     left.peer = right;

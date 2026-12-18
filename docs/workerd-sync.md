@@ -100,6 +100,13 @@ records verification and the separate SDK review.
   The mixed-frame probe queues 29 bytes. Local tests also hold the output gate
   and delay peer acceptance. After handoff to an external transport the runtime
   can only report additional buffering if that transport exposes it.
+  A shadowed Blob size cannot change accounting, and a transferred
+  endpoint no longer reports the host's outstanding writes.
+- The classic read loop advances close under the input gate. A message
+  ahead of the close can still send a reply. A hibernatable pair may
+  also send a final frame in `webSocketClose` before answering close.
+  `acceptWebSocket` requires an unused peer, so both halves cannot
+  enter hibernation.
 
 ### Tracing
 

@@ -68,6 +68,11 @@ describe("acceptWebSocket and getWebSockets", () => {
 
   it("A1-A4 refuses cross-accepts, enforces pair use, and permits the client half", async () => {
     const actor = await host.spawn("ws-accept");
+    const usedPair = {
+      name: "Error",
+      message:
+        "Cannot call `acceptWebSocket()` on this WebSocket because its pair has already been accepted or used in a Response.",
+    };
     expect(await actor.call("acceptanceSemantics")).toEqual({
       doubleHibernation: {
         name: "Error",
@@ -82,11 +87,8 @@ describe("acceptWebSocket and getWebSockets", () => {
         message: "Can't accept() WebSocket after enabling hibernation.",
       },
       clientHalfAccepted: ["client-half"],
-      usedPair: {
-        name: "Error",
-        message:
-          "Cannot call `acceptWebSocket()` on this WebSocket because its pair has already been accepted or used in a Response.",
-      },
+      bothHibernatable: usedPair,
+      usedPair,
     });
 
     expect(await actor.call("acceptAfterAwait")).toEqual(["after-await"]);
@@ -252,6 +254,18 @@ describe("handler dispatch and close state", () => {
     ]);
   });
 
+  it("a classic peer can reply until the read loop reaches close", async () => {
+    const actor = await host.spawn("ws-before-close");
+    expect(await actor.call("replyBeforeSocketClose")).toEqual({
+      events: [
+        ["message", 1, null],
+        ["close", 3, "TypeError"],
+      ],
+      replies: ["reply"],
+      drained: 0,
+    });
+  });
+
   it("D5/B4 reports peer close while listed, tolerates reciprocity, then evicts", async () => {
     const actor = await host.spawn("ws-peer-close");
     await actor.call("openSelfSocket", "socket", ["socket"]);
@@ -269,6 +283,8 @@ describe("handler dispatch and close state", () => {
       sendAfterPeerClose: null,
       reciprocalClose: null,
     });
+    // The sender is still reading. webSocketClose may send a final frame before replying.
+    expect(result.clients.socket).toEqual(["after-peer-close"]);
     // The close the handler sent completes after the close event was dispatched,
     // which releases the socket (`web-socket.c++:1216-1229`).
     expect(result.afterTurn).toEqual([

@@ -587,6 +587,20 @@ describe("hibernatable close settlement", () => {
     expect(observe(() => registry, socket)).toEqual({ tags: ["t"], listed: false });
   });
 
+  test("a released pair half cannot observe bytes the host queued after handoff", async () => {
+    const { ctx } = newFixture();
+    const { registry } = recordingRegistry(ctx);
+    const { 0: client, 1: server } = new registry.WebSocketPair();
+    const host = (client as AcceptedWebSocket).coupleToHost();
+    host.accept();
+    host.send("abc");
+    expect(host.bufferedAmount).toBe(3);
+    expect(client.bufferedAmount).toBe(0);
+    await ctx.run(() => server.accept());
+    await quiesce();
+    expect(host.bufferedAmount).toBe(0);
+  });
+
   test("a pair coupled to the host closes like a network transport: own close then echo keeps the tags", async () => {
     const { ctx } = newFixture();
     const { registry, seen } = recordingRegistry(ctx);

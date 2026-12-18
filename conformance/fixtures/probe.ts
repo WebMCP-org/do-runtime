@@ -1508,6 +1508,8 @@ export class Probe extends DurableObject<ProbeEnv> {
     const bytes = new Uint8Array([99, 1, 2, 3, 99]);
     // Separate parts force a real asynchronous read in Node, even for ten bytes.
     const slice = new Blob([..."_0123456789_"]).slice(1, -1);
+    // The byte count comes from the Blob payload, even with an own size property.
+    Object.defineProperty(slice, "size", { value: 0 });
     for (const data of [
       "é🪶",
       bytes.subarray(1, 4),
@@ -1546,6 +1548,30 @@ export class Probe extends DurableObject<ProbeEnv> {
     return { amounts, afterClose, waiting, drained: sender.bufferedAmount, delivered };
   }
 
+  /** A queued close advances the classic read loop only after the preceding message. */
+  async replyBeforeSocketClose() {
+    const [sender, peer] = socketPair();
+    sender.accept();
+    peer.accept();
+    const events: unknown[] = [];
+    const replies: unknown[] = [];
+    const echoed = Promise.withResolvers<void>();
+    peer.addEventListener("message", () => {
+      events.push(["message", peer.readyState, captureError(() => peer.send("reply"))]);
+    });
+    peer.addEventListener("close", () => {
+      events.push(["close", peer.readyState, captureError(() => peer.send("late"))?.name ?? null]);
+    });
+    sender.addEventListener("message", (event) => {
+      replies.push(event.data);
+    });
+    sender.addEventListener("close", () => echoed.resolve());
+    sender.send("first");
+    sender.close(4001, "done");
+    await echoed.promise;
+    return { events, replies, drained: peer.bufferedAmount };
+  }
+
   acceptanceSemantics(): Record<string, unknown> {
     const [, twice] = socketPair();
     this.ctx.acceptWebSocket(twice);
@@ -1563,6 +1589,10 @@ export class Probe extends DurableObject<ProbeEnv> {
     this.ctx.acceptWebSocket(client, ["client-half"]);
     server.accept();
 
+    const [left, right] = socketPair();
+    this.ctx.acceptWebSocket(left);
+    const bothHibernatable = captureError(() => this.ctx.acceptWebSocket(right));
+
     const [usedPeer, usedServer] = socketPair();
     usedPeer.accept();
     const usedPair = captureError(() => this.ctx.acceptWebSocket(usedServer));
@@ -1572,6 +1602,7 @@ export class Probe extends DurableObject<ProbeEnv> {
       classicThenHibernation,
       hibernationThenClassic,
       clientHalfAccepted: this.ctx.getTags(client),
+      bothHibernatable,
       usedPair,
     };
   }
