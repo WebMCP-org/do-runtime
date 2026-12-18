@@ -138,6 +138,26 @@ describe("acceptWebSocket and getWebSockets", () => {
     });
   });
 
+  it("counts classic sockets independently and returns both slots after close", async () => {
+    const actor = await host.spawn("ws-classic-capacity");
+    const full = {
+      name: "Error",
+      message: "only 32768 non-hibernatable websockets can be open on a single Durable Object instance",
+    };
+    expect(await actor.call("classicSocketCapacity")).toEqual({
+      full,
+      repeated: null,
+      independent: null,
+      recovered: null,
+      fullAgain: full,
+    });
+  }, 60_000);
+
+  it("a repeated accept preserves allowHalfOpen and permits a final reply", async () => {
+    const actor = await host.spawn("ws-half-open");
+    expect(await actor.call("halfOpenSocket")).toEqual([2, "last", 4002]);
+  });
+
   it("I enforces the per-instance 32768 socket cap", async () => {
     const actor = await host.spawn("ws-capacity");
     expect(await actor.call("socketCapacity")).toEqual({

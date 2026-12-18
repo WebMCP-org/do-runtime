@@ -262,6 +262,22 @@ describe("outgoing messages", () => {
     expect(ctx.waitUntilStatus()).toBeUndefined();
   });
 
+  test("a failing host close cannot leave another socket open on abort", async () => {
+    const { ctx, socket } = newFixture();
+    const failure = new Error("transport failed to close");
+    const broken = new FakeSocket();
+    broken.close = () => {
+      throw failure;
+    };
+    acceptWebSocket(ctx, broken);
+    const other = acceptWebSocket(ctx, socket);
+    ctx.abort(new Error("actor stopped"));
+    await quiesce();
+    expect(other.readyState).toBe(AcceptedWebSocket.CLOSED);
+    expect(socket.closed).toEqual([undefined]);
+    expect(ctx.waitUntilStatus()).toBe(failure);
+  });
+
   test("an aborted actor's pair half drops the connection the host holds", async () => {
     const { ctx } = newFixture();
     const registry = new HibernatableWebSocketRegistry(ctx, {
@@ -482,9 +498,8 @@ describe("outgoing messages", () => {
 
 describe("accept", () => {
   test("accepting the same socket twice refuses by name", async () => {
-    // ← the `JSG_REQUIRE(!native.state.is<Accepted>(), …)` at the head of `accept()`. Two
-    // read loops on one socket would deliver its frames under two gates, and each would
-    // see half of them.
+    // Adopting a raw transport twice would install two read loops. Calling
+    // accept() twice on the same pair half reuses the existing read loop.
     const { ctx, socket } = newFixture();
     await ctx.run(() => acceptWebSocket(ctx, socket));
     expect(() => acceptWebSocket(ctx, socket)).toThrow(ALREADY_ACCEPTED_MESSAGE);

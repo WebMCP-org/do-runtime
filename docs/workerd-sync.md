@@ -108,6 +108,14 @@ records verification and the separate SDK review.
   `acceptWebSocket` requires an unused peer, so both halves cannot
   enter hibernation.
 
+- [Classic socket limits](https://github.com/cloudflare/workerd/commit/46d3b421)
+  apply to accepted pair halves and host transports. The shared probe
+  holds 32,768 classic endpoints, admits a hibernatable socket and
+  verifies that a completed handshake returns exactly two classic slots.
+  Repeating `accept()` keeps the original `allowHalfOpen` flag. In a
+  separate Node run with explicit GC, unreachable pairs were collected
+  while the actor remained alive. The host owns new outbound connections.
+
 ### Tracing
 
 - [`a14d809f`](https://github.com/cloudflare/workerd/commit/a14d809f)
@@ -128,10 +136,7 @@ records verification and the separate SDK review.
 
 ### Reviewed differences and next probes
 
-1. **Socket lifetime.** [`46d3b421`](https://github.com/cloudflare/workerd/commit/46d3b421)
-   adds a separate 32,768 classic socket limit. Only hibernatable sockets are
-   counted locally. Test quota recovery on handshake and abort, and confirm
-   wrappers can be collected. Check a pending close across two evictions
+1. **Socket lifetime.** Check a pending close across two evictions
    ([`a0acfece`](https://github.com/cloudflare/workerd/commit/a0acfece)).
    Experimental [onHibernate](https://github.com/cloudflare/workerd/commit/84d8ee90)
    needs root-only dispatch, cancellation, storage flush and socket drain

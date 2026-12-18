@@ -1677,6 +1677,58 @@ export class Probe extends DurableObject<ProbeEnv> {
     };
   }
 
+  // ← workerd 46d3b421, websocket-accept-limit-test.js. Hold both ends
+  // so garbage collection cannot release any slots during the check.
+  async classicSocketCapacity() {
+    for (let i = 0; i < 16_384; i++) {
+      const [left, right] = socketPair();
+      left.accept();
+      right.accept();
+      this.#capacityClients.push(left, right);
+    }
+    const [extra, peer] = socketPair();
+    const full = captureError(() => extra.accept());
+    const first = this.#capacityClients[0]!;
+    const repeated = captureError(() => first.accept());
+    const [, hibernatable] = socketPair();
+    const independent = captureError(() => this.ctx.acceptWebSocket(hibernatable));
+
+    // Both slots return once the reply has been written and read.
+    const closed = Promise.withResolvers<void>();
+    first.addEventListener("close", () => closed.resolve());
+    first.close(4001);
+    await closed.promise;
+    await scheduler.wait(1);
+    const recovered = captureError(() => {
+      extra.accept();
+      peer.accept();
+    });
+    const [last] = socketPair();
+    return { full, repeated, independent, recovered, fullAgain: captureError(() => last.accept()) };
+  }
+
+  async halfOpenSocket() {
+    const [sender, peer] = socketPair();
+    sender.accept();
+    peer.accept({ allowHalfOpen: true });
+    peer.accept();
+    const events: unknown[] = [];
+    const ended = Promise.withResolvers<void>();
+    peer.addEventListener("close", () => {
+      events.push(peer.readyState);
+      peer.send("last");
+      peer.close(4002);
+    });
+    sender.addEventListener("message", (event) => events.push(event.data));
+    sender.addEventListener("close", (event) => {
+      events.push(event.code);
+      ended.resolve();
+    });
+    sender.close(4001);
+    await ended.promise;
+    return events;
+  }
+
   socketCapacity(): CapturedError | null {
     for (let i = 0; i < 32_768; i++) {
       const [client, server] = socketPair();
