@@ -105,7 +105,7 @@ async function bridgedPair(uniqueKey: string, route = false) {
   // Upgrading the same response again yields `runtime`, so both paths bridge it.
   if (route) await connectMessagePortWebSocket(bridge, "ws://actor.test", async () => response);
   else bridgeWebSocket(runtime, bridge);
-  return { container, peer: channel.port2, bridge, runtime, actor, host };
+  return { container, peer: channel.port2, bridge, runtime, actor, host, server: pair[1] };
 }
 
 /**
@@ -439,6 +439,25 @@ describe("MessagePortWebSocket", () => {
       );
       expect(host).toEqual([dropped]);
       expect(runtime.readyState).toBe(MessagePortWebSocket.CLOSED);
+    } finally {
+      container.abort();
+      peer.close();
+    }
+  });
+
+  it("keeps an empty close frame clean without sending reserved code 1005 over the port", async () => {
+    const { container, peer, server, actor, host } = await bridgedPair("empty-close");
+    try {
+      const remote = new MessagePortWebSocket("ws://actor.test", peer);
+      const closed = Promise.withResolvers<CloseEvent>();
+      remote.addEventListener("close", closed.resolve);
+      await container.run(() => server.close());
+      await expect(closed.promise).resolves.toMatchObject({ code: 1000, reason: "", wasClean: true });
+      const empty = { code: 1005, reason: "", wasClean: true };
+      expect(host).toEqual([empty]);
+      await vi.waitFor(() => {
+        expect(actor).toEqual([{ ...empty, readyState: MessagePortWebSocket.CLOSED }]);
+      });
     } finally {
       container.abort();
       peer.close();

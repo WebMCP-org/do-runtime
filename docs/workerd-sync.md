@@ -18,6 +18,11 @@ experimental `udpEgress` at ordinal 219. Neither changes the July test settings.
   A raw host disconnect after a successful write closes the socket without a
   spurious error. The local write pump has no asynchronous KJ completion step.
   The separate TCP change in `8af68485d` falls outside the socket port.
+- Testing the same [write and close paths](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/workerd/api/web-socket.c%2B%2B#L1008-L1144)
+  exposed existing differences. An actor must accept a pair half before it
+  sends or closes. Validation precedes the repeated-close check. A close with
+  no body reports 1005 on both ends. The MessagePort bridge maps that clean
+  event to its normal close because explicit 1005 is invalid on the wire.
 - [Entrypoint construction](https://github.com/cloudflare/workerd/commit/6bc4cfbd9f1a98a871496ea8776d3007461005de).
   The upstream TypeScript implementation is gated. Test the shared behaviour
   on all three base classes. Assigning `ctx` and `env` calls inherited setters,

@@ -218,7 +218,13 @@ export function bridgeWebSocket(socket: UpgradeWebSocket, bridge: MessagePortWeb
   });
   socket.addEventListener("close", (event) => {
     const close = parseCloseEvent(event);
-    bridge.close(close?.code ?? 1006, close?.reason ?? "Invalid WebSocket close event");
+    // An empty close frame is reported as 1005, which is reserved on the wire.
+    // Use the bridge's normal close for that handshake.
+    if (close?.code === 1005 && close.reason === "" && "wasClean" in event && event.wasClean === true) {
+      bridge.close();
+    } else {
+      bridge.close(close?.code ?? 1006, close?.reason ?? "Invalid WebSocket close event");
+    }
   });
   socket.addEventListener("error", () => {
     bridge.close(1011, "WebSocket failed");

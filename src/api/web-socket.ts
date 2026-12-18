@@ -313,7 +313,9 @@ class MemoryWebSocketEndpoint extends EventTarget implements RawWebSocket {
     this.peer.bufferedAmount -= payloadBytes(event.data);
   }
 
-  close(code = 1000, reason = ""): void {
+  // A close frame without a body is reported as 1005. Applications cannot send
+  // that reserved code explicitly (LegacyWebSocketAdapter::close).
+  close(code = 1005, reason = ""): void {
     if (this.#sentClose) return;
     this.#sentClose = true;
     this.peer.dispatchEvent(new CloseEvent("close", { code, reason, wasClean: true }));
@@ -482,11 +484,20 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     this.#markPairUsed();
   }
 
+  #requireAccepted(): void {
+    if (this.#delivery.mode === "pending" && this.#ctx !== undefined) {
+      throw new TypeError(
+        "You must call one of accept() or state.acceptWebSocket() on this WebSocket before sending messages.",
+      );
+    }
+  }
+
   send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void {
     if (this.#released) return;
     if (this.#ownClose && !this.#ctx?.isAborted()) {
       throw new TypeError("Can't call WebSocket send() after close().");
     }
+    this.#requireAccepted();
     const message = cloneMessageData(data);
     const bytes = payloadBytes(message);
     this.#queuedBytes += bytes;
@@ -507,12 +518,14 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     this.#enqueue(() => this.#socket.send(message), Promise.resolve());
   }
 
-  close(code?: number, reason = ""): void {
+  close(code?: number, reason?: string): void {
     if (this.#released) return;
-    if (this.#readyState === AcceptedWebSocket.CLOSED || this.#ownClose) return;
+    // workerd validates even a repeated close before consulting readyState.
     if (this.#delivery.mode === "hibernatable" || this.#pairState !== undefined) {
       validateClose(code, reason);
     }
+    if (this.#readyState === AcceptedWebSocket.CLOSED || this.#ownClose) return;
+    this.#requireAccepted();
     this.#markPairUsed();
     this.#ownClose = true;
     this.#readyState = this.#peerClose ? AcceptedWebSocket.CLOSED : AcceptedWebSocket.CLOSING;
@@ -694,14 +707,14 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     if (
       this.#pairState === undefined ||
       !event.wasClean ||
-      event.code === 1005 ||
       event.code === 1006 ||
       event.code === 1015
     ) {
       this.#readyState = AcceptedWebSocket.CLOSED;
       this.#releaseClassic();
     } else if (!this.#allowHalfOpen) {
-      this.close(event.code, event.reason);
+      if (event.code === 1005) this.close();
+      else this.close(event.code, event.reason);
     }
   }
 
@@ -1217,7 +1230,7 @@ function validateAutoResponseSize(side: "Request" | "Response", value: string): 
   }
 }
 
-function validateClose(code: number | undefined, reason: string): void {
+function validateClose(code: number | undefined, reason?: string): void {
   // Match the pinned workerd oracle without the opt-in pedantic_wpt flag.
   // Server policy/restart codes are valid; only reserved wire codes are excluded.
   // isCleanWireClose() in browser/message-port-websocket.ts mirrors these rules.
@@ -1231,6 +1244,12 @@ function validateClose(code: number | undefined, reason: string): void {
     throw new DOMException(
       `WebSocket close reason must not be longer than ${MAX_CLOSE_REASON_BYTES} bytes when UTF-8 encoded.`,
       "SyntaxError",
+    );
+  }
+  if (code === undefined && reason !== undefined) {
+    throw new DOMException(
+      "If you specify a WebSocket close reason, you must also specify a code.",
+      "InvalidAccessError",
     );
   }
 }

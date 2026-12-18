@@ -66,6 +66,25 @@ describe("acceptWebSocket and getWebSockets", () => {
     expect(await actor.call("socketHandlerPosition")).toEqual(["first", "middle:global", "last"]);
   });
 
+  it("validates pair writes before acceptance and across a no-status handshake", async () => {
+    const actor = await host.spawn("ws-write-sequence");
+    const beforeAccept = {
+      name: "TypeError",
+      message:
+        "You must call one of accept() or state.acceptWebSocket() on this WebSocket before sending messages.",
+    };
+    expect(await actor.call("socketWriteSequence")).toEqual({
+      send: beforeAccept,
+      close: beforeAccept,
+      reason: {
+        name: "InvalidAccessError",
+        message: "If you specify a WebSocket close reason, you must also specify a code.",
+      },
+      invalid: { name: "InvalidAccessError", message: "Invalid WebSocket close code: 1005." },
+      events: [[1005, true, 3], [1005, true, 3]],
+    });
+  });
+
   it("A1-A4 refuses cross-accepts, enforces pair use, and permits the client half", async () => {
     const actor = await host.spawn("ws-accept");
     const usedPair = {

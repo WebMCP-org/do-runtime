@@ -1572,6 +1572,32 @@ export class Probe extends DurableObject<ProbeEnv> {
     return { events, replies, drained: peer.bufferedAmount };
   }
 
+  async socketWriteSequence() {
+    const [unused, other] = socketPair();
+    const send = captureError(() => unused.send("too early"));
+    const close = captureError(() => other.close());
+    // A rejected write must not consume the peer or claim its read loop.
+    this.ctx.acceptWebSocket(other);
+    unused.accept();
+    const [sender, peer] = socketPair();
+    sender.accept();
+    peer.accept();
+    const events: unknown[] = [];
+    const ended = Promise.withResolvers<void>();
+    peer.addEventListener("close", (event) => {
+      events.push([event.code, event.wasClean, peer.readyState]);
+    });
+    sender.addEventListener("close", (event) => {
+      events.push([event.code, event.wasClean, sender.readyState]);
+      ended.resolve();
+    });
+    const reason = captureError(() => sender.close(undefined, "reason"));
+    sender.close();
+    const invalid = captureError(() => sender.close(1005));
+    await ended.promise;
+    return { send, close, reason, invalid, events };
+  }
+
   acceptanceSemantics(): Record<string, unknown> {
     const [, twice] = socketPair();
     this.ctx.acceptWebSocket(twice);
