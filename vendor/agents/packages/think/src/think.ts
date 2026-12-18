@@ -5774,8 +5774,23 @@ export class Think<
     has(name: string): boolean;
     set(name: string, tool: Tool): void;
   }): void {
+    const operationId = this.harness.buildingOperation(
+      this.harness.session().id
+    );
+    if (
+      operationId &&
+      operationId.startsWith(agentToolTurnId("")) &&
+      this.#finalAnswer?.operationId !== operationId
+    ) {
+      const run = agentToolTurnOf(this.#agentToolDeps(), operationId);
+      const schema = run && this.getAgentToolOutputSchema(run.runId);
+      this.#finalAnswer =
+        schema === undefined
+          ? undefined
+          : { operationId, schema, name: THINK_FINAL_ANSWER_TOOL_NAME };
+    }
     const final = this.#finalAnswer;
-    if (!final) return;
+    if (!final || (operationId && final.operationId !== operationId)) return;
     // As in 0.24: when another tool has the name, it gets a suffixed one.
     let name = THINK_FINAL_ANSWER_TOOL_NAME;
     for (let suffix = 1; tools.has(name); suffix++) {
@@ -6920,6 +6935,12 @@ export class Think<
     this.#stopEveryTurn("stopped");
   }
 
+  /** Fence buffered admissions and wait until this stop has reached the harness. */
+  protected async stopOpenTurns(): Promise<void> {
+    this.abortAllRequests();
+    await this.#stopping;
+  }
+
   /**
    * Stop every turn, running or waiting, and keep the transcript. A
    * `clearMessages` resets the session as well.
@@ -7502,11 +7523,23 @@ export class Think<
           : channel.instructions
         : undefined;
     const base = instructions ? `${instructions}\n\n${prompt}` : prompt;
+    // AI SDK conversion emits one entry per user, but can split an
+    // assistant across multiple model messages. Keep synthetic users in
+    // sequence without giving them a durable id.
+    const messagesForHook = await turn.modelMessages();
+    const users = turn.messages.filter((message) => message.role === "user");
+    let userIndex = 0;
+    const userMessageIds = messagesForHook.map((message) => {
+      if (message.role !== "user") return undefined;
+      const id = users[userIndex++]?.id;
+      return id === CONTEXT_REMINDER_MESSAGE_ID ? undefined : id;
+    });
     const context = {
       system: systemPromptForTurn(base, tools),
       // As the model would be sent them: older tool results cut, as on
       // Think.
-      messages: await turn.modelMessages(),
+      messages: messagesForHook,
+      ...(userIndex === users.length && { userMessageIds }),
       tools,
       get model() {
         return resolveDefault();
@@ -8778,9 +8811,17 @@ export class Think<
     };
   }
 
-  /** A completed agent-tool run's output. Default: none. */
-  protected getAgentToolOutput(_runId: string): unknown {
+  /** Opt a child into the same final-answer tool as a structured workflow. */
+  protected getAgentToolOutputSchema(_runId: string): unknown {
     return undefined;
+  }
+
+  /** The child's final answer survives a restart between completion and inspection. */
+  protected getAgentToolOutput(runId: string): unknown {
+    const progress = this.tasks.peek(agentToolTurnId(runId))?.metadata?.[
+      SUBMISSION_PROGRESS_KEY
+    ] as { output?: unknown } | undefined;
+    return progress?.output;
   }
 
   /** A completed agent-tool run's summary. Default: its reply's text. */

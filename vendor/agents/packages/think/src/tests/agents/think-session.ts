@@ -12665,6 +12665,16 @@ const FINAL_ANSWER_KEY = "test:final-answer";
 const WORKFLOW_EVENTS_KEY = "test:workflow-events";
 
 export class ThinkProgrammaticTestAgent extends Think {
+  protected override getAgentToolOutputSchema(runId: string) {
+    return runId === "structured-child"
+      ? {
+          type: "object",
+          properties: { title: { type: "string" } },
+          required: ["title"]
+        }
+      : undefined;
+  }
+
   protected static override submissionRecoveryStaleMs = 15 * 60 * 1000;
 
   // A channel that permits one step, for a structured turn's pin.
@@ -13396,7 +13406,16 @@ export class ThinkProgrammaticTestAgent extends Think {
     this._turnConfigForTest = config;
   }
 
+  private _hookUserIds: (string | null)[] = [];
+
+  async userIdsForTest(): Promise<(string | null)[]> {
+    return this._hookUserIds;
+  }
+
   override async beforeTurn(ctx: TurnContext): Promise<TurnConfig | void> {
+    this._hookUserIds = ctx.messages.flatMap((message, index) =>
+      message.role === "user" ? [ctx.userMessageIds?.[index] ?? null] : []
+    );
     const gate = this._turnGate;
     if (gate && !ctx.continuation) {
       this._turnGate = null;

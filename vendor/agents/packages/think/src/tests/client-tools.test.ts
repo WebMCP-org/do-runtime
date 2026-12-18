@@ -6864,6 +6864,37 @@ describe("Think — messageConcurrency", () => {
     await closeWS(ws);
   });
 
+  it("stopping every chat answers a queued tab and stores its question unanswered", async () => {
+    const room = crypto.randomUUID();
+    const agent = await freshAgent(room);
+    const { ws } = await connectWS(room);
+    await collectMessages(ws, 3);
+    await agent.setSlowStreamMode(true, 10, 3);
+    await agent.holdSlowStreamForTest();
+    onTestFinished(() => agent.releaseSlowStreamForTest());
+    const first = sendChatRequest(ws, [makeUserMessage("First")]);
+    await waitForActiveTurn(agent);
+    const question = makeUserMessage("Second");
+    const queued = sendChatRequest(ws, [question]);
+    const done = waitForDoneId(ws, queued, 5000);
+    await handled(agent, "cf_agent_use_chat_request", 2);
+
+    await agent.cancelAllChats();
+    await agent.releaseSlowStreamForTest();
+    expect((await done).at(-1)).toMatchObject({
+      id: queued,
+      body: "",
+      done: true,
+      outcome: "aborted"
+    });
+    await settled(agent);
+    const log = (await agent.getResponseLog()) as ChatResponseResult[];
+    expect(log.map((entry) => entry.requestId)).toEqual([first]);
+    const messages = (await agent.getMessages()) as UIMessage[];
+    expect(messages.at(-1)?.id).toBe(question.id);
+    await closeWS(ws);
+  });
+
   it("offers a server turn the running request's tools, not those of a request cancelled in the queue", async () => {
     const room = crypto.randomUUID();
     const agent = await freshAgent(room);

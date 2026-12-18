@@ -98,7 +98,7 @@ import {
   chatOriginIn,
   heldTrustIn
 } from "../../chat/chat-host";
-import type { ChatLane } from "../../chat/chat-functions";
+import { cancelTurn, type ChatLane } from "../../chat/chat-functions";
 import { frameText } from "../../chat/chat-frames";
 import { reconcileMessages } from "../../chat/message-reconciler";
 import { GAVE_UP_TEXT_MAX, TURN_NOT_CONTINUED } from "./not-continued";
@@ -2388,7 +2388,30 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
       cutOff.length > 0 ? continuations().map((queued) => queued.runId) : []
     );
     try {
+      const host = this.#chatHosts.get(session);
       for (const record of targets) {
+        // A tab stopped while waiting needs the same receipt and unanswered
+        // question as a per-request stop. Keep its place in the held lane.
+        if (
+          host &&
+          operationId === undefined &&
+          reason === undefined &&
+          isQueued(record)
+        ) {
+          const trigger = this.#tasks.inputOf<ChatTurnInput>(
+            record.runId
+          )?.trigger;
+          if (
+            trigger === "submit-message" ||
+            trigger === "regenerate-message"
+          ) {
+            await cancelTurn(
+              this.chatDeps(session, host, this.#heardSessions.has(session)),
+              record.runId
+            );
+            continue;
+          }
+        }
         await this.#tasks.cancel(
           record.runId,
           reason === undefined
@@ -3477,6 +3500,11 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
     }
     // Left by an eviction: the turn's stream holds what was durable.
     return this.#turnChunks(running.runId).length > 0;
+  }
+
+  /** @internal Active operation while building tools, before entering the chat turn. */
+  buildingOperation(session: ThinkSessionId): string | undefined {
+    return this.#live.get(session)?.operationId;
   }
 
   /** @internal The running operation and its model call's chunks so far. */

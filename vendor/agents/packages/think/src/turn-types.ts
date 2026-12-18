@@ -379,6 +379,8 @@ export interface TurnContext {
    * value rides at the end, inside the last user message when there is one.
    */
   messages: ModelMessage[];
+  /** Stored user ids aligned to model messages. Synthetic and non-user entries have no id. */
+  userMessageIds?: readonly (string | undefined)[];
   /** Merged tool set (workspace + getTools + session + MCP + client + caller). */
   tools: ToolSet;
   /**

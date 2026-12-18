@@ -11,7 +11,10 @@ import type {
   ThinkSubmissionStatus
 } from "../think";
 
-type ThinkSubmissionTestStub = {
+type ThinkSubmissionTestStub = Pick<
+  ThinkProgrammaticTestAgent,
+  "startAgentToolRun" | "inspectAgentToolRun"
+> & {
   failNextModelCallTransientlyForTest(message: string): Promise<void>;
   transientFailureModelCallsForTest(): Promise<number>;
   holdRecoveryOnceForTest(): Promise<void>;
@@ -93,6 +96,7 @@ type ThinkSubmissionTestStub = {
   }): Promise<void>;
   getRecoveryToolExecutionsForTest(): Promise<number>;
   getMessagesForTest(): Promise<UIMessage[]>;
+  userIdsForTest(): Promise<(string | null)[]>;
   setFinalAnswerResponseForTest(args: unknown): Promise<void>;
   keepFinalAnswerResponseForTest(args: unknown): Promise<void>;
   resetInNextResponseHookForTest(): Promise<void>;
@@ -436,6 +440,39 @@ async function finalAnswerCalls(
 }
 
 describe("Think durable submissions", () => {
+  it("correlates each user in the model request with its stored id", async () => {
+    const agent = await freshAgent();
+    for (const submissionId of ["first", "second"]) {
+      await agent.testSubmitMessages("same prompt", { submissionId });
+      await waitForSubmission(
+        agent,
+        submissionId,
+        (turn) => turn.status === "completed"
+      );
+    }
+    const users = (await agent.getStoredMessages()).filter(
+      (m) => m.role === "user"
+    );
+    expect(users).toHaveLength(2);
+    expect(await agent.userIdsForTest()).toEqual(users.map((m) => m.id));
+  });
+
+  it("retains a child final answer on the run after a cold start", async () => {
+    const name = crypto.randomUUID();
+    const agent = await freshAgent(name);
+    const runId = "structured-child";
+    await agent.setFinalAnswerResponseForTest({ title: "draft" });
+    await agent.startAgentToolRun("Write a title", { runId });
+    const expected = { status: "completed", output: { title: "draft" } };
+    await expect
+      .poll(() => agent.inspectAgentToolRun(runId))
+      .toMatchObject(expected);
+    await evictDurableObject(env.ThinkProgrammaticTestAgent.getByName(name));
+    expect(
+      await (await freshAgent(name)).inspectAgentToolRun(runId)
+    ).toMatchObject(expected);
+  });
+
   it("joins a submission sent again under its id with a key it did not have, also when the id reads as a session and an operation", async () => {
     const agent = await freshAgent();
     // An app's own id, in the shape the harness names its own runs by.
