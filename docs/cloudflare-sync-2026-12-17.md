@@ -4,19 +4,21 @@
 [Agents 0.37 and Think 0.26](https://github.com/cloudflare/agents/tree/c0b41c0c2c0b839eb3232860bf87afc0134960d6)
 over the [0.34.1 checkpoint](cloudflare-sync-2026-12-16.md) at `e8300bc3`.
 It uses the same runtime and compatibility date. Cloudflare's migration
-code carried forward the tested data. Rook still needs a
-[source migration](../vendor/agents/docs/rook-0.37-migration.md) before
-it can use these packages. No live data, deployment or release pin changed.
+code carried forward the tested Think data. The [Rook source migration](../vendor/agents/docs/rook-0.37-migration.md)
+is on local branch `alex/rook-agents-037-current` at `5e2ac96f7`. It requires these
+built packages. No live data, deployment or release pin changed.
 
 ## How much fork code remains
 
 | Comparison | Files with differences | Added lines | Removed lines |
 | --- | ---: | ---: | ---: |
 | `e8300bc3` against upstream `9802cee1` (0.34.1) | 79 | 8,943 | 4,500 |
-| This candidate against upstream `c0b41c0c` (0.37.0) | 34 | 1,796 | 526 |
+| `e90f85ba` before consumer fixes against upstream `c0b41c0c` (0.37.0) | 34 | 1,796 | 526 |
+| `769107cf` with Rook support against the same 0.37.0 release | 46 | 2,424 | 617 |
 
-The combined line count fell from 13,443 to 2,322, about 83%. This counts
-production TypeScript changes against each release, including added and
+The combined line count fell from 13,443 to 3,041, about 77%. The Rook
+checks exposed gaps that cost 719 changed lines beyond the initial port.
+This counts production TypeScript changes against each release, including added and
 omitted files. It excludes tests, specs, generated files, fixtures,
 benchmarks, tooling, documentation, Shell and browser-workspace.
 To reproduce the table from the repository root, point Bash at a local
@@ -65,7 +67,8 @@ node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents 0.35.1
 node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents 0.37.0
 ```
 
-All three runs gave the same observations across ten root and facet cases.
+The storage and queue results matched across the three runs. The fork
+also checks native trace propagation on cold starts.
 The [script](../scripts/rehearse-sdk-migration.mjs) builds historical source
 with the installed dependencies and uses disposable SQLite files.
 
@@ -84,11 +87,13 @@ with the installed dependencies and uses disposable SQLite files.
 - Existing message timestamps retained their ISO value. Top-level
   `createdAt` changed from a Date to a string. The old assistant metadata
   survived. The mock model's new answer had no timing metadata.
-- Neither queued turn carried an ambient trace parent into model execution.
-  `activeTurnMetadata` exposed the test parent only for the migrated turn.
-  `inspectSubmission(requestId).metadata` provided the trusted parent on
-  both turns. Binding it around the actual model call restored each trace
-  without modifying the SDK.
+- Stock releases did not resume the caller's ambient trace after an
+  alarm. The fork now imports the old native column and saves the host
+  trace with new submissions. Both paths resumed the original parent
+  before the model call on cold starts from 0.32 and 0.34.1. The fixture
+  deliberately overrides it inside a test adapter with different synthetic
+  values to check that application metadata still round-trips. Production
+  code never trusts message metadata to select the parent.
 - **AI Chat 0.12 has an upgrade gap.** The active request finished, but the
   queued prompt remained in the transcript without a runnable turn. The
   two `QUEUE GAP` lines make this visible even on a successful run. Drain
@@ -102,7 +107,7 @@ Before rollout, rehearse against a copy of representative Rook storage,
 including open delegations and pending user decisions. Keep an untouched
 pre-upgrade copy. Older code cannot safely open upgraded storage.
 
-## Verification
+## Verification at the 0.37 checkpoint (`e90f85ba`)
 
 Node 24.11.1, pnpm 11.9.0 and workerd 1.20261216.1 on macOS.
 The SDK switched to `@cloudflare/vitest-plugin`. The test wrapper still
@@ -149,14 +154,70 @@ turn, recovery, worker restart and queued work. Vibe uses the existing
 on user-authored modules. All 96 extension and 16 Vibe checks passed,
 including the Vibe export and Wrangler dry run.
 
-## Rook checkout
+## Rook integration
 
 The [migration guide](../vendor/agents/docs/rook-0.37-migration.md) records
-the consumer failures and source changes. An isolated copy of `ff8c2a5d5`
-used local package tarballs with Computer 0.10.0. The host and offscreen
-suites passed 49 and 100 tests. Of 524 contract tests, 518 passed. The
-six failures cover reply attachments, Discord completion and standalone
-context rendering. Three projects still fail typechecking. The extension
-build fails on the removed `UnfinishedToolInputError` export, so the Rook
-Chromium journey remains unverified. Runtime example coverage does not
-replace that check.
+the consumer changes, exact package setup and remaining rollout checks.
+The initial comparison at `e90f85ba` had six contract failures and failed
+typechecking and bundling. The Rook branch moves the affected application
+logic onto the new APIs. The SDK changes supply missing information at
+the point where the upstream code still has it, including retained child
+results, stored user IDs, delivered attachments and trace ancestry.
+
+The paired build uses do-runtime `769107cf`, the same runtime compatibility
+date and Computer 0.10.0. The SDK export, format, lint and type checks
+passed. Tests below were rerun after the consumer work. They overlap the
+earlier checkpoint and should not be added to its totals.
+
+| SDK or runtime check | Passed |
+| --- | ---: |
+| Think worker, including migration and messenger tests | 2,061 |
+| Telegram replay | 10 |
+| Chat and ThinkHarness | 658 and 376 |
+| Think Chromium | 68 |
+| Agents tool, migration, chat host and sub-agent RPC suites | 456 |
+| Agents and Think React | 227 and 4 |
+| Runtime unit tests | 1,158 |
+| Runtime conformance across workerd, Node, Chromium and both transformed hosts | 515 |
+| Extension and Vibe examples | 96 and 16 |
+
+Runtime typechecking, the workerd pin and the 116-file package smoke test
+passed. The first full Think rerun overlapped a package rebuild and two files
+could not resolve the Agents entry point. The clean run after the build
+collected all 127 files with retries disabled.
+
+For Rook, use `alex/rook-agents-037-current` at `5e2ac96f7`, based on
+`0e398ee0c`. [Rook PR #293](https://github.com/WebMCP-org/rook/pull/293)
+changed the suite contents, so the counts here differ from the earlier
+`ff8c2a5d5` checkout. All 18 typecheck tasks passed. WXT and the CLI
+built successfully. The CLI also passed its separate typecheck after the
+final greeting fix.
+
+| Rook check | Result |
+| --- | --- |
+| Contracts, offscreen and host | 429, 99 and 49 passed |
+| Chromium worker tests | All 294 passed across the full run and focused rerun |
+| Think app | 196 passed |
+| Companion worker and browser | 62 and 60 passed |
+| CLI process and unit tests | 184 passed, two opt-in live-model tests skipped |
+| Packaged CLI against Chrome | 4 passed |
+| Chrome telemetry, offscreen startup, admission and switching threads | 20 passed |
+
+The CLI check reproduced a live submission sending `STREAM_RESUME_NONE`
+before its first model chunk. Waiting for the transcript made `rook show`
+miss the running state. A process test now covers this greeting, and the
+Chrome test checks the status mid-turn before issuing Stop.
+
+In the full worker run, 293 cases passed and one new schedule fixture
+queried the retired `cf_think_action_ledger` table. The fixture now checks
+the completed effect task by its full tool-call key. All eight schedule
+and automation cases then passed against the same build. The independent
+root replay check still verifies that a second request returns the same
+schedule. The final change touched only that fixture. Its extension
+typecheck passed.
+
+The development worker tests also emitted input-lock diagnostics in
+transformed code, including the test harness and shared serial queue.
+They did not fail a test. The checks here use mock models and disposable
+profiles. They do not establish live-provider behavior or replace an
+upgrade rehearsal with representative released storage.

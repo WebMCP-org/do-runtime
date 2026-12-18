@@ -1,106 +1,142 @@
 # Rook consumer migration to Agents 0.37
 
-Rook `ff8c2a5d5` pins `rook-sdk-c28192dcb392` and Computer 0.8.0.
-An isolated checkout passed its extension build, typecheck and selected
-integration suites on the 0.34.1 fork with Computer 0.10.0. For the 0.37
-comparison the checkout retained the same runtime, Shell and browser
-workspace. It used Computer 0.10.0 with Agents 0.37.0, Think 0.26.0 and
-Codemode 0.5.9. The published SDK lacks the browser messenger exports in
-the extension's `src/offscreen/worker/host/vite-aliases.ts`. The fork
-keeps them. The Rook source migration below remains separate from the
-Durable Object data migration. Keep Rook on its existing pin until tested.
+Use local Rook branch `alex/rook-agents-037-current` at `5e2ac96f7` with
+do-runtime `769107cf`. Rook's branch starts at `0e398ee0c` after
+[PR #293](https://github.com/WebMCP-org/rook/pull/293). Its catalog and lockfile
+still name [the published SDK](https://github.com/WebMCP-org/do-runtime/releases/tag/rook-sdk-c28192dcb392).
+The source needs the packages below before it can build.
 
-## Release blockers
+The first comparison against untouched Rook found six failing contracts
+and a WXT failure on the removed `UnfinishedToolInputError` export. The
+extension, Think app and CLI reported 83, 16 and 7 overlapping type
+diagnostics. See the [integration report](../../../docs/cloudflare-sync-2026-12-17.md)
+for results after the port and the [fork inventory](fork-diff.md) for
+the remaining SDK changes.
 
-The isolated checkout failed WXT bundling at `UnfinishedToolInputError`.
-The extension, Think app and CLI emitted 83, 16 and 7 TypeScript diagnostics
-respectively. They overlap because projects import shared source. Run all
-three checks after changing the client and turn interfaces.
+## Reproduce the paired build
 
-The final contract run passed 518 of 524 tests. Preserve these cases when
-changing the consumer.
+Use Node 24 and pnpm 11.9.0. From the do-runtime checkout, build the
+runtime and the SDK. The runtime tarball belongs in the same directory
+after `sdk:pack` recreates it.
 
-| Failing fixture                            | Failures | What to verify                                                                                            |
-| ------------------------------------------ | -------: | --------------------------------------------------------------------------------------------------------- |
-| `reply-attachment-hook.contract.test.ts`   |        4 | One whole reply, correct delivery surface, attachment order, and no duplicate delivery if the hook throws |
-| `discord-turn-boundaries.contract.test.ts` |        1 | A failure after delivery cannot turn a completed response into an interruption                            |
-| `workspace-context.contract.test.ts`       |        1 | The bounded memory index still renders inside the system prompt                                           |
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm build
+pnpm sdk:setup
+pnpm sdk:pack
+pnpm pack --pack-destination "$PWD/.sdk-pack"
+export ROOK_TARBALLS="$PWD/.sdk-pack"
+```
 
-Replacing the two standalone block calls with `renderSystemPrompt()` in a
-temporary copy passed all seven workspace-context tests. The table counts
-the unchanged Rook tests. The three earlier compaction failures passed
-against the updated SDK with no consumer edit.
+In the same shell, change to a disposable, clean Rook checkout of
+`5e2ac96f7`. This replaces six release URLs with local tarballs and
+selects Computer 0.10.0. pnpm 11.9 rejects `file:` entries in the catalog,
+so the installer serves the packages on a temporary loopback port. The
+server closes after installation. Keep these local catalog and lockfile
+changes out of commits. To repeat the install, start with the original
+two files and a fresh port.
 
-## Storage and replay
+```sh
+python3 - "$ROOK_TARBALLS" <<'PY'
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import re, subprocess, sys, threading
 
-- Rook uses Think and its React client. The extension has no AIChatAgent
-  subclass. The unanswered 0.12 AI Chat queue fixture is specific to that
-  in-memory queue. Test the durable Think submissions that Rook actually
-  sends from `root-agent.ts`. Do not infer a missing submission from
-  transcript text.
-- No direct consumer requiring a top-level message `createdAt` Date was
-  found in the extension or Think app. The numeric timestamps on threads,
-  waits and submissions are separate. Test persisted message metadata in
-  UI history before adding a conversion.
-- Rook's stateless OpenAI requests require the encrypted reasoning and
-  grouping ID. Verify both the provider request and the replay in
-  `openai-reasoning.integration.test.ts`. Keep upstream's handling for
-  plain reasoning IDs and provider-executed tools.
-- For submission tracing, use `beforeTurn({ requestId })` to look up
-  `inspectSubmission(requestId).metadata`. Bind a trusted, server-generated
-  parent around the model call with `withWorkerTraceparent`. A scope around
-  the lookup ends too early. The [rehearsal](../../../scripts/rehearse-sdk-migration.mjs)
-  checks both old and new submissions. Keep untrusted client metadata out
-  of trace propagation.
+packages = Path(sys.argv[1]).resolve()
+catalog = Path("pnpm-workspace.yaml")
+handler = partial(SimpleHTTPRequestHandler, directory=str(packages))
+with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    def local(match):
+        (tarball,) = packages.glob(match[1] + "-*.tgz")
+        return f"http://127.0.0.1:{server.server_port}/{tarball.name}"
+    updated, count = re.subn(
+        r"https://github.com/WebMCP-org/do-runtime/releases/download/rook-sdk-c28192dcb392/(.+?)-[.0-9]+\.tgz",
+        local, catalog.read_text())
+    assert count == 6 and '"@cloudflare/computer": 0.8.0' in updated
+    catalog.write_text(updated.replace('"@cloudflare/computer": 0.8.0','"@cloudflare/computer": 0.10.0'))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        subprocess.run(["pnpm", "install", "--no-frozen-lockfile", "--ignore-scripts"], check=True)
+    finally:
+        server.shutdown()
+PY
+pnpm exec vp run @rook/extension-tools#build
+pnpm exec vp run @mcp-b/rook#build
+pnpm exec vp exec --filter @rook/extension -- wxt prepare
+pnpm exec vp run typecheck
+pnpm -C packages/think-app test
+pnpm -C packages/companion test
+pnpm -C packages/cli test
+pnpm exec vp run @rook/extension#test:integration-contract
+pnpm exec vp run @rook/extension#test:integration-offscreen
+pnpm exec vp run @rook/extension#test:integration-host
+pnpm exec vp run @rook/extension#test:integration-browser
+cd packages/extension
+pnpm exec playwright test --project=application --workers=1 --retries=0 \
+  cli.application agent-telemetry.application agent-telemetry-signals.application \
+  thread-admission.application thread-switch.application offscreen-host.application
+```
 
-## Consumer work
+The browser command builds the staging extension with the test Agent
+graph. Use that build for Playwright. Finish SDK builds before starting
+source tests so the package entry points stay available.
 
-Paths below are relative to `packages/extension/src/offscreen/worker`
-unless a package is named.
+## What changed in Rook
 
-1. In `agents/worker-agent.ts` and `agents/conversation-agent.ts`, import
-   the Think `Session` from `@cloudflare/think` for `onCompactionError`.
-   Keep `conversation/compaction.ts` and its boundary contract. The fork
-   retains `protectHead` and `minTailMessages` for oversized turns.
-   Replace `worker-agent.ts`'s import of `UnfinishedToolInputError` with
-   detection at the provider stream boundary. Test a truncated tool input
-   separately from a reported token limit. Only the former should retry.
-   Resolve the authorized model before the first workspace tool reads its capabilities.
-   Test image and PDF parts, a provider interruption, and recovery.
-2. Move turn context replay and history clearing to the harness. Correlate
-   each stored user ID with the model messages it generated after
-   truncation, compaction and tool expansion. Array indexes alone do not
-   establish that correspondence. Exercise `turn-context-replay.integration.test.ts`.
-   In `workspace-context.contract.test.ts`, render standalone blocks with
-   `ContextBlocks.renderSystemPrompt()`. The stateful `Context` owns
-   `freezeSystemPrompt()`. Keep the cap on the memory index read.
-3. Use `this.harness.session().pending()` as the basis for recovering
-   roster activity. It includes queued and running operations. Verify
-   which operations are submissions and which should own a displayed
-   recovery. Use the stable operation ID across recovery. Session
-   `abort()` stops open chat operations and continuations. Keep explicit
-   cancellation and confirmation of delegated runs. Reconcile the tab
-   handoff, release and structured results in `agents/delegated-run-agent.ts`,
-   `connectors/agents.ts` and the conversation agent. Run the delegation,
-   Stop and facet reentry tests.
-4. In `agents/root-agent.ts`, own pending MCP controllers by request ID.
-   Register before awaiting I/O, reject duplicate live IDs, propagate the
-   abort reason and remove the entry when the call settles. Reconnect the
-   dynamic messenger routes in `messengers/runtime.ts` and test Slack and
-   Discord text, attachments and exactly one completion per delivery.
-   `onReplyComplete` and the old file surface are gone. Think's native
-   attachment renderer posts text or markdown. Retain binary delivery in
-   the provider adapter and correlate it with a completed turn. Track
-   completion separately from subsequent bookkeeping failures.
-5. Update `packages/cli/src/client.ts` and `packages/think-app/host/think-host.ts`
-   for upstream typed calls, timeout and disconnect behavior. Update
-   `packages/think-app/app/conversation` for initial history, request
-   acknowledgement, trace propagation and terminal receipts. Upstream
-   `ChatTurnEndEvent.messageIds` names user messages. A visible completion
-   still needs its rendered assistant reply. Check the first-run UI's
-   run collection and statuses after reconnect.
-6. Run extension, Think app and CLI typechecks separately. Build WXT,
-   then run host, offscreen, contract and Chromium tests with the same
-   packed SDK. Check schedules via the public API because
-   `_runDeclaredScheduledTask` was an internal callback. Use observed
-   behavior for fixtures that imported old chat protocol constants.
+- **Turns and history.** Rook uses Think's session and stable operation ID
+  across recovery attempts. It replays browser context by stored user ID,
+  clears private context on reset and lets Think persist skill reminders.
+  Assistant tool exchanges can expand into several model messages. Their
+  positions cannot identify the original user. A skill edit adds one tool
+  notice. The next request has a stable prefix again.
+- **Stop and tab loans.** A queued tab gets a terminal receipt even when
+  the user stops the entire thread. Resume uses the original request ID.
+  Rook persists child shutdown confirmation on the parent task, retains the
+  loan and concurrency slot until confirmed and checks again after startup.
+  The child supplies a schema to Think's final-answer tool.
+- **Providers.** Rook detects truncated tool inputs at the stream boundary
+  and distinguishes them from provider token limits. It authorizes the
+  model before rendering media, including during replay. Its short,
+  expensive histories still need the two optional compaction bounds.
+  Stateless OpenAI replay requires both the encrypted reasoning and its
+  grouping ID.
+- **Messengers and tools.** Browser workers route Slack and Discord to
+  the owning conversation after a credential change. The provider posts
+  binary attachments once at reply completion. Rook owns MCP cancellation
+  by request ID and reads the next declared occurrence through
+  `listDeclaredSchedules`.
+- **Clients.** The CLI uses typed calls. For an uncertain `startThread`
+  result it recognizes the pinned client's plain close and timeout errors
+  and inspects the durable submission before reporting failure. It never
+  resends that call. Recheck the error strings on the next bump. A running
+  submission can greet a joining CLI with `STREAM_RESUME_NONE`. The CLI
+  asks for the transcript immediately and keeps the later error query
+  separate. The UI adopts history received during hydration, including
+  an empty replay.
+  For existing chats it records acknowledgement at the first observed
+  assistant response or terminal receipt. This timing differs from the
+  old admission callback.
+- **Tracing.** Rook reads carriers from designated RPC arguments or chat
+  request fields. Think captures the host parent at admission and resumes
+  it around alarm execution. The importer carries the old fork's native
+  column. Arbitrary message metadata cannot choose the parent. Chrome
+  checks separate concurrent submissions, sandbox calls and reconnects.
+
+## Before changing the release catalog
+
+The earlier local branch `alex/rook-agents-037` at `43c222b99` preserves
+the first port against `ff8c2a5d5`. It predates the CLI greeting fix.
+Use the current branch for release testing.
+
+Rehearse the one-way upgrade against a copy of representative released
+storage with open delegations and
+pending decisions. Preserve an untouched copy for rollback. The synthetic
+[rehearsal](../../../scripts/rehearse-sdk-migration.mjs) does not cover
+every application state. The legacy AI Chat 0.12 in-memory queue gap is
+separate from the Think submissions Rook uses.
+
+When a release exists, replace the six URLs with its immutable assets and
+regenerate the integrity entries together with the Computer bump. Repeat
+the checks from a frozen install. No production catalog changes are part
+of this local rehearsal.
