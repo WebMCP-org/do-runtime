@@ -6,11 +6,11 @@
 
 - fe6843f: Wait for committed alarm moves during storage sync and protect replacement alarms during cleanup and actor shutdown. Add SQL cursor close and disposal, preserve WebSocket handler order and pre-aborted scheduler reasons, and support active span scopes, links and array attributes with opt-in host recording.
 - 0a083fe: Keep Blob sends in order with text, binary views and close. Classic WebSocket pairs now deliver binary frames as Blob by default. Set `binaryType = "arraybuffer"` to receive bytes. Hibernatable handlers and the MessagePort bridge continue to receive ArrayBuffer. Track queued bytes in `bufferedAmount` and reject sends after an explicit close.
-  
+
   Count classic sockets separately from hibernatable sockets, with a limit of 32,768 each per actor. Repeated classic `accept()` calls preserve the first `allowHalfOpen` option. A final message can be sent before answering the peer’s close.
 - 028b56d: Add `projectChromeAlarm` to `@mcp-b/do-runtime/browser/alarm-coordinator`. Chrome extension hosts can use it to resend a wake projection once if the service worker stops before replying. It reuses the original generation so a stale retry cannot replace a newer wake.
 - def1db4: Correct storage range and multi-key read ordering across BMP and astral keys, recover Node snapshot imports after partial filesystem failures, and attempt every owned resource cleanup when a finalizer fails. Simplify worker socket ownership, placement and alarm-task phases, and the internal SQLite KV contract while retaining workerd locking, alarm and hibernation invariants.
-  
+
   Remove the obsolete `jsModuleInPythonWorkerMessage` export: Python workers accept JavaScript modules, so this diagnostic no longer describes runtime behavior. Remove unused internal cache eviction and hypothetical backpressure paths; public Workers storage options remain accepted.
 
 ### Patch Changes
@@ -18,7 +18,7 @@
 - 2d5daf5: Support WebSocket.prototype.close on actor socket pairs so a connection rejected by Agents returns its intended close code through the browser bridge.
 - 0b540e9: Share a pending or running alarm's result with duplicate deliveries for the same timestamp. A replacement time cancels only the pending delivery. Wait for the deferred deletion to flush before reporting success. Shutdown releases waiting deliveries and prevents stale cleanup from overwriting a replacement actor’s wake.
 - 6b67fb4: Respect inherited `ctx` and `env` accessors when constructing Worker, Workflow and Durable Object entrypoints. Close raw WebSockets cleanly after a successful final write and preserve the shared shutdown error when an RPC callback cannot enter the actor.
-  
+
   Pair sockets now require acceptance before sending or closing. A close without a status reports `1005` to both endpoints. An explicit `1005` or a reason without a code raises `InvalidAccessError`, even on a repeated close.
 
 ## 0.16.0
