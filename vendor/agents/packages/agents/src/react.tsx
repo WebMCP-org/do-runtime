@@ -1416,6 +1416,7 @@ type ToolCollection = {
 function createToolStore(agent: AgentToolEventAgent) {
   const subscribers = new Set<() => void>();
   const seen = new Set<string>();
+  const earlyTerminals = new Map<string, AgentToolEventMessage>();
   let state = createAgentToolEventState();
   let snapshot = {
     ...state,
@@ -1442,6 +1443,7 @@ function createToolStore(agent: AgentToolEventAgent) {
       return;
     }
     if (message?.type === "agent-tool-collection") {
+      earlyTerminals.clear();
       if (message.status === "ready")
         publish({ status: "ready", stale: false });
       if (message.status === "error") {
@@ -1452,11 +1454,27 @@ function createToolStore(agent: AgentToolEventAgent) {
       }
       return;
     }
-    if (message?.type !== "agent-tool-event") return;
+    if (message?.type !== "agent-tool-event" || !message.event) return;
+    const { runId, kind } = message.event;
+    if (kind !== "started" && !state.runsById[runId]) {
+      // A live run may finish while replay reads an older child's history.
+      // Its snapshot has no terminal. Keep the latest until the start arrives,
+      // and leave dropped chunks unseen so their stored copies can replay.
+      if (kind !== "chunk" && snapshot.collection.status === "loading") {
+        earlyTerminals.set(runId, message);
+      }
+      return;
+    }
     const key = agentToolEventDedupeKey(message);
     if (seen.has(key)) return;
     seen.add(key);
     state = applyAgentToolEvent(state, message);
+    const terminal = earlyTerminals.get(runId);
+    if (terminal) {
+      earlyTerminals.delete(runId);
+      seen.add(agentToolEventDedupeKey(terminal));
+      state = applyAgentToolEvent(state, terminal);
+    }
     if (!snapshot.collection.stale) publish();
   }
 
@@ -1464,6 +1482,7 @@ function createToolStore(agent: AgentToolEventAgent) {
     // Retain the last successful view until a fresh replay can replace it,
     // including a legitimately empty collection after the runs were cleared.
     seen.clear();
+    earlyTerminals.clear();
     state = createAgentToolEventState();
     publish({ status: "loading", stale: true }, snapshot);
   }
@@ -1495,6 +1514,7 @@ function createToolStore(agent: AgentToolEventAgent) {
     getSnapshot: () => snapshot,
     resetLocalState() {
       seen.clear();
+      earlyTerminals.clear();
       state = createAgentToolEventState();
       publish();
     }

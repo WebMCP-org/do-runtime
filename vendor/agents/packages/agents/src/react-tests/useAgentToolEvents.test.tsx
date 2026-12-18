@@ -178,6 +178,66 @@ describe("useAgentToolEvents", () => {
     expect(read().unboundRuns).toEqual([]);
   });
 
+  it("keeps a live finish that precedes the replayed start", async () => {
+    const { agent, dispatch, raw, close } = createToolAgent();
+    const { container } = await render(<Harness agent={agent} />);
+    const runId = "r1";
+    const started = evt(0, {
+      kind: "started",
+      runId,
+      agentType: "A",
+      order: 0
+    });
+    const ready = JSON.stringify({
+      type: "agent-tool-collection",
+      status: "ready",
+      runIds: [runId]
+    });
+    dispatch(started);
+    raw(ready);
+    close();
+
+    // The parent snapshots an active run, then reads an older child's
+    // history. A live finish during that read is the only terminal frame.
+    const text = evt(2, { kind: "chunk", runId, body: delta("Hello") });
+    dispatch(text);
+    dispatch(evt(3, { kind: "finished", runId, summary: "done" }));
+    dispatch({ ...started, replay: true });
+    dispatch(
+      evt(1, { kind: "chunk", runId, body: TEXT_START }, { replay: true })
+    );
+    dispatch({ ...text, replay: true });
+    raw(ready);
+
+    await vi.waitFor(() => {
+      const state = readState(container);
+      expect(state.collection).toEqual({ status: "ready", stale: false });
+      expect(state.runsById[runId]).toMatchObject({
+        status: "completed",
+        summary: "done"
+      });
+      expect(runText(state.runsById[runId])).toBe("Hello");
+    });
+  });
+
+  it("forgets a finish with no matching start when replay ends", async () => {
+    const { agent, dispatch, raw } = createToolAgent();
+    const { container } = await render(<Harness agent={agent} />);
+    const runId = "reused";
+    dispatch(evt(1, { kind: "finished", runId, summary: "old run" }));
+    raw(
+      JSON.stringify({
+        type: "agent-tool-collection",
+        status: "ready",
+        runIds: []
+      })
+    );
+    dispatch(evt(0, { kind: "started", runId, agentType: "A", order: 0 }));
+    await vi.waitFor(() =>
+      expect(readState(container).runsById[runId]?.status).toBe("running")
+    );
+  });
+
   it("drops a REPLAY frame whose (parent, run, sequence) was already seen LIVE", async () => {
     const { agent, dispatch } = createToolAgent();
     const { container } = await render(<Harness agent={agent} />);
@@ -432,6 +492,7 @@ describe("useAgentToolEvents", () => {
 
     raw(123); // non-string data
     raw("{ not json");
+    raw(JSON.stringify({ type: "agent-tool-event" }));
     raw(JSON.stringify({ type: "something-else" })); // wrong type
     dispatch(
       evt(0, { kind: "started", runId: "r1", agentType: "A", order: 0 })
