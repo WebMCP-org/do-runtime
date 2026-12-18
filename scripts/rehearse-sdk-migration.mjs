@@ -1,7 +1,7 @@
 /**
  * From the do-runtime repo root, after pnpm build and pnpm --dir vendor/agents install:
  *   node scripts/rehearse-sdk-migration.mjs                  # local vendor candidate
- *   node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents [0.37.0|0.35.1]
+ *   node scripts/rehearse-sdk-migration.mjs /path/to/cloudflare/agents [0.37.1|0.37.0|0.35.1]
  * Requires Node 24, git and tar. No network or application storage. The source archives
  * and every database live in a fresh temporary directory. We use the current
  * checkout's installed third-party dependencies for all three builds.
@@ -28,10 +28,11 @@ const fork32 = "def1db41935d125830263ebde6b2697ba07e0273";
 const targets = new Map([
   ["0.35.1", "8f26a43edbb4ff274a1fbf9f3e7793bee1bf8cee"],
   ["0.37.0", "c0b41c0c2c0b839eb3232860bf87afc0134960d6"],
+  ["0.37.1", "4a34d575f859d6e65d786e386749d4a510c411d6"],
 ]);
-const target = process.argv[3] ?? "0.37.0";
+const target = process.argv[3] ?? "0.37.1";
 const commit = targets.get(target);
-assert(commit, "Expected an upstream release of 0.35.1 or 0.37.0");
+assert(commit, "Expected an upstream release of 0.35.1, 0.37.0 or 0.37.1");
 console.log("Rehearsing migration to", upstream ? "upstream" : "vendor", "agents@" + target);
 const workspace = root + "/vendor/agents";
 

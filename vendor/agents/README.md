@@ -8,7 +8,8 @@ same source.
 **Integration branch.** Agents 0.37 and Think 0.26 require a
 [Rook source migration](docs/rook-0.37-migration.md). The [integration
 report](../../docs/cloudflare-sync-2026-12-17.md) separates storage results
-from consumer compatibility.
+from consumer compatibility. The [follow-up](../../docs/cloudflare-sync-2026-12-18.md)
+covers Chrome upgrades, rollback and reconnects.
 
 ## Setup
 
@@ -36,12 +37,12 @@ module-warmup deadline locally when loaded in parallel. The suites run with retr
 
 ## Packages
 
-- `agents@0.37.0`
+- `agents@0.37.1`
 - `@cloudflare/ai-chat@0.13.0`
 - `@cloudflare/think@0.26.0`
 - `@cloudflare/voice@0.5.0`
 - `@cloudflare/shell@0.5.0`
-- `@cloudflare/codemode@0.5.9`
+- `@cloudflare/codemode@0.5.10`
 - `@mcp-b/browser-workspace@0.2.0` (fork-owned, no upstream counterpart; 0.1.0 shipped in `rook-sdk-576d9f3fe35a`, 0.2.0 from `rook-sdk-19cd4c3db334` on)
 
 Think requires `@cloudflare/computer ^0.10.0`. Rook consumes these built packages. `@mcp-b/do-runtime` remains a lower

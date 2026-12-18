@@ -2,17 +2,17 @@
 
 Upstream: <https://github.com/cloudflare/agents>
 
-Release pin: `agents@0.37.0`
-(`c0b41c0c2c0b839eb3232860bf87afc0134960d6`).
+Release pin: `agents@0.37.1`
+(`4a34d575f859d6e65d786e386749d4a510c411d6`).
 
 The package versions in this integration are
 
-- `agents@0.37.0`
+- `agents@0.37.1`
 - `@cloudflare/think@0.26.0`
 - `@cloudflare/ai-chat@0.13.0`
 - `@cloudflare/voice@0.5.0`
 - `@cloudflare/shell@0.5.0` (retained from the 0.34.1 checkpoint)
-- `@cloudflare/codemode@0.5.9`
+- `@cloudflare/codemode@0.5.10`
 
 `packages/browser-workspace` (`@mcp-b/browser-workspace`) is fork-owned and
 has no upstream counterpart, so syncs leave it alone.
