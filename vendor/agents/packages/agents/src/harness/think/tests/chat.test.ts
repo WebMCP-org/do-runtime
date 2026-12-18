@@ -460,7 +460,11 @@ describe("ThinkChat", () => {
     let stub = fresh(name);
     const client = await connect(stub);
     client.send(chatRequest("req-1", "slow"));
-    await stub.streamed();
+    // A durable stream-start can precede both text and socket delivery.
+    await stub.streamed("text-delta");
+    await client.until(
+      (f) => f.id === "req-1" && f.body?.includes("text-delta") === true
+    );
     // What the tab had been sent of the reply's text before the reset.
     const sentBefore = client.seen
       .filter((f) => f.id === "req-1" && f.body)
