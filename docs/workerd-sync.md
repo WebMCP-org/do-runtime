@@ -1,9 +1,36 @@
 # workerd sync
 
-The oracle is now pinned to `v1.20261216.1`
-([`7eef6fae3a32`](https://github.com/cloudflare/workerd/tree/7eef6fae3a32acd7063619ef211bb18420e31c48)),
-with Workers types `5.20261216.1`. The July source line baseline and the
+The oracle is now pinned to `v1.20261217.1`
+([`12d79f4236ce`](https://github.com/cloudflare/workerd/tree/12d79f4236ce9115700f348e7fb9dbd31246c6fc)),
+with Workers types `5.20261217.1`. The July source line baseline and the
 conformance date (`2026-07-01`, `nodejs_compat` and `experimental`) stay in place.
+
+## December 17, 2026 audit
+
+The [next release](https://github.com/cloudflare/workerd/compare/v1.20261216.1...v1.20261217.1)
+adds 38 single-parent commits across 468 files (36,148 insertions and 2,881 deletions).
+Both npm packages report the release commit above as their `gitHead`. The
+[commit ledger](workerd-sync-2026-12-17.csv) continues the December 16 ledger.
+The maximum compatibility date advances to December 31 and the schema adds
+experimental `udpEgress` at ordinal 219. Neither changes the July test settings.
+
+- [WebSocket writes](https://github.com/cloudflare/workerd/commit/61445c90199e093f5ec6ab9ecedca930803f6206).
+  A raw host disconnect after a successful write closes the socket without a
+  spurious error. The local write pump has no asynchronous KJ completion step.
+  The separate TCP change in `8af68485d` falls outside the socket port.
+- [Entrypoint construction](https://github.com/cloudflare/workerd/commit/6bc4cfbd9f1a98a871496ea8776d3007461005de).
+  The upstream TypeScript implementation is gated. Test the shared behaviour
+  on all three base classes. Assigning `ctx` and `env` calls inherited setters,
+  propagates errors they throw and leaves getter-only properties alone.
+  Local classes keep their RpcTarget ancestry and still accept mock contexts.
+- [Transient RPC targets](https://github.com/cloudflare/workerd/commit/05423555c44edd28487eac5e6ccfca5cf0f6759a).
+  A callback rejected before admission leaves the shared shutdown error intact.
+  Dispatch errors carry the actor ID. Only an in-flight callback holds local
+  activity. Retaining an idle target does not prevent hibernation. Cap’n Web
+  owns argument lifetimes here. The Rust bridge changes in `2614b6972` and
+  `9c3f80281` do not add a local Cap’n Proto disposal protocol.
+- The JSG error helper changes in `94517c7ac` require no change to SQLite,
+  alarm delivery or input gates.
 
 ## December 16, 2026 audit
 

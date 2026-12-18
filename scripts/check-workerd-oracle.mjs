@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { readFile, realpath } from "node:fs/promises";
+import { createRequire } from "node:module";
 
 const root = new URL("../", import.meta.url);
 const packageJson = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
@@ -7,6 +9,22 @@ if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) {
   throw new Error("package.json must pin workerd to an exact release");
 }
 const typesVersion = `5.${version.split(".").slice(1).join(".")}`;
+const require = createRequire(import.meta.url);
+const workerd = require("workerd");
+if (workerd.version !== version || require("@cloudflare/workers-types/package.json").version !== typesVersion) {
+  throw new Error(`Install workerd ${version} and @cloudflare/workers-types ${typesVersion} before conformance`);
+}
+
+// Both the SDK and conformance runners honour Miniflare's binary override.
+const binary = process.env.MINIFLARE_WORKERD_PATH ?? workerd.default;
+if ((await realpath(binary)) !== (await realpath(workerd.default))) {
+  throw new Error(`MINIFLARE_WORKERD_PATH must resolve to the pinned workerd ${version} for verification`);
+}
+const reported = execFileSync(binary, ["--version"], { encoding: "utf8" }).split(/\r?\n/)[0];
+if (reported !== `workerd ${workerd.compatibilityDate}`) {
+  throw new Error(`Unexpected workerd binary for ${version}: ${reported}`);
+}
+
 for (const path of [
   "package.json",
   "vendor/agents/package.json",
