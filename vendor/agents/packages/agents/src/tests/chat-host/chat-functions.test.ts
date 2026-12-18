@@ -4213,6 +4213,8 @@ describe("chat functions over a minimal host", () => {
     const stub = env.ChatTurnHostObject.getByName(crypto.randomUUID());
     const watched: Array<Record<string, unknown>> = [];
     const sent: Array<Record<string, unknown>> = [];
+    const early: Array<Record<string, unknown>> = [];
+    const waiting = recordingTab("tab-early", early);
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
     let requestId = "";
@@ -4222,8 +4224,12 @@ describe("chat functions over a minimal host", () => {
         requestId = await cutOffIntoBackoff(instance);
         instance.tabs.push(recordingTab("tab-watch", watched));
         // The next attempt streams some more and stays open.
-        instance.host.respond = async () =>
-          new ReadableStream({
+        instance.host.respond = async () => {
+          // A tab that reconnects before the new attempt streams must not
+          // be offered the old attempt's chunks as a fresh reply.
+          instance.tabs.push(waiting);
+          await resumeChat(instance.deps, instance.lane, waiting, "early");
+          return new ReadableStream({
             async start(controller) {
               controller.enqueue({ type: "text-start", id: "t2" } as never);
               controller.enqueue({
@@ -4237,6 +4243,7 @@ describe("chat functions over a minimal host", () => {
               controller.close();
             }
           });
+        };
         backdateTaskWake(state.storage, requestId);
         await state.storage.setAlarm(Date.now());
       }
@@ -4253,6 +4260,7 @@ describe("chat functions over a minimal host", () => {
         await instance.sessions.session("s1").getMessage("a1")
       ).toMatchObject({ parts: [{ type: "text", text: "Part" }] });
 
+      await replayTurn(instance.deps, waiting, requestId);
       const back = recordingTab("tab-back", sent);
       instance.tabs.push(back);
       await resumeChat(instance.deps, instance.lane, back, "p1", [requestId]);
@@ -4319,6 +4327,17 @@ describe("chat functions over a minimal host", () => {
       await instance.resultFor("r-next");
     });
     await alarm;
+    expect(early[0]).toMatchObject({
+      type: "cf_agent_stream_pending",
+      id: requestId
+    });
+    expect(early[1]).toMatchObject({
+      type: "cf_agent_stream_resuming",
+      id: requestId
+    });
+    expect(early.filter((frame) => frame.replay)).toEqual(
+      sent.filter((frame) => frame.replay)
+    );
   });
 
   it("the stored messages a recovery replay sends are the window the turn read, with no read of the whole chat", async () => {

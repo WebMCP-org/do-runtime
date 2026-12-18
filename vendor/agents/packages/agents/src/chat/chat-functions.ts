@@ -1469,12 +1469,11 @@ async function streamingTurn(
   if (!running) return null;
   const status = await deps.streams.status(chatTurnStreamId(running.runId));
   if (status?.state !== "streaming") return null;
-  // Its stream is open from before the host is asked for the reply. Until
-  // the reply starts there is nothing to offer: the tab waits, and is
-  // offered the stream at its first chunk or told there is none (#1784).
+  // A recovery reuses the stream. Its cursor includes prior attempts,
+  // whose chunks have already become the stored reply. Wait for this
+  // attempt's first chunk before offering its replay (#1784).
   const live = liveTurnsOf(deps.streams).get(deps.session ?? "");
-  return status.cursor > 0 ||
-    (live?.requestId === running.runId && live.replyId() !== undefined)
+  return live?.requestId === running.runId && live.replyId() !== undefined
     ? running.runId
     : null;
 }
