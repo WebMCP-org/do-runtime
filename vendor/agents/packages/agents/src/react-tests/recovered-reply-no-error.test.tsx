@@ -88,7 +88,7 @@ const frame = (
 
 const delta = (text: string) => ({ delta: text, id: "t0", type: "text-delta" });
 
-async function mount(name: string, retry = false) {
+async function mount(name: string, retry = false, messages: UIMessage[] = []) {
   const { agent, sentMessages, target } = createFakeAgent(name);
   /** The assistant bubbles of every render, as their texts. */
   const renders: string[][] = [];
@@ -103,7 +103,7 @@ async function mount(name: string, retry = false) {
       agent,
       retryUnacknowledgedKey: retry ? name : undefined,
       getInitialMessages: null,
-      messages: [] as UIMessage[],
+      messages,
       onError: (error) => void errors.push(error.message)
     });
     const bubbles = chat.messages
@@ -211,6 +211,50 @@ describe("a reply recovered after a restart, on the tab that asked", () => {
     errorSpy.mockRestore();
     cleanup();
   });
+
+  it.each(["delivered", "first", "empty", "stale"] as const)(
+    "checks the remounted chat's history before retrying (%s)",
+    async (mode) => {
+      const key = "remount-" + mode;
+      const earlier: UIMessage = { id: "prior", role: "assistant", parts: [] };
+      const chat = await mount(key, true, mode === "first" ? [] : [earlier]);
+      dispatch(chat.target, { type: "cf_agent_stream_resume_none" });
+      chat.click("send");
+      const request = (sent: string[]) =>
+        sent.find(
+          (raw) => JSON.parse(raw).type === "cf_agent_use_chat_request"
+        );
+      await vi.waitFor(() => expect(request(chat.sentMessages)).toBeDefined());
+      const original = request(chat.sentMessages)!;
+      const { init } = JSON.parse(original);
+      const sent = JSON.parse(init.body).messages as UIMessage[];
+      await cleanup();
+
+      // The connect snapshot passed before the hook mounted. History came
+      // from an RPC, and enough turns passed to evict the original receipt.
+      const probe = async (name: string, messages: UIMessage[]) => {
+        const h = await mount(name, true, messages);
+        const { probeId } = JSON.parse(h.sentMessages[0]);
+        dispatch(h.target, {
+          type: "cf_agent_stream_resume_none",
+          reason: "idle",
+          probeId
+        });
+        return request(h.sentMessages);
+      };
+      expect(await probe("other-" + key, sent)).toBeUndefined();
+      await cleanup();
+      const history =
+        mode === "delivered"
+          ? [...sent, { ...earlier, id: "later" }]
+          : mode === "stale"
+            ? [{ ...earlier, id: "old" }]
+            : [];
+      expect(await probe(key, history)).toBe(
+        mode === "delivered" ? undefined : original
+      );
+    }
+  );
 
   it.each([
     "lost",

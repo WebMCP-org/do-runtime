@@ -3368,8 +3368,11 @@ export function useAgentChat<
   // response cannot beat message-listener registration.
   useEffect(() => {
     if (!resume) return;
+    // The connect frame can precede this mount. The loaded history can
+    // still prove delivery after the server forgets the request's end.
+    customTransport.checkTranscript(initialMessagesRef.current, "initial");
     void resumeStream().catch(() => {});
-  }, [resume, resumeStream]);
+  }, [customTransport, resume, resumeStream]);
 
   // Flush an open edge that arrived while status/tool state was temporarily
   // ineligible. Full-lifetime resume settlement also calls the same runner.

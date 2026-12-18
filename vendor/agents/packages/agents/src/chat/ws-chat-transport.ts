@@ -160,11 +160,16 @@ export class WebSocketChatTransport<
     if (key) forgetSend(key, id);
   }
 
-  checkTranscript(messages: readonly UIMessage[]) {
+  checkTranscript(
+    messages: readonly UIMessage[],
+    source: "initial" | "live" = "live"
+  ) {
     const lost = this.pendingSend;
     if (
       lost &&
-      (messages.at(-1)?.id !== lost.previousId ||
+      // An initial list can be empty or stale. Only a live snapshot
+      // establishes that the conversation moved on without this user.
+      ((source === "live" && messages.at(-1)?.id !== lost.previousId) ||
         messages.some((m) => m.id === lost.user.id))
     )
       this.forgetPendingSend();
