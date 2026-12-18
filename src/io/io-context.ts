@@ -797,6 +797,7 @@ export class IoContext {
 
   #abortException: { readonly exception: unknown } | undefined;
   readonly #abortPromise: Promise<never>;
+  readonly #abortWaiters = new Set<(reason: unknown) => void>();
   readonly #rejectAbort: (exception: unknown) => void;
 
   /**
@@ -1051,6 +1052,20 @@ export class IoContext {
     return this.#abortPromise;
   }
 
+  // Racing each alarm step against the lifetime promise would retain one
+  // reaction per completed step until this actor is evicted. Keep only live waits.
+  async raceWithAbort<T>(work: Promise<T>): Promise<T> {
+    if (this.#abortException !== undefined) return Promise.race([work, this.#abortPromise]);
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    this.#abortWaiters.add(reject);
+    void work.then(resolve, reject);
+    try {
+      return await promise;
+    } finally {
+      this.#abortWaiters.delete(reject);
+    }
+  }
+
   /** ← `IoContext::getAbortReason()`: the original exception, before gate propagation. */
   getAbortReason(): unknown {
     return this.#abortException?.exception;
@@ -1081,6 +1096,7 @@ export class IoContext {
     this.#timeouts.cancelAll();
 
     this.#rejectAbort(exception);
+    for (const reject of this.#abortWaiters) reject(exception);
     this.#activityChanged();
   }
 

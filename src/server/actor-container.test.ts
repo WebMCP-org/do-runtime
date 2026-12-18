@@ -24,6 +24,7 @@ import type { Timer } from "../io/io-context";
 import { CanceledError } from "../io/io-gate";
 import type { SqlDatabase, SqlDatabaseProvider } from "../util/sqlite";
 import { RUNTIME_STORAGE_VERSION } from "../util/sqlite-migrations";
+import { AlarmScheduler } from "./alarm-scheduler";
 import { FacetDeletionReceiptStore } from "./facet-deletion";
 import type { ActorClassChannel } from "../io/io-channels";
 import type { IsolateChannelFactory } from "../api/worker-loader";
@@ -1777,6 +1778,66 @@ describe("alarms", () => {
     expect(await container.deliverAlarm(scheduled, 0)).toMatchObject({ outcome: "canceled" });
     expect(instance.alarmInfo).toHaveLength(1);
   });
+
+  test("a queued delivery cannot erase a replacement actor's alarm after shutdown", async () => {
+    const scheduler = new AlarmScheduler({
+      db: await createNodeSqlProvider().open("scheduler"),
+      timer: { ...timer, afterDelay: () => new Promise<void>(() => {}) },
+      getActor: () => {
+        throw new Error("the future alarm is not due");
+      },
+    });
+    const { container } = await counterContainer({
+      ports: { ...options().ports, alarms: scheduler.hooks("a") },
+    });
+
+    // The old actor has no alarm. Its stale delivery would reschedule null
+    // if allowed to arm after the replacement has scheduled a new wake.
+    const time = Date.now();
+    const admitted = container.deliverAlarm(time, 0);
+    container.abort("actor evicted");
+    scheduler.setAlarm("a", time + 60_000);
+    const result = await Promise.allSettled([admitted]);
+    expect(scheduler.getAlarm("a")).toBe(time + 60_000);
+    expect(result).toMatchObject([{ status: "rejected", reason: expect.any(Error) }]);
+    expect(container.quiescence().activityLeases).toBe(0);
+  });
+
+  test.each(["reschedule", "handler"])(
+    "shutdown releases duplicate deliveries during a stalled %s write",
+    async (phase) => {
+      const started = Promise.withResolvers<void>();
+      const blocked = Promise.withResolvers<void>();
+      const scheduleRun = vi.fn(() => {
+        started.resolve();
+        return blocked.promise;
+      });
+      const { container, stub, instance } = await counterContainer({
+        ports: { ...options().ports, alarms: { scheduleRun } },
+      });
+      const time = Date.now() + 60_000;
+      if (phase === "handler") {
+        scheduleRun.mockResolvedValueOnce(undefined);
+        await stub.arm(time);
+        vi.spyOn(instance, "alarm").mockImplementationOnce(() =>
+          instance.ctx.storage.setAlarm(time - 1),
+        );
+      }
+
+      const first = container.deliverAlarm(time, 0);
+      const second = container.deliverAlarm(time, 1);
+      await started.promise;
+      container.abort("actor evicted");
+      const broken = await container.onBroken.catch((error: unknown) => error);
+      const results = await Promise.race([Promise.allSettled([first, second]), portHop()]);
+      blocked.resolve();
+      const expected = phase === "handler"
+        ? { status: "fulfilled", value: { outcome: "aborted", retry: true } }
+        : { status: "rejected", reason: broken };
+      expect(results).toMatchObject([expected, expected]);
+      expect(container.quiescence().activityLeases).toBe(0);
+    },
+  );
 
   test("a completed delivery reports success and no retry", async () => {
     // ← the `.then` after `alarm(...)` (`api/global-scope.c++:589-591`).

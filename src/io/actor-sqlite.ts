@@ -928,6 +928,9 @@ export class ActorSqlite implements ActorCacheInterface {
   }
 
   armAlarmHandler(scheduledTime: number, currentTime: number): ArmAlarmResult {
+    // A delivery admitted before shutdown can resume on the old placement.
+    // Its stale metadata must never reschedule over the replacement's wake.
+    this.requireNotBroken();
     if (this.#inAlarmHandler) {
       throw new Error("armAlarmHandler() called while an alarm handler is already running");
     }

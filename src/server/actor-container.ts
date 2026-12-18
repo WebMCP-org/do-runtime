@@ -1625,7 +1625,7 @@ class ActorContainerImpl implements ActorContainer {
         const result = await this.#deliverAlarmImpl(delivery.scheduledTime, delivery.retryCount);
         // The deferred deleter writes after the handler's own output-gate wait.
         // Flush it before acknowledging success and admitting another delivery.
-        if (result.outcome === "ok") await this.#ctx.waitForOutputLocks();
+        if (result.outcome === "ok") await this.#waitForAlarmOutput();
         delivery.resolve(result);
       } catch (error) {
         delivery.reject(error);
@@ -1651,7 +1651,7 @@ class ActorContainerImpl implements ActorContainer {
         lock = granted;
         return this.#cache.abandonAlarm(scheduledTime);
       });
-      return await Promise.race([cleanup, this.onBroken]);
+      return await this.#ctx.raceWithAbort(cleanup);
     } finally {
       waiting.abort();
       lock?.release();
@@ -1731,7 +1731,7 @@ class ActorContainerImpl implements ActorContainer {
     if (armed.kind === "cancel") {
       // ← `CancelAlarmHandler` (`global-scope.c++:684-688`). Not a failure: SQLite has moved past
       // this alarm and has asked the scheduler to re-register the time it does hold.
-      await armed.cancel.waitBeforeCancel;
+      await this.#ctx.raceWithAbort(armed.cancel.waitBeforeCancel);
       return { outcome: "canceled", retry: false, retryCountsAgainstLimit: true };
     }
 
@@ -1748,10 +1748,9 @@ class ActorContainerImpl implements ActorContainer {
       let result: AlarmResult;
       try {
         // There is no V8 termination here; observe abort even when the handler returns normally.
-        await Promise.race([
+        await this.#ctx.raceWithAbort(
           this.#ctx.run(() => this.#runAlarmHandler(scheduledTime, retryCount)),
-          this.#ctx.onAbort(),
-        ]);
+        );
         result = { outcome: "ok", retry: false, retryCountsAgainstLimit: true };
       } catch (exception) {
         // ← the `.catch_` (`global-scope.c++:593-641`). "We assume that exceptions thrown during
@@ -1771,7 +1770,7 @@ class ActorContainerImpl implements ActorContainer {
       try {
         // ← `context.waitForOutputLocks()` (`global-scope.c++:645`), which is where a write the
         // handler did not await gets its chance to fail.
-        await this.#ctx.waitForOutputLocks();
+        await this.#waitForAlarmOutput();
       } catch (exception) {
         // ← the output-lock error branch (`:647-681`), whose
         // `shouldRetryCountsAgainstLimits` is `isUserGeneratedError` alone: a gate that broke
@@ -1794,6 +1793,12 @@ class ActorContainerImpl implements ActorContainer {
     } finally {
       armed.run.deferredDelete.drop();
     }
+  }
+
+  // An alarm write can hold the output gate on an unresponsive scheduler.
+  // Shutdown ends this placement even if that request never acknowledges.
+  #waitForAlarmOutput(): Promise<void> {
+    return this.#ctx.raceWithAbort(this.#ctx.waitForOutputLocks());
   }
 
   #runAlarmHandler(scheduledTime: number, retryCount: number): unknown {

@@ -61,6 +61,11 @@ records verification and the separate SDK review.
   can run a same-time rearm queued by the scheduler. Writing an unchanged
   timestamp to SQLite alone issues no new scheduling request. Workerd's
   per-request cancellation and drain have no local equivalent.
+- A delivery queued just before actor shutdown could read stale metadata
+  and clear the replacement's alarm. `armAlarmHandler` now checks the
+  cache before contacting the scheduler. Shutdown also releases callers
+  waiting on a stalled reschedule or handler write. The placement removes
+  each completed wait so a long-lived actor retains only active waits.
 
 ### SQL and Web APIs
 
