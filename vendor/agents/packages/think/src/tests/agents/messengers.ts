@@ -1,6 +1,8 @@
 import type { LanguageModel, ToolSet, UIMessage } from "ai";
 import { tool } from "ai";
 import { z } from "zod";
+import { getAgentByName } from "agents";
+import { env } from "cloudflare:workers";
 import type { ChatRecoveryContext, ChatRecoveryOptions } from "agents/chat";
 import type { Adapter, Chat, ChatInstance } from "chat";
 import { Message, parseMarkdown } from "chat";
@@ -428,9 +430,45 @@ export class ThinkMessengerDeliveryTestAgent extends Think {
   /** Read by an `async-config-…` agent's `configureChannels()`. */
   readonly #asyncVoice = "ASYNC VOICE";
 
+  private _credential?: string;
+
+  async configureExternalForTest(credential?: string) {
+    this._credential = credential;
+    await this.internal_reconcileChannels();
+    const surface = await this.internal_resolveMessengerDeliverySurface(
+      "fake",
+      "fake:dm-1"
+    );
+    await surface?.post("connected");
+    return Boolean(surface);
+  }
+
   // A native `async` override, as an app writes it: the Agent wraps such a
   // method to wait for the agent's start unless it is called from inside it.
   override async configureChannels(): Promise<ThinkChannels> {
+    if (this.name.startsWith("external-")) {
+      const credential = this._credential;
+      if (!credential) return {};
+      return {
+        fake: messengerChannel({
+          ...this._messengers().fake,
+          verifyWebhook: (request) =>
+            request.headers.get("authorization") === credential,
+          conversation: {
+            resolve: () =>
+              getAgentByName(
+                env.ThinkMessengerDeliveryTestAgent,
+                `none-${this.name}`
+              )
+          },
+          delivery: {
+            async onReplyComplete(text, event, surface) {
+              await surface.post(`${credential}:${event.thread.id}:${text}`);
+            }
+          }
+        })
+      };
+    }
     // An agent named `async-config-…` configures its channels
     // asynchronously, reading a private field before its first await.
     if (this.name.startsWith("async-config-")) {
@@ -515,7 +553,8 @@ export class ThinkMessengerDeliveryTestAgent extends Think {
         messages: this.messages.length
       });
     }
-    return this.name.startsWith("async-msgr-") ||
+    return this.name.startsWith("external-") ||
+      this.name.startsWith("async-msgr-") ||
       this.name.startsWith("none-") ||
       this.name.startsWith("configured-") ||
       this.name.startsWith("tg-configured-")

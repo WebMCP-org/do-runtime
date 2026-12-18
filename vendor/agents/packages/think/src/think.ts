@@ -2374,21 +2374,8 @@ export class Think<
           context
         );
       }
-      // As in 0.24: the channels and messengers, read once, on the root,
-      // after the session, the context blocks and the transcript: an
-      // override may read any of them.
-      if (this.parentPath.length === 0) {
-        const resolved = resolveChannels(
-          await this.configureChannels(),
-          this.getMessengers() as ThinkMessengers
-        );
-        this.#channels = resolved.channels;
-        const slot = this.#messengerSlot;
-        if (slot && slot.ids.length === 0) {
-          await slot.fill(resolved.messengers as ThinkMessengers);
-        }
-        this.#messengers = slot && slot.ids.length > 0 ? slot : undefined;
-      }
+      // Channel configuration may read the session, context and transcript.
+      await this.internal_reconcileChannels();
       this.#installProtocol();
       // What a release left, carried before the app's onStart (it may read a
       // submission): the request context; the submissions, a running one
@@ -4975,6 +4962,27 @@ export class Think<
   configureChannels(): ThinkChannels | Promise<ThinkChannels> {
     return {};
   }
+
+  /** Refresh a root's externally routed messengers after credentials change. */
+  async internal_reconcileChannels(): Promise<void> {
+    if (this.parentPath.length > 0) return;
+    const resolved = resolveChannels(
+      await this.configureChannels(),
+      this.getMessengers() as ThinkMessengers
+    );
+    const slot = this.#messengerSlot;
+    await slot?.fill(resolved.messengers as ThinkMessengers);
+    this.#channels = resolved.channels;
+    this.#messengers = slot && slot.ids.length > 0 ? slot : undefined;
+  }
+
+  async internal_resolveMessengerDeliverySurface(
+    channelId: string,
+    threadId: string
+  ): Promise<MessengerDeliverySurface | undefined> {
+    return this.#messengers?.deliverySurface(channelId, threadId);
+  }
+
   getScheduledTasks(): ThinkScheduledTasks | Promise<ThinkScheduledTasks> {
     return {};
   }

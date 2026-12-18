@@ -1,6 +1,7 @@
 import { RpcTarget } from "cloudflare:workers";
 import { TextSegmentJoiner } from "agents/chat";
 import type { UIMessage } from "ai";
+import type { FileUpload } from "chat";
 import type {
   ChatInterruptedInfo,
   ChatStartEvent,
@@ -37,6 +38,7 @@ export class TextStreamCallback extends RpcTarget implements StreamCallback {
   private readonly visibleSoftLimit?: number;
   private chatRequestId?: string;
   private closed = false;
+  private completed = false;
   private interrupted = false;
   private recoveredReplyDelivered = false;
   private error?: Error;
@@ -89,6 +91,10 @@ export class TextStreamCallback extends RpcTarget implements StreamCallback {
     this.close();
   }
 
+  wasCompleted(): boolean {
+    return this.completed;
+  }
+
   wasInterrupted(): boolean {
     return this.interrupted;
   }
@@ -100,7 +106,9 @@ export class TextStreamCallback extends RpcTarget implements StreamCallback {
 
   /** Ends a completed turn, streaming `emptyText` if it produced no text. */
   complete(): void {
-    if (!this.closed && this.emptyText !== undefined && !this.hasText()) {
+    if (this.closed) return;
+    this.completed = true;
+    if (this.emptyText !== undefined && !this.hasText()) {
       this.visibleChunks.push(this.emptyText);
     }
     this.close();
@@ -322,7 +330,10 @@ export interface MessengerDeliveryTarget {
 
 export interface MessengerDeliverySurface {
   post(
-    message: string | { markdown: string } | AsyncIterable<string>
+    message:
+      | string
+      | { markdown: string; files?: FileUpload[] }
+      | AsyncIterable<string>
   ): Promise<unknown>;
   startTyping?(status?: string): Promise<void>;
 }
@@ -335,6 +346,12 @@ export interface MessengerDeliveryPolicy {
     error: unknown,
     callback: TextStreamCallback
   ): boolean;
+  /** A follow-up on the same thread, after all reply text was posted. */
+  onReplyComplete?(
+    text: string,
+    event: MessengerEvent,
+    surface: MessengerDeliverySurface
+  ): Promise<void> | void;
   splitText?(text: string): string[];
   /**
    * How often, in milliseconds, the typing indicator is re-sent until the
@@ -471,6 +488,11 @@ export async function deliverMessengerReply(
       } else {
         await options.target.chat(userMessage, callback);
       }
+    } catch (error) {
+      // Bookkeeping after onDone cannot turn an answer into an interruption.
+      // Still await the post below so genuine provider failures are handled.
+      if (!callback.wasCompleted()) throw error;
+      options.policy?.isExpectedDeliveryCompletion?.(error, callback);
     } finally {
       restoreSurface?.();
     }
@@ -513,6 +535,16 @@ export async function deliverMessengerReply(
       await options.surface.post(chunk);
     }
     await onStage("completed");
+    try {
+      await options.policy?.onReplyComplete?.(
+        callback.textSoFar(),
+        snapshotEvent,
+        options.surface
+      );
+    } catch (error) {
+      // A failed follow-up must never prompt a second answer or apology.
+      options.policy?.isExpectedDeliveryCompletion?.(error, callback);
+    }
   } catch (error) {
     callback.fail(error);
     await post.catch(() => undefined);

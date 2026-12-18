@@ -104,7 +104,11 @@ export type MessengerRespondTo =
   | "mention"
   | "subscribed-thread";
 
-export type MessengerConversationMode = "self" | "thread";
+export type MessengerConversationMode =
+  | "self"
+  | "thread"
+  /** Route to an independent agent. The live adapter stays on this root. */
+  | { resolve(event: MessengerEvent): Promise<Required<MessengerThinkTarget>> };
 
 export type MessengerConversationTarget =
   | { target: "self" }
@@ -593,6 +597,15 @@ export class ThinkMessengerRuntime {
     event: MessengerEvent
   ): Promise<MessengerDeliveryTarget> {
     const conversation = definition.conversation ?? "thread";
+    if (typeof conversation === "object") {
+      const agent = await conversation.resolve(event);
+      return {
+        cancelChat: (id, reason) => agent.cancelChat(id, reason),
+        chat: (message, callback) => agent.chat(message, callback),
+        chatWithMessengerContext: (message, callback, context) =>
+          agent.chatWithMessengerContext(message, callback, context)
+      };
+    }
     const target =
       typeof conversation === "function"
         ? await conversation(event)

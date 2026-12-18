@@ -18,7 +18,12 @@
 import type { UIMessage } from "ai";
 import type { Adapter, Chat, Thread as ChatThread } from "chat";
 import type { ThinkHarness } from "agents/harness/think";
-import type { StreamCallback } from "../turn-types";
+import { RpcTarget } from "cloudflare:workers";
+import type {
+  ChatInterruptedInfo,
+  ChatStartEvent,
+  StreamCallback
+} from "../turn-types";
 import {
   chatSdkChannel,
   deliverToSurfaces,
@@ -123,11 +128,11 @@ class ChannelsStartedOnDemand extends Channels {
 export type ThinkMessengerChannels = {
   readonly channels: Channels;
   /**
-   * Mount the app's messengers, once: called when Think has started far
-   * enough to read them (after its session, context and transcript). With
-   * none, nothing is started and nothing is read or written.
+   * Mount messengers after the session, context and transcript are ready.
+   * Externally resolved messengers can be replaced after startup.
    */
   fill(messengers: ThinkMessengers): Promise<void>;
+  deliverySurface(id: string, thread: string): Promise<ChatThread | undefined>;
   /** Take a webhook for a messenger; `undefined` when none owns its path. */
   receive(request: Request): Promise<Response | undefined>;
   /** The messengers' ids. */
@@ -190,7 +195,7 @@ export function messengerChannels(options: {
   // Empty until `fill()`: the app's messengers are read once Think has
   // started far enough for its `getMessengers()` to run, after this was
   // installed.
-  const definitions: NormalizedMessengerDefinition[] = [];
+  let definitions: NormalizedMessengerDefinition[] = [];
   /**
    * The deliveries' first attempts of each operation, collected for every
    * answer waiting on it.
@@ -602,13 +607,14 @@ export function messengerChannels(options: {
 
   /**
    * Where an event's conversation is, as Think resolves it: here
-   * (`"self"`), or a sub-agent's turn this object posts the reply of.
+   * (`"self"`), or another agent whose reply this object posts.
    */
   async function conversationOf(
     definition: NormalizedMessengerDefinition,
     event: MessengerEvent
   ): Promise<Required<MessengerThinkTarget> | "self"> {
     const conversation = definition.conversation ?? "thread";
+    if (typeof conversation === "object") return conversation.resolve(event);
     const target =
       typeof conversation === "function"
         ? await conversation(event)
@@ -646,9 +652,13 @@ export function messengerChannels(options: {
     const retried = { interrupted: false, rest: "", failed: false };
     const follow = (callback: StreamCallback): StreamCallback => {
       let streamed = false;
-      return {
-        onStart: (start) => callback.onStart(start),
-        onEvent(json) {
+      // The target can live across an RPC boundary. Keep the callback's
+      // methods on the prototype so the remote agent can invoke them.
+      return new (class extends RpcTarget implements StreamCallback {
+        onStart(start: ChatStartEvent) {
+          return callback.onStart(start);
+        }
+        onEvent(json: string) {
           const chunk = JSON.parse(json) as { type?: string; delta?: string };
           if (retried.interrupted) {
             if (chunk.type === "text-delta") retried.rest += chunk.delta ?? "";
@@ -656,21 +666,23 @@ export function messengerChannels(options: {
           }
           if (chunk.type === "text-delta" && chunk.delta) streamed = true;
           return callback.onEvent(json);
-        },
-        onDone: () => (retried.interrupted ? undefined : callback.onDone()),
-        onError(error) {
+        }
+        onDone() {
+          if (!retried.interrupted) return callback.onDone();
+        }
+        onError(error: string) {
           if (!retried.interrupted) return callback.onError(error);
           retried.failed = true;
-        },
+        }
         // The sub-agent tries a cut model call again within the turn, and
         // goes on from where the cut attempt stopped. Before any text
         // there is nothing to end: the retry is the reply.
-        onInterrupted(info) {
+        onInterrupted(info?: ChatInterruptedInfo) {
           if (!streamed || retried.interrupted) return;
           retried.interrupted = true;
           return callback.onInterrupted?.(info);
         }
-      };
+      })();
     };
     await deliverMessengerReply({
       event,
@@ -679,7 +691,7 @@ export function messengerChannels(options: {
       snapshotEvent: serializableMessengerEvent(event),
       surface: thread,
       target: {
-        cancelChat: target.cancelChat,
+        cancelChat: (id, reason) => target.cancelChat(id, reason),
         chat: (message, callback) => target.chat(message, follow(callback)),
         chatWithMessengerContext: (message, callback, context) =>
           target.chatWithMessengerContext(message, follow(callback), context)
@@ -771,20 +783,29 @@ export function messengerChannels(options: {
       return definitions.map((definition) => definition.id);
     },
     async fill(messengers) {
-      if (definitions.length > 0) {
+      const declared = normalizeMessengers(messengers);
+      // Externally resolved conversations never mount a local Channels
+      // handler, so a new adapter can replace one whose token rotated.
+      if (
+        definitions.length > 0 &&
+        [...definitions, ...declared].some(
+          (definition) => typeof definition.conversation !== "object"
+        )
+      ) {
         throw new Error("The messengers are already mounted");
       }
-      const declared = normalizeMessengers(messengers);
       if (declared.some((definition) => definition.id === TURNS_KEY)) {
         throw new Error(`"${TURNS_KEY}" is reserved and is not a messenger id`);
       }
+      definitions = declared;
+      made = undefined;
       if (declared.length === 0) return;
       for (const definition of declared) {
+        if (typeof definition.conversation === "object") continue;
         channels.internal_addChannel(
           definition.id,
           channelOfMessenger(definition)
         );
-        definitions.push(definition);
       }
       // The start held back until there was a messenger to start for.
       await streams.startNow();
@@ -798,6 +819,12 @@ export function messengerChannels(options: {
       return options.kv.get<MessengerContext>(contextKey(messageId));
     },
     deliverRecoveredReply,
+    async deliverySurface(id, thread) {
+      if (!thread || !definitions.some((d) => d.id === id)) return undefined;
+      const current = chat();
+      await current.initialize();
+      return current.thread(thread);
+    },
     noticeSurface(id, thread) {
       const definition = definitions.find((d) => d.id === id);
       if (!definition || thread === undefined) return undefined;
@@ -824,7 +851,8 @@ export function messengerChannels(options: {
           request.clone() as Request
         );
         if (verdict instanceof Response) return verdict;
-        if (verdict === false) {
+        // A credential may have rotated while verification was pending.
+        if (verdict === false || !definitions.includes(definition)) {
           return new Response("Unauthorized", { status: 401 });
         }
       }

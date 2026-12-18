@@ -2436,6 +2436,41 @@ describe("think messengers core", () => {
     expect(callback.visibleLimitReached()).toBe(true);
   });
 
+  it("finishes split delivery once even when bookkeeping fails after onDone", async () => {
+    const posts: string[] = [];
+    await deliverMessengerReply({
+      event: baseEvent,
+      policy: {
+        visibleSoftLimit: 2,
+        splitText: (rest) => [rest],
+        onReplyComplete(text) {
+          posts.push(`complete:${text}`);
+        }
+      },
+      surface: {
+        async post(message) {
+          if (isAsyncIterable(message))
+            posts.push(...(await collectText(message)));
+          else
+            posts.push(
+              typeof message === "string" ? message : message.markdown
+            );
+        }
+      },
+      target: {
+        cancelChat() {},
+        async chat(_message, callback) {
+          await callback.onEvent(
+            JSON.stringify({ type: "text-delta", delta: "hello" })
+          );
+          await callback.onDone();
+          throw new Error("late bookkeeping failure");
+        }
+      }
+    });
+    expect(posts).toEqual(["he", "llo", "complete:hello"]);
+  });
+
   it("marks messenger reply fibers as streaming only when visible text starts", async () => {
     const stages: string[] = [];
     const posts: string[] = [];
@@ -2474,8 +2509,10 @@ describe("think messengers core", () => {
     const posts: string[] = [];
     const stages: string[] = [];
 
+    const onReplyComplete = vi.fn();
     await deliverMessengerReply({
       event: baseEvent,
+      policy: { onReplyComplete },
       onStage: (stage) => {
         stages.push(stage);
       },
@@ -2515,6 +2552,7 @@ describe("think messengers core", () => {
     // The one-shot delivery is checkpointed completed (recovery owns the WS
     // answer; this surface won't receive it).
     expect(stages).toContain("completed");
+    expect(onReplyComplete).not.toHaveBeenCalled();
   });
 
   it("posts only the apology, never an empty stream, when an interrupted turn has no text", async () => {
@@ -2776,9 +2814,11 @@ describe("think messengers core", () => {
     const policyErrors: string[] = [];
     const posts: unknown[] = [];
 
+    const onReplyComplete = vi.fn();
     await deliverMessengerReply({
       event: baseEvent,
       policy: {
+        onReplyComplete,
         isExpectedDeliveryCompletion(error) {
           policyErrors.push(
             error instanceof Error ? error.message : String(error)
@@ -2813,6 +2853,7 @@ describe("think messengers core", () => {
 
     expect(policyErrors).toEqual(["delivery failed", "delivery failed"]);
     expect(posts).toEqual(["hello", { markdown: ERROR_MESSENGER_RESPONSE }]);
+    expect(onReplyComplete).not.toHaveBeenCalled();
   });
 
   it("classifies messenger delivery failures", () => {
@@ -3154,6 +3195,53 @@ describe("messengers declared by what the subclass sets up", () => {
       `rootonly-${crypto.randomUUID()}`
     );
     await expect(child.getAdapterCalls()).resolves.toEqual([]);
+  });
+
+  it("rotates external messenger credentials without moving delivery off the root", async () => {
+    const name = `external-${crypto.randomUUID()}`;
+    const agent = await getAgentByName(
+      env.ThinkMessengerDeliveryTestAgent,
+      name
+    );
+    const send = async (token: string) => {
+      const response = await agent.fetch(
+        "https://example.com/messengers/fake/webhook",
+        {
+          body: JSON.stringify({
+            id: token,
+            text: "hello",
+            threadId: "fake:dm-1"
+          }),
+          headers: { authorization: token },
+          method: "POST"
+        }
+      );
+      return response.status;
+    };
+    expect(await agent.configureExternalForTest("first")).toBe(true);
+    expect(await send("first")).toBe(200);
+    expect(await agent.configureExternalForTest("second")).toBe(true);
+    expect(await send("first")).toBe(401);
+    expect(await send("second")).toBe(200);
+    expect(await agent.configureExternalForTest()).toBe(false);
+    expect((await agent.getAdapterCalls()).map((call) => call.content)).toEqual(
+      [
+        "connected",
+        "Got",
+        "Got it",
+        "first:fake:dm-1:Got it",
+        "connected",
+        "Got",
+        "Got it",
+        "second:fake:dm-1:Got it"
+      ]
+    );
+    expect(await agent.getModelLog()).toEqual([]);
+    const target = await getAgentByName(
+      env.ThinkMessengerDeliveryTestAgent,
+      `none-${name}`
+    );
+    expect(await target.getModelLog()).not.toEqual([]);
   });
 
   // The fixture's configureChannels() is a native `async` method, which the

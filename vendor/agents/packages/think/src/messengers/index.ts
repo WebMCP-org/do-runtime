@@ -39,6 +39,8 @@ export {
   TextStreamCallback
 } from "./delivery";
 
+export type { FileUpload as MessengerDeliveryFile } from "chat";
+
 export type {
   DeliverMessengerReplyOptions,
   DeliveryKind,
