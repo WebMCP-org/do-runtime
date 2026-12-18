@@ -17,7 +17,7 @@ commits change two tests and the flake log. The earlier
 [verification results](#local-verification) apply to the revisions named there.
 
 For the newer component base and [Rook #287](https://github.com/WebMCP-org/rook/pull/287),
-see the [separate 0.85 preview](../vendor/agents/docs/rook-0.37-migration.md#choose-the-matching-component-branch).
+see the [0.85 upgrade and real-Rook checks](rook-0.37-consumer-2026-12-18.md).
 
 ### Candidate verification
 

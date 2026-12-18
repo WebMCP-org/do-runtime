@@ -30,7 +30,7 @@ still declare the older SDK peers.
 | Local Rook branch                                    | Local design-system branch                     | Scope                                                                                                                                                                            |
 | ---------------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `alex/rook-agents-037-current` at `4b22a064a`        | `alex/agents-037-components-084` at `2e7e5178` | SDK upgrade alone, including the full [release rehearsal](../../../docs/cloudflare-sync-2026-12-18.md#candidate-verification).                                                   |
-| `alex/rook-agents-037-components-085` at `264e1b7c6` | `alex/agents-037-components-085` at `35ce2290` | Integration preview with [Rook #287](https://github.com/WebMCP-org/rook/pull/287) at `0b1ba0394` and [design-system #376](https://github.com/WebMCP-org/design-system/pull/376). |
+| `alex/rook-agents-037-components-085` at `4944b97cb` | `alex/agents-037-components-085` at `35ce2290` | Integration preview with [Rook #287](https://github.com/WebMCP-org/rook/pull/287) at `0b1ba0394` and [design-system #376](https://github.com/WebMCP-org/design-system/pull/376). |
 
 The 0.85 UI requires a Passwords settings host and removes
 `EmployeePasskeyVault`. Pairing it with the SDK-only branch produced three
@@ -52,35 +52,33 @@ in the tool result. Keep the replay, model history and credential tests
 together when changing this boundary.
 
 The 0.85 component build passed 801 component tests, 51 story tests and
-four focused Settings stories. Rook passed workflow validation and all
-35 tasks in `ci:verify` with 1,543 Vitest checks and 17 tooling tests.
-Two live Codex tests stayed off. After the two Playwright tests changed,
-lint and all 18 typecheck tasks passed again. On Chrome 159, the staging
-extension passed 15 application tests for
-Passwords and telemetry and three browser tests for passkeys, a second
-profile and saving logins. Retries were off. The preview still needs
-its own release and upgrade rehearsal before rollout. Keep it separate
-while #287 is under review.
+four focused Settings stories. At `264e1b7c6`, Chrome 159 passed 15
+application tests for Passwords and telemetry and three browser tests
+for passkeys, a second profile and saving logins. See the
+[0.85 verification report](../../../docs/rook-0.37-consumer-2026-12-18.md)
+for the subsequent changes, upgrade results and real-model prompts.
+Keep the two pairs separate while #287 is under review.
 
 Both pairs still report the [Effect and AI peer mismatches](../../../docs/cloudflare-sync-2026-12-18.md#local-verification)
 when running `pnpm peers check` in Rook.
 
-## What to adopt next
+## SDK features on the 0.85 branch
 
-- **MCP renewal.** Rook already handles initial consent and reconnects
-  failed servers in place. Catch [`MCPAuthorizationRequiredError`](../packages/agents/CHANGELOG.md#0340)
-  at the root when consent expires during a call. Offer renewal through
-  the existing UI and use `reconnectMcpServer(id)` for an explicit retry
-  of the connection. Test that renewing access never replays a tool that
-  may have written data.
-- **Connection failures.** The existing `useAgent` hook exposes
-  `connectionError` for a terminal close. Distinguish a refused connection
-  from waiting for the first directory state. The Chrome 145 timeout alone
-  does not establish which happened.
-- **Tracing.** [Think 0.26](../packages/think/CHANGELOG.md#0260) can export
-  model and tool spans directly. The opt-in exporter captures content by
-  default. Keep Rook's existing filters and test with `content: false`
-  before enabling another export path. Check for duplicate spans.
+- **MCP renewal.** When the root catches [`MCPAuthorizationRequiredError`](../packages/agents/CHANGELOG.md#0340),
+  it checks that the same grant is still pending and opens consent in
+  Chrome. The model sees a warning to check the result before trying
+  again. Rook never automatically repeats the interrupted tool call.
+  Settings can reopen pending consent or call `reconnectMcpServer(id)`
+  for a failed custom connector using its saved registration.
+- **Connection failures.** The directory uses `useAgent`'s
+  `connectionError` to show a retry action after a terminal close.
+  Retrying calls `agent.reconnect()` and preserves unsent drafts.
+  The SDK still handles transient disconnects.
+
+## Remaining decisions
+
+- **Tracing.** Coordinate [Think 0.26](../packages/think/CHANGELOG.md#0260)
+  with the existing Rook Cloud OTLP work before adding another exporter.
 - **Restart recovery.** Rook already marks its read-only workspace tool
   with `recovery: "rerun"`. Review other tools individually. Sending a
   message or submitting a form could repeat an external effect.
@@ -195,6 +193,8 @@ extension directory.
 ```sh
 pnpm exec playwright test --project=application --workers=1 --retries=0 \
   passwords.application agent-telemetry.application agent-telemetry-signals.application
+pnpm exec playwright test --project=application --workers=1 --retries=0 \
+  -g 'OAuth MCP|MCP OAuth'
 pnpm exec playwright test --project=browser --workers=1 --retries=0 \
   passkeys.browser second-profile.browser used-logins.browser
 ```
