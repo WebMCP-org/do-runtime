@@ -16,6 +16,9 @@ Rook's application code is unchanged since `f698b0030`. The follow-up
 commits change two tests and the flake log. The earlier
 [verification results](#local-verification) apply to the revisions named there.
 
+For the newer component base and [Rook #287](https://github.com/WebMCP-org/rook/pull/287),
+see the [separate 0.85 preview](../vendor/agents/docs/rook-0.37-migration.md#choose-the-matching-component-branch).
+
 ### Candidate verification
 
 The [SHA-256 file](cloudflare-sync-2026-12-18.sha256) identifies the nine
@@ -76,7 +79,12 @@ Across those five packages, 1,561 of 1,657 upstream files match byte for
 byte with the same file mode. Of the rest, 92 differ and four are omitted
 (the three Evalite files and a test importing an excluded payment example).
 The fork adds 45 files. The narrower [production count](cloudflare-sync-2026-12-17.md#how-much-fork-code-remains)
-is 50 TypeScript files, 2,710 added lines and 669 removed. The shared State
+is 50 TypeScript files, 2,710 added lines and 669 removed. At Rook's
+[published 0.32 pin](https://github.com/WebMCP-org/do-runtime/releases/tag/rook-sdk-c28192dcb392),
+the same measure was 74 files, 8,500 added and 4,330 removed
+(`sdk_delta be1749221ab3efc8be4e976d8e7d8344d1446032 c28192dcb392`).
+That reduces the production diff from 12,830 to 3,379 lines, about 74%.
+This measures maintenance scope. It says nothing about latency. The shared State
 write helper moves existing code, increasing the line diff while removing
 the second SQL write implementation. Shell stays at its previous pin.
 Browser Workspace is local.
