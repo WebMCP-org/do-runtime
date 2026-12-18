@@ -1110,19 +1110,21 @@ describe("onChatRecovery", () => {
       makeChunks(["Default behavior"], "assistant-default")
     );
     await agentStub.triggerInterruptedStreamCheck();
+    // The chat lane is idle until the scheduled continuation reaches it.
+    // Wait for the alarm to start the turn before waiting for it to finish.
+    await vi.waitFor(
+      async () => expect(await agentStub.getOnChatMessageCallCount()).toBe(1),
+      { timeout: 5_000 }
+    );
     await agentStub.waitForIdleForTest();
 
-    // Default: persist = true → partial should be saved
+    // The default keeps the partial and continues that same reply once.
     const messages = (await agentStub.getPersistedMessages()) as ChatMessage[];
-    const assistantMessages = messages.filter(
-      (m: ChatMessage) => m.role === "assistant"
-    );
-    expect(assistantMessages).toHaveLength(1);
-
-    // Default: continue = true → onChatMessage should have been called
-    const callCount =
-      (await agentStub.getOnChatMessageCallCount()) as unknown as number;
-    expect(callCount).toBeGreaterThanOrEqual(1);
+    expect(messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+    const reply = assistantText(messages, "assistant-default");
+    expect(reply).toContain("Default behavior");
+    expect(reply).toContain("Continued response.");
+    expect(await agentStub.getOnChatMessageCallCount()).toBe(1);
   });
 
   // ── Fiber-based recovery (via runFiber system) ────────────────
