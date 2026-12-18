@@ -1,42 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { createNodeSqlProvider } from "../../../../../../backends/node-sqlite";
-import type { Timer } from "../../../../../../src/io/io-context";
-import { createActorContainer } from "../../../../../../src/server/actor-container";
+import { lifecycleContainer } from "./lifecycle-container";
 import { AlarmContextObject } from "./lifecycle-alarm-context.actor";
 
 const DEADMAN_ALARM_DELAY_MS = 30_000;
 
-const timer: Timer = {
-  now: () => Date.now(),
-  afterDelay: (ms, signal) =>
-    new Promise<void>((resolve) => {
-      const handle = setTimeout(resolve, ms);
-      signal?.addEventListener("abort", () => clearTimeout(handle));
-    })
-};
-
-const noFacets = () => {
-  throw new Error("this test places no facets");
-};
-
 async function startObject() {
-  const container = await createActorContainer({
-    id: `alarm-context-${crypto.randomUUID()}`,
-    uniqueKey: "lifecycle-alarm-context",
-    exports: {},
-    env: {},
-    ports: {
-      sql: createNodeSqlProvider(),
-      alarms: { scheduleRun: () => Promise.resolve() },
-      facets: {
-        start: noFacets,
-        abort: noFacets,
-        deleteStorage: noFacets,
-        copyStorage: noFacets
-      },
-      timer
-    }
-  });
+  const container = await lifecycleContainer("lifecycle-alarm-context");
   const instance = await container.start(
     (ctx, env) => new AlarmContextObject(ctx, env)
   );
@@ -52,6 +21,22 @@ describe("Lifecycle alarm writes on do-runtime", () => {
 
     expect(result.errors).toEqual([]);
     expect(result.alarm).toBe(result.time);
+  });
+
+  it("reports a failed fallback write without masking the startup error", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const stub = await startObject();
+      await expect(stub.failStartupAndFallback()).rejects.toThrow(
+        "intentional startup failure"
+      );
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining("startup fallback alarm"),
+        new Error("fallback write rejected")
+      );
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("arms the failed-startup fallback behind an in-flight re-arm", async () => {

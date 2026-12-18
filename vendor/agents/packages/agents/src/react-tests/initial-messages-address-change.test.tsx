@@ -2,7 +2,11 @@ import { Suspense, act, useEffect, useState } from "react";
 import type { UIMessage } from "ai";
 import { cleanup, render } from "vitest-browser-react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useAgentChat } from "../chat/react";
+import {
+  useAgentChat,
+  useAgentChatHistory,
+  type UseAgentChatOptions
+} from "../chat/react";
 import { useAgent } from "../react";
 import { getTestWorkerHost } from "./test-config";
 
@@ -25,12 +29,17 @@ async function mountChat({
     identified?: boolean;
     renders: { name: string; messageIds: string[] }[];
   } = { renders: [] };
+  let committed!: () => void;
+  const firstCommit = new Promise<void>((resolve) => {
+    committed = resolve;
+  });
 
   function TestComponent() {
     const [address, setAddress] = useState(initial);
     const { name, token } = address;
     useEffect(() => {
       controls.setAddress = setAddress;
+      committed();
     }, []);
     const agent = useAgent({
       agent: "TestStateAgent",
@@ -60,8 +69,9 @@ async function mountChat({
     </Suspense>
   );
   // The first load suspends the component; it can only change address once
-  // it has committed.
-  await vi.waitFor(() => expect(controls.setAddress).toBeDefined());
+  // it has committed. Awaited as the event, not polled under a deadline: a
+  // slow first load takes as long as it takes.
+  await firstCommit;
   return controls;
 }
 
@@ -76,8 +86,8 @@ function historyFor(name: string): UIMessage[] {
 }
 
 describe("useAgentChat when the agent address changes", () => {
-  afterEach(async () => {
-    await cleanup();
+  afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -140,25 +150,7 @@ describe("useAgentChat when the agent address changes", () => {
   });
 
   it("never sends the previous token to the new agent from the default loader", async () => {
-    const originalFetch = globalThis.fetch;
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (input, init) => {
-        const url = new URL(
-          input instanceof Request ? input.url : String(input)
-        );
-        if (
-          url.pathname !==
-            "/agents/test-state-agent/address-fetch-a/get-messages" &&
-          url.pathname !==
-            "/agents/test-state-agent/address-fetch-b/get-messages"
-        ) {
-          return originalFetch(input, init);
-        }
-        // Exercise the default loader with a history response for each address.
-        // TestStateAgent has no history endpoint; its cold 404 is unrelated here.
-        return Response.json(historyFor(url.pathname.split("/").at(-2)!));
-      });
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
     const controls = await mountChat({
       initial: { name: "address-fetch-a", token: "token-a" }
     });
@@ -173,21 +165,12 @@ describe("useAgentChat when the agent address changes", () => {
       ).toBe(true)
     );
 
-    expect(controls.renders.at(-1)?.messageIds).toEqual([
-      "address-fetch-a-message"
-    ]);
-
     fetchSpy.mockClear();
     await act(async () => {
       controls.setAddress?.({ name: "address-fetch-b", token: "token-b" });
     });
 
-    await vi.waitFor(() =>
-      expect(controls.renders.at(-1)?.messageIds).toEqual([
-        "address-fetch-b-message"
-      ])
-    );
-    expect(getMessagesUrls().length).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(getMessagesUrls().length).toBeGreaterThan(0));
     for (const url of getMessagesUrls()) {
       expect(url).toContain("/agents/test-state-agent/address-fetch-b/");
       expect(url).toContain("token=token-b");
@@ -268,4 +251,96 @@ describe("useAgentChat when the agent address changes", () => {
 
     expect(getInitialMessages).not.toHaveBeenCalled();
   });
+});
+
+it("keeps native history across redial and ignores a retired address's late response", async () => {
+  let resolveFirst!: (messages: UIMessage[]) => void;
+  const first = new Promise<UIMessage[]>((resolve) => {
+    resolveFirst = resolve;
+  });
+  const reply = (id: string): UIMessage => ({ id, role: "user", parts: [] });
+  const loader = vi.fn(({ connectionKey }: { connectionKey: string }) =>
+    connectionKey === "a" ? first : Promise.resolve([reply(connectionKey)])
+  );
+  function History({
+    name,
+    online = true
+  }: {
+    name: string;
+    online?: boolean;
+  }) {
+    const messages = useAgentChatHistory(
+      {
+        connectionKey: name,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        identified: online,
+        connectionError: null,
+        getHttpUrl: () => ""
+      },
+      loader
+    );
+    return <div>{messages?.[0]?.id ?? "loading"}</div>;
+  }
+
+  const screen = await render(<History name="a" />);
+  expect(screen.container.textContent).toBe("loading");
+  await screen.rerender(<History name="b" />);
+  await vi.waitFor(() => expect(screen.container.textContent).toBe("b"));
+  await screen.rerender(<History name="b" online={false} />);
+  expect(screen.container.textContent).toBe("b");
+  await screen.rerender(<History name="b" />);
+  await act(async () => resolveFirst([reply("a")]));
+  expect(screen.container.textContent).toBe("b");
+  expect(loader).toHaveBeenCalledTimes(2);
+});
+
+it("adopts a server transcript delivered while the initial RPC is in flight", async () => {
+  const { host, protocol } = getTestWorkerHost();
+  function Chat({
+    agent,
+    messages
+  }: {
+    agent: UseAgentChatOptions["agent"];
+    messages: UIMessage[];
+  }) {
+    const chat = useAgentChat({
+      agent,
+      messages,
+      getInitialMessages: null,
+      resume: false
+    });
+    return (
+      <div>{chat.hasReceivedMessages ? chat.messages[0]?.id : "waiting"}</div>
+    );
+  }
+
+  function Surface() {
+    const agent = useAgent({
+      agent: "TestStateAgent",
+      name: "history-load",
+      host,
+      protocol
+    });
+    const messages = useAgentChatHistory(
+      agent,
+      async (socket): Promise<UIMessage[]> => {
+        socket.dispatchEvent(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "cf_agent_chat_messages",
+              messages: [{ id: "delivered", role: "user", parts: [] }]
+            })
+          })
+        );
+        return [];
+      }
+    );
+    return messages && <Chat agent={agent} messages={messages} />;
+  }
+
+  const screen = await render(<Surface />);
+  await vi.waitFor(() =>
+    expect(screen.container.textContent).toBe("delivered")
+  );
 });

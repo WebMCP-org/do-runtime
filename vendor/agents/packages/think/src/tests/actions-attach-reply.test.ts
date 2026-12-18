@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { env, exports } from "cloudflare:workers";
 import { getAgentByName } from "agents";
 import type { UIMessage } from "ai";
-import { acknowledgeStreamResume } from "./resume-handshake";
 
 const MSG_CHAT_REQUEST = "cf_agent_use_chat_request";
 const MSG_CHAT_RESPONSE = "cf_agent_use_chat_response";
@@ -24,7 +23,6 @@ async function connectWS(agentClass: string, room: string) {
   expect(res.status).toBe(101);
   const ws = res.webSocket as WebSocket;
   expect(ws).toBeDefined();
-  acknowledgeStreamResume(ws);
   ws.accept();
   return ws;
 }
@@ -296,15 +294,24 @@ describe("action reply attachments", () => {
     await closeWS(ws);
   });
 
-  it("treats attachReply from durable-pause approved actions as a no-op", async () => {
-    const agent = await freshAttachAgent(`ar-durable-${crypto.randomUUID()}`);
+  // Through a real turn: the call is parked by the model, not by running
+  // a compiled action tool by hand.
+  it("keeps no reply attachment from a durable-pause action a turn parked and an approve ran", async () => {
+    const agent = await freshAttachAgent(
+      `ar-durable-turn-${crypto.randomUUID()}`
+    );
     await agent.useDurablePauseActionForTest({ attachReply: true });
-    const parked = (await agent.parkDurablePauseForTest("hello")) as {
-      executionId?: string;
-    };
+    expect((await agent.testChat("call pauseAction")).done).toBe(true);
+    const [parked] = JSON.parse(
+      await agent.pendingApprovalsForTest()
+    ) as Array<{
+      executionId: string;
+    }>;
 
-    await agent.approveExecutionForTest(parked.executionId ?? "");
-
+    expect(await agent.approveExecutionForTest(parked.executionId)).toBe(
+      "paused-exec: hello"
+    );
+    expect(await agent.getDurablePauseExecCount()).toBe(1);
     expect(parseAttachments(await agent.replyAttachmentsJsonForTest())).toEqual(
       []
     );

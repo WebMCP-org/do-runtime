@@ -7,19 +7,20 @@
     "e2e": "node scripts/e2e.mjs"
   },
   "dependencies": {
+    "@cloudflare/computer": "0.10.0",
     "@cloudflare/think": "file:../../vendor/agents/packages/think",
     "@mcp-b/do-runtime": "workspace:*",
     "@modelcontextprotocol/server": "2.4.0",
     "@sqlite.org/sqlite-wasm": "3.53.4-build1",
     "agents": "file:../../vendor/agents/packages/agents",
-    "ai": "7.0.18",
+    "ai": "7.0.188",
     "capnweb": "0.12.0",
     "unenv": "2.0.0-rc.24",
     "zod": "4.6.4"
   },
   "devDependencies": {
     "@babel/plugin-proposal-decorators": "8.0.2",
-    "@cloudflare/workers-types": "5.20261031.1",
+    "@cloudflare/workers-types": "5.20261217.1",
     "chrome-types": "^0.1.447",
     "node-stdlib-browser": "1.3.1",
     "vite": "^8.3.0"

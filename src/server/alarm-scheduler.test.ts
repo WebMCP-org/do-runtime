@@ -22,6 +22,7 @@ import {
 } from "../browser/alarm-coordinator";
 import type { Timer } from "../io/io-context";
 import type { SqlDatabase } from "../util/sqlite";
+import { createActorContainer, noFacets } from "./actor-container";
 import type { AlarmResult, AlarmSchedulerOptions, AlarmTarget } from "./alarm-scheduler";
 import {
   ALARM_RETRY_MAX_TRIES,
@@ -892,6 +893,46 @@ describe("the retry ladder", () => {
 // Abandoning
 
 describe("abandonAlarm", () => {
+  test.each([false, true])(
+    "the actor's gated cleanup reaches the scheduler and survives restart (replacement: %s)",
+    async (replacement) => {
+      // Model a fresh placement after a terminal abort. Its SQLite alarm may be
+      // newer than the scheduler's if a previous move-later failed.
+      const finished = Promise.withResolvers<void>();
+      let started = false;
+      const context = await harness({
+        projectWake: async (_time, active) => {
+          if (active > 0) started = true;
+          else if (started) finished.resolve();
+        },
+      });
+      const { timer, actor, scheduler } = context;
+      const container = await createActorContainer({
+        id: "a",
+        uniqueKey: "alarm-cleanup-test",
+        exports: {},
+        env: {},
+        ports: { sql: createNodeSqlProvider(), timer, alarms: scheduler.hooks("a"), facets: noFacets },
+      });
+      await container.start(() => ({ alarm() {} }));
+      const stored = timer.now() + (replacement ? 60_000 : 0);
+      await container.run(() => container.state.storage.setAlarm(stored));
+      await container.waitOutputLocks();
+
+      actor.results = [{ outcome: "aborted", retry: false, retryCountsAgainstLimit: true }];
+      actor.abandonAlarm = (time) => container.abandonAlarm(time);
+      await fire(context);
+      await finished.promise;
+
+      const expected = replacement ? stored : null;
+      expect(scheduler.taskFailure()).toBeUndefined();
+      expect(await container.run(() => container.state.storage.getAlarm())).toBe(expected);
+      expect(scheduler.getAlarm("a")).toBe(expected);
+      expect((await restart(context)).scheduler.getAlarm("a")).toBe(expected);
+      expect(actor.deliveries).toHaveLength(1);
+    },
+  );
+
   test("a terminal ctx.abort abandons the alarm without retrying", async () => {
     // ← workerd 67dd86a, AlarmScheduler's ABORTED outcome branch.
     const context = await harness();

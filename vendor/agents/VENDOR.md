@@ -2,22 +2,23 @@
 
 Upstream: <https://github.com/cloudflare/agents>
 
-Release pin: `agents@0.32.0`
-(`be1749221ab3efc8be4e976d8e7d8344d1446032`).
+Release pin: `agents@0.37.1`
+(`4a34d575f859d6e65d786e386749d4a510c411d6`).
 
-The package versions match the 0.32 release:
+The package versions in this integration are
 
-- `agents@0.32.0`
-- `@cloudflare/think@0.23.0`
-- `@cloudflare/ai-chat@0.12.2`
+- `agents@0.37.1`
+- `@cloudflare/think@0.26.0`
+- `@cloudflare/ai-chat@0.13.0`
 - `@cloudflare/voice@0.5.0`
-- `@cloudflare/shell@0.5.0`
-- `@cloudflare/codemode@0.5.6`
+- `@cloudflare/shell@0.5.0` (retained from the 0.34.1 checkpoint)
+- `@cloudflare/codemode@0.5.10`
 
 `packages/browser-workspace` (`@mcp-b/browser-workspace`) is fork-owned and
 has no upstream counterpart, so syncs leave it alone.
 
-This fork contains only the package closure used by Rook. Compare future
+See the [upstream comparison](../../docs/cloudflare-sync-2026-12-18.md#reproduce-the-upstream-comparison) and
+[Rook migration guide](docs/rook-0.37-migration.md) before changing any consumer pin. Compare future
 upstream releases against the commit above, reconcile
 [current divergences](docs/fork-diff.md), update each affected row in place
 (remove retired rows; Git preserves history), then run `pnpm build && pnpm check &&

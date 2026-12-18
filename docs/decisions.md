@@ -8,8 +8,8 @@ the index the citations resolve to, not a second specification.
 Workerd line citations throughout the source use release `v1.20260713.1`, commit
 `03c396e9b14ea5644dfcfb696086d8df040a4efc` of
 [cloudflare/workerd](https://github.com/cloudflare/workerd). The conformance
-oracle is pinned separately to release `v1.20261031.1`, commit
-`8119fd824c29ba4a877824b01ebb0b5dbefe444c`.
+oracle is pinned separately to release `v1.20261217.1`, commit
+`12d79f4236ce9115700f348e7fb9dbd31246c6fc`.
 The [workerd sync audit](workerd-sync.md) records the reviewed changes and
 remaining host-engine differences. New source comments name their upstream
 commit when the July line baseline no longer applies.
@@ -88,6 +88,12 @@ sockets dispatch `webSocketMessage`, `webSocketClose`, and `webSocketError`
 through fresh entries on the owning container. Handler promises may overlap;
 `blockConcurrencyWhile()` is the explicit serialization boundary.
 
+Actor scopes expose a WebSocket prototype whose `close` accepts a pair half.
+Agents wraps `close` on each managed connection to remember host rejection
+and calls the prototype method to reach the original. A native browser or
+Node method rejects a pair half as an illegal receiver. The actor prototype
+keeps these methods separate from the host's network sockets.
+
 The runtime owns `WebSocketPair`, tags, attachments, auto-responses, timeouts,
 and the live per-container registry. A host that may evict a container mirrors
 accepted sockets through `ports.hibernation` and passes them back through
@@ -107,6 +113,12 @@ earlier queued frame order.
 An alarm interrupted by `ctx.abort()` reports `aborted` and normally retries.
 `ctx.abort(reason, { retryAlarm: false })` abandons that alarm; a newer queued
 alarm survives abandonment and restart.
+
+For a committed move to a later alarm, `storage.sync()` waits for the
+corresponding scheduling attempt to settle, including coalesced moves.
+Deletion can finish without that wait. Abandonment holds the input gate,
+flushes writes and either confirms a durable clear or republishes the
+replacement before returning (workerd `b55dcfa6` and `7f905c44`).
 
 ### §1.9 `waitUntil`
 

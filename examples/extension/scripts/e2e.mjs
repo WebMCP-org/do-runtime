@@ -214,6 +214,24 @@ async function wakeJournal(key) {
   return (await chrome.storage.local.get(key))[key] ?? null;
 }
 
+/** Interrupt just the next nonempty alarm projection before it is durable. */
+async function interruptWake(worker, refusal) {
+  await worker.evaluate(
+    ({ key, refusal }) => {
+      const save = chrome.storage.local.set.bind(chrome.storage.local);
+      chrome.storage.local.set = async (items, ...args) => {
+        const projection = items[key]?.projection;
+        if (projection?.when == null) return save(items, ...args);
+        chrome.storage.local.set = save;
+        if (refusal) throw new Error(refusal);
+        globalThis.__heldProjection = projection;
+        return new Promise(() => {});
+      };
+    },
+    { key: WAKE_JOURNAL, refusal },
+  );
+}
+
 /**
  * Stop the extension service worker the way Chrome's idle timeout does. Chrome
  * keeps the worker's target across the restart, so Playwright's existing handle
@@ -355,6 +373,9 @@ async function main() {
     const synced = await op(popup, "sdkState");
     check("the Agents client received state over a live socket", synced.value, 3);
 
+    check("a rejected socket returned the host close code", await op(popup, "sdkRejectedCall"), 4001);
+    check("its queued RPC left the counter unchanged", (await op(popup, "snapshot")).value, 3);
+
     const called = await op(popup, "sdkIncrement");
     check("the Agents client called a decorated method", called, 4);
 
@@ -482,12 +503,35 @@ async function main() {
     //    in Agent storage, then the whole host is removed, and no host
     //    operation is sent until well past its time: the physical alarm must
     //    recreate the host, and the new Worker's scheduler must deliver it.
-    const childArmedFor = await op(popup, "armSubAgentWake", [5000]);
+    // Stop the service worker before the first wake reaches the journal.
+    // The offscreen document has to send it again or closing that document
+    // leaves no physical alarm capable of bringing it back.
+    await interruptWake(worker);
+    const [childArmedFor, interrupted] = await Promise.all([
+      op(popup, "armSubAgentWake", [5000]),
+      pollEvaluate(worker, () => globalThis.__heldProjection, Boolean, ALARM_TIMEOUT_MS).then(
+        async (projection) => {
+          await stopServiceWorker(context, extensionId);
+          return projection;
+        },
+      ),
+    ]);
     if (typeof childArmedFor !== "number") {
       fail("a sub-agent answers its scheduled time", String(childArmedFor));
     } else {
       pass(`a sub-agent answers its scheduled time (${childArmedFor - Date.now()}ms out)`);
     }
+
+    check(
+      "Chrome interrupted the sub-agent wake",
+      interrupted.when,
+      Math.floor(childArmedFor / 1000) * 1000,
+    );
+    check(
+      "the replacement service worker journaled the same generation",
+      (await popup.evaluate(wakeJournal, WAKE_JOURNAL)).projection.generation,
+      interrupted.generation,
+    );
 
     const armedFor = await op(popup, "armWake", [5000]);
     if (typeof armedFor !== "number") fail("armWake answers a scheduled time", String(armedFor));
@@ -632,6 +676,7 @@ async function main() {
       await stopRelay(relay.process);
     }
 
+    const expectedReply = Array.from({ length: 12 }, (_, index) => `chunk${index + 1} `).join("");
     const completedThink = await op(popup, "submitThink", [
       "completed",
       "Complete one deterministic turn.",
@@ -646,8 +691,9 @@ async function main() {
       ),
     );
     check("Think completed one assistant response", completedThinkStatus.assistantMessages, 1);
+    check("Think kept the complete model output", completedThinkStatus.assistantText, expectedReply);
     check("the Think model completed once", completedThinkStatus.inferenceCompletions, 1);
-    check("the Think turn left no recovery fiber", completedThinkStatus.fiberRows, 0);
+    check("the Think turn left no open task", completedThinkStatus.openTasks, 0);
 
     const toolTurn = await op(popup, "submitThink", ["tools", "Create a checkpoint", "tool-turn"]);
     const toolStatus = await pollOp(popup, "thinkStatus", ["tools"], (status) =>
@@ -702,21 +748,24 @@ async function main() {
       ["stopped"],
       (status) =>
         status.emittedChunks >= 2 &&
-        status.fiberRows > 0 &&
+        status.openTasks > 0 &&
         status.submissions.some(
           (submission) =>
             submission.submissionId === stoppedThink.submissionId &&
             submission.status === "running",
         ),
     );
-    check("Think exposed durable work while streaming", runningThinkStatus.fiberRows > 0, true);
+    check("Think exposed durable work while streaming", runningThinkStatus.openTasks > 0, true);
     await op(popup, "stopThink", ["stopped"]);
+    // A task can already be aborted while the stream is still unwinding.
+    // Wait for Think to store the partial before checking its contents.
     const stoppedThinkStatus = await pollOp(
       popup,
       "thinkStatus",
       ["stopped"],
       (status) =>
-        status.fiberRows === 0 &&
+        status.openTasks === 0 &&
+        status.assistantMessages === 1 &&
         status.submissions.some(
           (submission) =>
             submission.submissionId === stoppedThink.submissionId &&
@@ -725,7 +774,9 @@ async function main() {
     );
     check(
       "Think Stop retained its partial assistant text",
-      stoppedThinkStatus.assistantText.length > 0,
+      stoppedThinkStatus.assistantText.length > 0 &&
+        stoppedThinkStatus.assistantText.length < expectedReply.length &&
+        expectedReply.startsWith(stoppedThinkStatus.assistantText),
       true,
     );
     check(
@@ -748,7 +799,7 @@ async function main() {
     );
     check("Think admitted work after Stop", afterStopThinkStatus.inferenceStarts, 2);
     check("the post-Stop turn completed once", afterStopThinkStatus.inferenceCompletions, 1);
-    check("the post-Stop turn left no recovery fiber", afterStopThinkStatus.fiberRows, 0);
+    check("the post-Stop turn left no open task", afterStopThinkStatus.openTasks, 0);
 
     await op(popup, "startThink", [
       "recovery",
@@ -758,9 +809,9 @@ async function main() {
       popup,
       "thinkStatus",
       ["recovery"],
-      (status) => status.emittedChunks >= 3 && status.fiberRows > 0,
+      (status) => status.emittedChunks >= 3 && status.openTasks > 0,
     );
-    check("Think persisted a recoverable in-flight fiber", beforeRecovery.fiberRows > 0, true);
+    check("Think persisted a recoverable in-flight task", beforeRecovery.openTasks > 0, true);
     await worker.evaluate(async () => chrome.offscreen.closeDocument());
     await ensureHost(popup);
     const recoveredThinkStatus = await pollOp(
@@ -768,7 +819,7 @@ async function main() {
       "thinkStatus",
       ["recovery"],
       (status) =>
-        status.fiberRows === 0 && status.recoveryCount === 1 && status.inferenceCompletions === 1,
+        status.openTasks === 0 && status.recoveryCount === 1 && status.inferenceCompletions === 1,
     );
     check(
       "Think invoked recovery once after Worker teardown",
@@ -795,8 +846,7 @@ async function main() {
     check(
       "recovery retained the exact durable prefix and complete continuation",
       recoveredThinkStatus.assistantText,
-      recoveredThinkStatus.recoveryPartial +
-        Array.from({ length: 12 }, (_, index) => `chunk${index + 1} `).join(""),
+      recoveredThinkStatus.recoveryPartial + expectedReply,
     );
 
     const finalStatus = await op(popup, "status");
@@ -815,15 +865,31 @@ async function main() {
     //    the delivery is acknowledged the test only reads extension storage
     //    from the popup, which wakes nothing, so only the watchdog alarm can
     //    restart the coordinator's `fire()`, the one path that clears it.
+
+    // The last Think status can resolve before its wake is acknowledged.
+    // Let that delivery finish before stopping the worker on the counter's.
+    await pollEvaluate(
+      popup,
+      wakeJournal,
+      (journal) => journal?.delivery === null,
+      BOOT_TIMEOUT_MS,
+      WAKE_JOURNAL,
+    );
     const beforeHeld = await op(popup, "snapshot");
     await worker.evaluate(() => {
       globalThis.__stoppedServiceWorker = true;
     });
     const heldFor = await op(popup, "armWake", [2000, HELD_DELIVERY_MS]);
+    // The SDK stores whole seconds. Match the counter wake itself and its
+    // generation before stopping the coordinator.
+    const heldAt = Math.floor(heldFor / 1000) * 1000;
     const delivering = await pollEvaluate(
       popup,
       wakeJournal,
-      (journal) => journal?.delivery != null,
+      (journal) =>
+        journal?.delivery != null &&
+        journal.projection.when === heldAt &&
+        journal.delivery.generation === journal.projection.generation,
       ALARM_TIMEOUT_MS,
       WAKE_JOURNAL,
     );
@@ -836,18 +902,18 @@ async function main() {
       delivering.delivery.wake,
     );
     await stopServiceWorker(context, extensionId);
-    // The running delivery stays projected at its alarm's own time, which the
-    // SDK rounds down to the second, so it bounds the hold better than heldFor.
     check(
       "the service worker stopped while the delivery was held",
-      Date.now() < delivering.projection.when + HELD_DELIVERY_MS,
+      Date.now() < heldAt + HELD_DELIVERY_MS,
       true,
     );
     try {
       await pollEvaluate(
         popup,
         wakeJournal,
-        (journal) => journal?.delivery === null,
+        (journal) =>
+          journal?.delivery === null &&
+          (journal.projection.when === null || journal.projection.when > heldAt),
         BOOT_TIMEOUT_MS,
         WAKE_JOURNAL,
       );
@@ -867,6 +933,25 @@ async function main() {
       afterHeld.events.filter((event) => event.kind === "sdk-schedule" && event.at >= heldFor)
         .length,
       1,
+    );
+
+    // A refused journal write breaks the root. A replacement must still
+    // be able to open the files of the children that were live at the time.
+    const children = await op(popup, "subAgents");
+    const refusal = "refused wake journal write";
+    await interruptWake(worker, refusal);
+    try {
+      await op(popup, "armWake", [5000]);
+      fail("the failed wake write reached the caller");
+    } catch (error) {
+      check("the failed wake write reached the caller", String(error).includes(refusal), true);
+    }
+    check("the failed wake broke the actor", (await op(popup, "status")).placed, false);
+    const reopened = await op(popup, "subAgents");
+    check(
+      "the replacement root reopened the same children",
+      JSON.stringify(reopened),
+      JSON.stringify(children.map((child) => ({ ...child, value: child.value + 1 }))),
     );
   } catch (error) {
     fail("the run threw", error?.stack ?? String(error));

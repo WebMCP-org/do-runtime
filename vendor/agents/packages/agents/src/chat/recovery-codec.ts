@@ -15,7 +15,6 @@
 
 import { getPartialStreamText } from "./message-builder";
 import type { MessagePart } from "./message-builder";
-import type { RecoveryPartial } from "./recovery-engine";
 
 /**
  * Whether a reconstructed AI SDK `UIMessage` parts array carries any settled
@@ -37,19 +36,20 @@ export function partialHasSettledToolResults(parts: MessagePart[]): boolean {
     const record = part as Record<string, unknown>;
     const type = typeof record.type === "string" ? record.type : "";
     if (!(type.startsWith("tool-") || type === "dynamic-tool")) return false;
-    if ("output" in record || "result" in record) return true;
     const state = typeof record.state === "string" ? record.state : "";
+    // A failure or a denial is the call's final word, whatever came before.
+    if (state === "output-error" || state === "output-denied") return true;
+    // What a streaming tool reported while it ran is not its result.
+    if (record.preliminary === true) return false;
     return (
-      state === "output-available" ||
-      state === "output-error" ||
-      state === "output-denied"
+      "output" in record || "result" in record || state === "output-available"
     );
   });
 }
 
 /**
  * Reconstructs the partial assistant state of an interrupted turn from its
- * stored `ResumableStream` chunk bodies (oldest-first).
+ * stored `ReplyStreams` chunk bodies (oldest-first).
  */
 export interface ChatRecoveryCodec {
   /**
@@ -59,6 +59,26 @@ export interface ChatRecoveryCodec {
    * never names a part type.
    */
   toRecoveryPartial(bodies: string[]): RecoveryPartial;
+  /**
+   * Whether a stored chunk of this wire `type` is a **progress milestone** — a
+   * started text/reasoning segment or a settled tool input/output — that should
+   * always credit the host's recovery no-progress window (#1637). The chunk-type
+   * list lives HERE (the codec owns the chunk vocabulary). A `undefined` type (a
+   * non-JSON / typeless body) is never progress.
+   */
+  isProgressChunk(type: string | undefined): boolean;
+  /**
+   * Whether a stored chunk of this wire `type` is **mid-segment streaming
+   * content** — a delta extending an already-started segment (text/reasoning
+   * body, partial tool input). On its own a delta is too granular to credit per
+   * token, but a long single segment that produces only deltas (no new
+   * milestone) must still register forward progress across repeated crashes, or
+   * its no-progress window can false-fire while content is genuinely streaming.
+   * Hosts credit these through a time throttle. Disjoint from
+   * {@link isProgressChunk}; a
+   * `undefined` type is never streaming content.
+   */
+  isStreamingContentChunk(type: string | undefined): boolean;
 }
 
 /**
@@ -86,7 +106,97 @@ export class AISDKRecoveryCodec implements ChatRecoveryCodec {
       hasSettledToolResults: partialHasSettledToolResults(parts)
     };
   }
+
+  isProgressChunk(type: string | undefined): boolean {
+    return (
+      type === "text-start" ||
+      type === "reasoning-start" ||
+      type === "tool-input-available" ||
+      type === "tool-output-available" ||
+      type === "tool-output-error" ||
+      type === "tool-output-denied"
+    );
+  }
+
+  isStreamingContentChunk(type: string | undefined): boolean {
+    return (
+      type === "text-delta" ||
+      type === "reasoning-delta" ||
+      type === "tool-input-delta"
+    );
+  }
+}
+
+/**
+ * Whether a stream chunk must reach storage at once, not with the next
+ * packed segment.
+ *
+ * - A settled tool result (`tool-output-available`, `-error`, `-denied`)
+ *   records a finished side effect or a user's denial. Lost to an eviction,
+ *   recovery would run the tool a second time.
+ * - `tool-input-available` is the call itself, written just before the tool
+ *   runs. A tool can run for a long time with no further chunk, and lost to
+ *   an eviction the transcript would hold no trace that a call was made and
+ *   may have had side effects. Stored, recovery settles it as an error that
+ *   says so.
+ * - `tool-approval-request` waits for a user. The reply is stored when its
+ *   stream ends, so until then this chunk is the only record that the
+ *   approval was asked for.
+ * - `steering-message` is a user's message added to the running turn (AI SDK
+ *   steering). Clients see it at once; lost to an eviction, the user's words
+ *   would be missing from the recovered transcript.
+ *
+ * Both chat hosts ask this for every chunk they store.
+ */
+export function chunkMustBeStoredNow(type: string | undefined): boolean {
+  return (
+    type === "tool-input-available" ||
+    type === "tool-approval-request" ||
+    type === "tool-output-available" ||
+    type === "tool-output-error" ||
+    type === "tool-output-denied" ||
+    type === "steering-message"
+  );
+}
+
+/** Stream chunks that frame a reply and carry nothing of it. */
+const FRAMING_CHUNK_TYPES = new Set([
+  "start",
+  "start-step",
+  "finish-step",
+  "finish",
+  "error",
+  "abort",
+  "message-metadata"
+]);
+
+/**
+ * Whether a stream chunk carries part of the reply: text, reasoning, a tool
+ * call or its result, a file, a source or data. A provider that fails sends
+ * only framing chunks and an `error`, so this is the first point where a
+ * model call is known to have returned a reply.
+ */
+export function chunkCarriesContent(type: string | undefined): boolean {
+  return type !== undefined && !FRAMING_CHUNK_TYPES.has(type);
 }
 
 /** Shared stateless {@link AISDKRecoveryCodec} instance. */
 export const aiSdkRecoveryCodec = new AISDKRecoveryCodec();
+
+/**
+ * A reconstructed orphaned-stream partial. The engine seam is deliberately
+ * **wire-vocabulary-agnostic**: `text` is the accumulated assistant text and
+ * `parts` is OPAQUE to the engine (`unknown[]`) — each host casts it back to its
+ * own message-part vocabulary (AI SDK `UIMessage` parts, AG-UI tool parts, …).
+ * The single fact the engine needs about parts — does the partial carry settled
+ * (non-idempotent) tool work that must survive a `{ persist: false }` recovery
+ * (#1631)? — is precomputed by the {@link ChatRecoveryCodec} as
+ * `hasSettledToolResults`. So the engine never imports a part vocabulary; the
+ * codec owns it (see `partialHasSettledToolResults` in `recovery-codec.ts` for
+ * the AI SDK codec's implementation of that predicate).
+ */
+export type RecoveryPartial = {
+  text: string;
+  parts: unknown[];
+  hasSettledToolResults: boolean;
+};

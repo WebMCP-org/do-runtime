@@ -9,11 +9,13 @@ type AddInput = {
     a: number;
     /** Second number */
     b: number;
+    [key: string]: unknown;
 }
 type AddOutput = unknown
 type GreetInput = {
     /** Name to greet */
     name: string;
+    [key: string]: unknown;
 }
 type GreetOutput = unknown
 

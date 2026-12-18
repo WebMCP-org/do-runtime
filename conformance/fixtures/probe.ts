@@ -252,6 +252,7 @@ export class Probe extends DurableObject<ProbeEnv> {
   // Each method registers a reaction and returns before it runs. A failed write
   // is journaled in memory, so the reading request reports it.
   #reactionErrors: string[] = [];
+  #observedFirstWrite = false;
   #deferred: PromiseWithResolvers<string> | undefined;
   #noteReaction = (error: unknown): void => {
     this.#reactionErrors.push(String(error));
@@ -265,10 +266,15 @@ export class Probe extends DurableObject<ProbeEnv> {
     return "returned";
   }
   detachedTimerReaction(): string {
+    this.#observedFirstWrite = false;
     void this.ctx.storage
       .put("t1", "a")
       .then(async () => {
-        await scheduler.wait(20);
+        // Give the competing RPC a chance to observe the prefix even if
+        // dispatch takes longer than one timer. Always cross a real timer.
+        do {
+          await scheduler.wait(10);
+        } while (!this.#observedFirstWrite);
         await this.ctx.storage.put("t2", "b");
       })
       .catch(this.#noteReaction);
@@ -288,11 +294,14 @@ export class Probe extends DurableObject<ProbeEnv> {
     return "returned";
   }
   armDeferredReaction(): string {
+    this.#observedFirstWrite = false;
     this.#deferred = Promise.withResolvers<string>();
     void this.#deferred.promise
       .then(async (value) => {
         await this.ctx.storage.put("d1", value);
-        await scheduler.wait(10);
+        do {
+          await scheduler.wait(10);
+        } while (!this.#observedFirstWrite);
         await this.ctx.storage.put("d2", value);
       })
       .catch(this.#noteReaction);
@@ -302,8 +311,9 @@ export class Probe extends DurableObject<ProbeEnv> {
     this.#deferred?.resolve(value);
     return "fired";
   }
-  async readReactions(keys: string[]): Promise<{ values: unknown[]; errors: string[] }> {
+  async readReactions(keys: string[], releaseTimer = false): Promise<{ values: unknown[]; errors: string[] }> {
     const stored = await this.ctx.storage.get(keys);
+    if (releaseTimer) this.#observedFirstWrite = true;
     return { values: keys.map((key) => stored.get(key) ?? null), errors: this.#reactionErrors };
   }
 
@@ -324,6 +334,20 @@ export class Probe extends DurableObject<ProbeEnv> {
     await scheduler.wait(10);
     await this.ctx.storage.put("afterWait", "ok");
     return (await this.ctx.storage.get<string>("afterWait")) ?? "MISSING";
+  }
+
+  /** ← workerd 62816f967, scheduler-test.js. No exception conversion on the pre-aborted path. */
+  async schedulerAlreadyAborted(): Promise<boolean[]> {
+    const exact: boolean[] = [];
+    for (const reason of [{ message: "already aborted" }, null]) {
+      try {
+        await scheduler.wait(10, { signal: AbortSignal.abort(reason) });
+        exact.push(false);
+      } catch (error) {
+        exact.push(error === reason);
+      }
+    }
+    return exact;
   }
 
   /** Real cancellation follows abort algorithms, independently of source event listeners. */
@@ -817,6 +841,40 @@ export class Probe extends DurableObject<ProbeEnv> {
       foreignKeyCheck: attempt("PRAGMA foreign_key_check"),
       quickCheck: attempt("PRAGMA quick_check"),
       optimize: attempt("PRAGMA optimize"),
+    };
+  }
+
+  /** ← workerd 6bf27f03, sql-test.js. All iterators share the query. */
+  sqlCursorClose(): Record<string, unknown> {
+    const sql = this.ctx.storage.sql;
+    const query = "SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3";
+    const cursor = sql.exec(query);
+    const raw = cursor.raw();
+    const rows = cursor[Symbol.iterator]();
+    const first = raw.next().value;
+    const read = cursor.rowsRead;
+    cursor.close();
+    cursor.close();
+    cursor[Symbol.dispose]();
+    let oneFailed = false;
+    try {
+      cursor.one();
+    } catch (error) {
+      oneFailed = error instanceof Error && error.message.includes("got no results");
+    }
+    const disposed = sql.exec(query);
+    disposed[Symbol.dispose]();
+    return {
+      first,
+      rawDone: raw.next().done,
+      rowsDone: rows.next().done,
+      done: cursor.next().done,
+      remaining: cursor.toArray(),
+      oneFailed,
+      columns: cursor.columnNames,
+      readUnchanged: cursor.rowsRead === read,
+      written: cursor.rowsWritten,
+      disposed: disposed.next().done,
     };
   }
 
@@ -1377,6 +1435,14 @@ export class Probe extends DurableObject<ProbeEnv> {
     if (closeOnConnect !== undefined) {
       // A handler that rejects the socket it just accepted: own close before the 101 goes out.
       await this.ctx.storage.delete("wsCloseOnConnect");
+      // Agents wraps close() to track host rejection, then invokes the platform
+      // method on the pair half. The prototype call must bypass the wrapper.
+      Object.defineProperty(server, "close", {
+        configurable: true,
+        value(code: number, reason: string) {
+          WebSocket.prototype.close.call(server, code, reason);
+        },
+      });
       server.close(closeOnConnect.code, closeOnConnect.reason);
     }
     return new Response(null, { status: 101, webSocket: client });
@@ -1385,6 +1451,151 @@ export class Probe extends DurableObject<ProbeEnv> {
   /** The next upgrade accepts its socket, closes it, and only then returns the 101. */
   async closeNextConnect(code: number, reason: string): Promise<void> {
     await this.ctx.storage.put("wsCloseOnConnect", { code, reason });
+  }
+
+  /** ← workerd 7e5a277b, websocket-handlers-test.js, handlerPosition. */
+  async socketHandlerPosition(): Promise<string[]> {
+    const [client, server] = socketPair();
+    client.accept();
+    server.accept();
+    const order: string[] = [];
+    const received = Promise.withResolvers<void>();
+    server.addEventListener("message", () => {
+      order.push("first");
+    });
+    server.onmessage = () => {
+      order.push("replaced");
+    };
+    server.addEventListener("message", () => {
+      order.push("last");
+      received.resolve();
+    });
+    server.onmessage = function (this: unknown, event: MessageEvent) {
+      order.push(`${event.data}:${this === globalThis ? "global" : String(this)}`);
+    };
+    client.send("middle");
+    await received.promise;
+    client.close(1000);
+    server.close(1000);
+    return order;
+  }
+
+  /** ← workerd 1749c93c and b58aedb7. Submit all frames under one output lock. */
+  async socketWriteBatch(
+    mode: "classic" | "classic-default" | "hibernatable-send" | "hibernatable-receive",
+  ) {
+    const [sender, peer] = socketPair();
+    const frames: unknown[] = [];
+    const closed = Promise.withResolvers<void>();
+    if (mode === "hibernatable-receive") {
+      this.ctx.acceptWebSocket(peer);
+      peer.serializeAttachment({ id: "batch" });
+    } else {
+      if (mode !== "classic-default") peer.binaryType = "arraybuffer";
+      peer.addEventListener("message", (event) => {
+        frames.push(event.data);
+      });
+      peer.addEventListener("close", (event) => {
+        frames.push({ code: event.code, reason: event.reason, wasClean: event.wasClean });
+        closed.resolve();
+      });
+    }
+    if (mode === "hibernatable-send") this.ctx.acceptWebSocket(sender);
+    else sender.accept();
+
+    const write = this.ctx.storage.put("ws-output", true);
+    const amounts = [sender.bufferedAmount];
+    const bytes = new Uint8Array([99, 1, 2, 3, 99]);
+    // Separate parts force a real asynchronous read in Node, even for ten bytes.
+    const slice = new Blob([..."_0123456789_"]).slice(1, -1);
+    // The byte count comes from the Blob payload, even with an own size property.
+    Object.defineProperty(slice, "size", { value: 0 });
+    for (const data of [
+      "é🪶",
+      bytes.subarray(1, 4),
+      slice,
+      "next",
+      new Blob(),
+      new DataView(bytes.buffer, 2, 2),
+      new Uint8Array([6]).buffer,
+      "end",
+    ]) {
+      sender.send(data);
+      amounts.push(sender.bufferedAmount);
+    }
+    bytes.fill(0);
+    sender.close(4001, "done");
+    const afterClose = captureError(() => sender.send("late"))?.name;
+    amounts.push(sender.bufferedAmount);
+    await write;
+    if (mode === "hibernatable-receive") return { amounts, afterClose };
+
+    // The output lock can clear, but nothing reads the pair until accept().
+    await this.ctx.storage.sync();
+    await scheduler.wait(1);
+    const waiting = sender.bufferedAmount;
+    peer.accept();
+    await closed.promise;
+    // Decode after close so Blob conversion cannot reorder the observations.
+    const delivered = [];
+    for (const frame of frames) {
+      if (frame instanceof Blob) {
+        delivered.push({ blob: [...new Uint8Array(await frame.arrayBuffer())] });
+      } else if (frame instanceof ArrayBuffer) {
+        delivered.push({ buffer: [...new Uint8Array(frame)] });
+      } else delivered.push(frame);
+    }
+    return { amounts, afterClose, waiting, drained: sender.bufferedAmount, delivered };
+  }
+
+  /** A queued close advances the classic read loop only after the preceding message. */
+  async replyBeforeSocketClose() {
+    const [sender, peer] = socketPair();
+    sender.accept();
+    peer.accept();
+    const events: unknown[] = [];
+    const replies: unknown[] = [];
+    const echoed = Promise.withResolvers<void>();
+    peer.addEventListener("message", () => {
+      events.push(["message", peer.readyState, captureError(() => peer.send("reply"))]);
+    });
+    peer.addEventListener("close", () => {
+      events.push(["close", peer.readyState, captureError(() => peer.send("late"))?.name ?? null]);
+    });
+    sender.addEventListener("message", (event) => {
+      replies.push(event.data);
+    });
+    sender.addEventListener("close", () => echoed.resolve());
+    sender.send("first");
+    sender.close(4001, "done");
+    await echoed.promise;
+    return { events, replies, drained: peer.bufferedAmount };
+  }
+
+  async socketWriteSequence() {
+    const [unused, other] = socketPair();
+    const send = captureError(() => unused.send("too early"));
+    const close = captureError(() => other.close());
+    // A rejected write must not consume the peer or claim its read loop.
+    this.ctx.acceptWebSocket(other);
+    unused.accept();
+    const [sender, peer] = socketPair();
+    sender.accept();
+    peer.accept();
+    const events: unknown[] = [];
+    const ended = Promise.withResolvers<void>();
+    peer.addEventListener("close", (event) => {
+      events.push([event.code, event.wasClean, peer.readyState]);
+    });
+    sender.addEventListener("close", (event) => {
+      events.push([event.code, event.wasClean, sender.readyState]);
+      ended.resolve();
+    });
+    const reason = captureError(() => sender.close(undefined, "reason"));
+    sender.close();
+    const invalid = captureError(() => sender.close(1005));
+    await ended.promise;
+    return { send, close, reason, invalid, events };
   }
 
   acceptanceSemantics(): Record<string, unknown> {
@@ -1404,6 +1615,10 @@ export class Probe extends DurableObject<ProbeEnv> {
     this.ctx.acceptWebSocket(client, ["client-half"]);
     server.accept();
 
+    const [left, right] = socketPair();
+    this.ctx.acceptWebSocket(left);
+    const bothHibernatable = captureError(() => this.ctx.acceptWebSocket(right));
+
     const [usedPeer, usedServer] = socketPair();
     usedPeer.accept();
     const usedPair = captureError(() => this.ctx.acceptWebSocket(usedServer));
@@ -1413,6 +1628,7 @@ export class Probe extends DurableObject<ProbeEnv> {
       classicThenHibernation,
       hibernationThenClassic,
       clientHalfAccepted: this.ctx.getTags(client),
+      bothHibernatable,
       usedPair,
     };
   }
@@ -1485,6 +1701,58 @@ export class Probe extends DurableObject<ProbeEnv> {
       freshArray: a !== b,
       sameObjects: a.includes(first) && a.includes(second) && a.includes(third),
     };
+  }
+
+  // ← workerd 46d3b421, websocket-accept-limit-test.js. Hold both ends
+  // so garbage collection cannot release any slots during the check.
+  async classicSocketCapacity() {
+    for (let i = 0; i < 16_384; i++) {
+      const [left, right] = socketPair();
+      left.accept();
+      right.accept();
+      this.#capacityClients.push(left, right);
+    }
+    const [extra, peer] = socketPair();
+    const full = captureError(() => extra.accept());
+    const first = this.#capacityClients[0]!;
+    const repeated = captureError(() => first.accept());
+    const [, hibernatable] = socketPair();
+    const independent = captureError(() => this.ctx.acceptWebSocket(hibernatable));
+
+    // Both slots return once the reply has been written and read.
+    const closed = Promise.withResolvers<void>();
+    first.addEventListener("close", () => closed.resolve());
+    first.close(4001);
+    await closed.promise;
+    await scheduler.wait(1);
+    const recovered = captureError(() => {
+      extra.accept();
+      peer.accept();
+    });
+    const [last] = socketPair();
+    return { full, repeated, independent, recovered, fullAgain: captureError(() => last.accept()) };
+  }
+
+  async halfOpenSocket() {
+    const [sender, peer] = socketPair();
+    sender.accept();
+    peer.accept({ allowHalfOpen: true });
+    peer.accept();
+    const events: unknown[] = [];
+    const ended = Promise.withResolvers<void>();
+    peer.addEventListener("close", () => {
+      events.push(peer.readyState);
+      peer.send("last");
+      peer.close(4002);
+    });
+    sender.addEventListener("message", (event) => events.push(event.data));
+    sender.addEventListener("close", (event) => {
+      events.push(event.code);
+      ended.resolve();
+    });
+    sender.close(4001);
+    await ended.promise;
+    return events;
   }
 
   socketCapacity(): CapturedError | null {

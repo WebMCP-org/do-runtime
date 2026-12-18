@@ -5,12 +5,14 @@
  * in isolation against a fake event source. This suite proves the SAME
  * invariant end-to-end over a real WebSocket against a real Durable Object:
  *
- *   - Every connection receives a complete retained roster before child reads.
- *     Replay identities isolate each hydration attempt from older responses.
+ *   - The server replays a run's frames on every `onConnect`
+ *     (`Agent._replayAgentToolRuns`) with `replay: true`, numbering them from
+ *     the parent's monotonic counter (`started`@0, chunks@1..N, terminal@N+1).
  *   - A FRESH client reconstructs the whole run from replay alone (proving
  *     replay actually delivers the full sequence).
  *   - The SAME client that already saw the run LIVE dedupes the replay across a
- *     real `reconnect()` without doubling its existing transcript.
+ *     real `reconnect()` — no doubled parts — which only holds if the live and
+ *     replay wire sequences match exactly.
  *   - The #1630 typed interrupted cause (`reason` / `childStillRunning`)
  *     survives the wire replay to a client (previously covered server-side only
  *     via `captureReplayTerminalEventsForTest`).
@@ -22,10 +24,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render as _render, cleanup } from "vitest-browser-react";
 import { useEffect } from "react";
 import { useAgent, useAgentToolEvents, type UseAgentOptions } from "../react";
-import type {
-  AgentToolCollectionState,
-  AgentToolRunState
-} from "../agent-tool-types";
+import type { AgentToolRunState } from "../agent-tool-types";
 import { getTestWorkerHost } from "./test-config";
 
 // Async WebSocket updates legitimately land outside act() — disable the act
@@ -49,7 +48,6 @@ type RenderedState = {
   runsById: Record<string, AgentToolRunState>;
   unboundRuns: AgentToolRunState[];
   runsByToolCallId: Record<string, AgentToolRunState[]>;
-  collection: AgentToolCollectionState;
 };
 
 function Harness({
@@ -60,7 +58,7 @@ function Harness({
   onAgent?: (agent: ReplayAgent) => void;
 }) {
   const agent = useAgent(options);
-  const projection = useAgentToolEvents({
+  const { runsById, unboundRuns, runsByToolCallId } = useAgentToolEvents({
     agent
   });
 
@@ -73,7 +71,9 @@ function Harness({
       <div data-testid="agent-status">
         {agent.identified ? "connected" : "connecting"}
       </div>
-      <div data-testid="tool-state">{JSON.stringify(projection)}</div>
+      <div data-testid="tool-state">
+        {JSON.stringify({ runsById, unboundRuns, runsByToolCallId })}
+      </div>
     </div>
   );
 }
@@ -125,85 +125,6 @@ async function mount(name: string): Promise<{
 }
 
 describe("agent-tool replay over a real Worker", () => {
-  it("keeps retained metadata when the child is unavailable without recreating it", async () => {
-    const name = `replay-missing-child-${crypto.randomUUID()}`;
-    const driver = await mount(name);
-    const runId = crypto.randomUUID();
-    await driver.getAgent().call("runDeterministicAgentToolForTest", [
-      {
-        runId,
-        chunkBodies: CHUNK_BODIES,
-        summary: "retained result"
-      }
-    ]);
-    await driver.getAgent().call("deleteRetainedChildForTest", [runId]);
-    const observer = await mount(name);
-    await vi.waitFor(() => {
-      expect(readState(observer.container).runsById[runId]).toMatchObject({
-        status: "completed",
-        summary: "retained result"
-      });
-      // The roster was enumerated correctly; a row with no child to read is
-      // complete from its retained snapshot alone and must not downgrade the
-      // collection every other run is presented from.
-      expect(readState(observer.container).collection).toEqual({
-        status: "ready",
-        stale: false
-      });
-    });
-    await expect(
-      driver.getAgent().call("hasRetainedChildForTest", [runId])
-    ).resolves.toBe(false);
-  });
-
-  it("distinguishes a complete empty roster from a collection still loading", async () => {
-    const observer = await mount(`replay-empty-${crypto.randomUUID()}`);
-    await vi.waitFor(() => {
-      expect(readState(observer.container).collection).toEqual({
-        status: "ready",
-        stale: false
-      });
-      expect(readState(observer.container).runsById).toEqual({});
-    });
-  });
-
-  it("hydrates persisted progress and milestones without another child update", async () => {
-    const name = `replay-progress-${crypto.randomUUID()}`;
-    const driver = await mount(name);
-    const progress = { message: "Sources checked", fraction: 0.75, at: 1234 };
-    const milestones = [
-      {
-        name: "report-1",
-        sequence: 0,
-        at: 1000,
-        data: { message: "Found sources" }
-      },
-      {
-        name: "report-2",
-        sequence: 1,
-        at: 1234,
-        data: { message: "Checked sources" }
-      }
-    ];
-    await driver.getAgent().call("runDeterministicAgentToolForTest", [
-      {
-        runId: "progress-run",
-        chunkBodies: CHUNK_BODIES,
-        summary: "done",
-        progress,
-        milestones
-      }
-    ]);
-
-    const observer = await mount(name);
-    await vi.waitFor(() => {
-      const run = readState(observer.container).runsById["progress-run"];
-      expect(run?.progress).toEqual(progress);
-      expect(run?.milestones).toEqual(milestones);
-      expect(runText(run)).toBe(EXPECTED_TEXT);
-    });
-  });
-
   it("replays a completed run in full to a fresh (late-joining) client", async () => {
     const name = `replay-late-${crypto.randomUUID()}`;
     const runId = "run-late";

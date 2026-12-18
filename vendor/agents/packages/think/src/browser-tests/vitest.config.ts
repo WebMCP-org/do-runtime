@@ -33,12 +33,18 @@ export default defineConfig({
       "ai",
       "ai/test",
       "process",
-      "yaml"
+      "buffer",
+      "zod",
+      "agents > yaml"
     ]
   },
   resolve: {
     conditions: ["worker", ...defaultClientConditions],
     alias: [
+      {
+        find: "cloudflare:workers",
+        replacement: here("../../../../../../src/api/cloudflare-workers.ts")
+      },
       {
         find: "@mcp-b/do-runtime/gate",
         replacement: here("../../../../../../src/gate.ts")

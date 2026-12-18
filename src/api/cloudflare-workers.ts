@@ -22,9 +22,8 @@
  *
  * Everything else upstream exports is ported too, per the package README's rule
  * that consumer count is not the filter: `RpcStub`, `RpcPromise`, `RpcProperty`,
- * `ServiceStub`, `waitUntil`, `cache`, `tracing` and `abortIsolate`. Each of
- * those is a named throwing boundary, and each throw says which layer owns the
- * thing that is missing rather than that it is missing.
+ * `ServiceStub`, `waitUntil`, `cache`, `tracing` and `abortIsolate`. Unavailable
+ * facilities throw at the boundary. Tracing works with or without a recorder.
  *
  * **The one thing to know before wiring this in.** `RpcTarget` is declared here,
  * as upstream declares it — capnweb's own documentation says "on Cloudflare
@@ -273,6 +272,15 @@ function isThenable(value: unknown): boolean {
  */
 export class RpcTarget {}
 
+// ← workerd 6bc4cfbd9, src/per_isolate/entrypoints.ts. Declare the fields
+// without emitting own properties that would shadow a subclass's accessors.
+// Set invokes setters and ignores getter-only properties even in strict mode.
+const setEntrypointField = Reflect.set;
+function initializeEntrypoint(self: RpcTarget, ctx: unknown, env: unknown): void {
+  setEntrypointField(self, "ctx", ctx);
+  setEntrypointField(self, "env", env);
+}
+
 /**
  * ← `DurableObject` (`cloudflare/internal/workers.d.ts`; public shape in
  * `@cloudflare/workers-types`).
@@ -288,25 +296,23 @@ export class RpcTarget {}
  * over RPC." The extension shim had them public.
  */
 export class DurableObject<Env = unknown, Props = unknown> extends RpcTarget {
-  protected ctx: DurableObjectState<Props>;
-  protected env: Env;
+  declare protected ctx: DurableObjectState<Props>;
+  declare protected env: Env;
 
   constructor(ctx: DurableObjectState<Props>, env: Env) {
     super();
-    this.ctx = ctx;
-    this.env = env;
+    initializeEntrypoint(this, ctx, env);
   }
 }
 
 /** ← `WorkerEntrypoint`. */
 export class WorkerEntrypoint<Env = unknown, Props = unknown> extends RpcTarget {
-  protected ctx: ExecutionContext<Props>;
-  protected env: Env;
+  declare protected ctx: ExecutionContext<Props>;
+  declare protected env: Env;
 
   constructor(ctx: ExecutionContext<Props>, env: Env) {
     super();
-    this.ctx = ctx;
-    this.env = env;
+    initializeEntrypoint(this, ctx, env);
   }
 }
 
@@ -322,13 +328,12 @@ export class WorkerEntrypoint<Env = unknown, Props = unknown> extends RpcTarget 
  * subclass.
  */
 export class WorkflowEntrypoint<Env = unknown, T = unknown> extends RpcTarget {
-  protected ctx: ExecutionContext;
-  protected env: Env;
+  declare protected ctx: ExecutionContext;
+  declare protected env: Env;
 
   constructor(ctx: ExecutionContext, env: Env) {
     super();
-    this.ctx = ctx;
-    this.env = env;
+    initializeEntrypoint(this, ctx, env);
   }
 
   run(_event: Readonly<WorkflowEvent<T>>, _step: WorkflowStep): Promise<unknown> {
@@ -404,11 +409,17 @@ function boundaryObject<T extends object>(message: string): T {
 
 export const cache: CacheContext = boundaryObject(CACHE_UNIMPLEMENTED_MESSAGE);
 
+type SpanScalar = boolean | number | string;
+type SpanAttribute = SpanScalar | (SpanScalar | null)[];
+
 /** The host owns sampling and recording. The runtime owns span lifetimes and scope. */
 export interface WorkerSpanRecorder {
   readonly isTraced: boolean;
   spanContext(): SpanContext;
-  setAttribute(key: string, value: boolean | number | string): void;
+  setAttribute(key: string, value: SpanScalar): void;
+  // Existing recorders and their export policies accept only scalars.
+  setAttributeArray?(key: string, value: readonly (SpanScalar | null)[]): void;
+  addLink?(link: TracingSpanLink): void;
   setStatus(status: TracingSpanStatus): void;
   updateName(name: string): void;
   recordException(exception: unknown): void;
@@ -421,6 +432,65 @@ const SPAN_CONSTRUCTION = Symbol("Span");
 function reportWorkerRecorderFailure(): void {
   // Recorder errors can contain operation data. Report only the failure.
   globalErrorHandler(new Error("Worker span recorder failed"));
+}
+
+// ← workerd 9a70081b8, f2b9e95f6, b0c24aead. Arrays are homogeneous.
+// Read each element once, including holes, before the next attribute getter.
+function copySpanAttribute(value: unknown): SpanAttribute | undefined {
+  if (value === undefined) return;
+  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+    return value;
+  }
+  if (!Array.isArray(value)) return `${value}`;
+  const length = value.length;
+  if (length > 512) return;
+  const copy: (SpanScalar | null)[] = [];
+  let kind: string | undefined;
+  for (let i = 0; i < length; i++) {
+    const item: unknown = value[i];
+    if (item === undefined || item === null) {
+      copy.push(null);
+      continue;
+    }
+    if (typeof item !== "boolean" && typeof item !== "number" && typeof item !== "string") return;
+    kind ??= typeof item;
+    if (typeof item !== kind) return;
+    copy.push(item);
+  }
+  return copy;
+}
+
+// ← workerd 8555115b0, 2d6f0beef, tracing.c++ toSpanLink(). Copy only
+// supported fields. The caller's drop count is neither trusted nor read.
+function copySpanLink(link: TracingSpanLink): TracingSpanLink | undefined {
+  const context = link?.context;
+  if (!context) return;
+  const { traceId, spanId, traceFlags } = context;
+  if (
+    typeof traceId !== "string" || !/^[a-f0-9]{32}$/i.test(traceId) ||
+    typeof spanId !== "string" || !/^[a-f0-9]{16}$/i.test(spanId) ||
+    !Number.isInteger(traceFlags) || traceFlags < 0 || traceFlags > 255
+  ) return;
+  const attributes: Record<string, boolean | number | string> = Object.create(null);
+  let droppedAttributesCount = 0;
+  const input = link.attributes;
+  if (input && typeof input === "object") {
+    for (const key of Object.keys(input)) {
+      const value = input[key];
+      if (value === undefined) continue;
+      if (key && (typeof value === "string" || typeof value === "number" || typeof value === "boolean")) {
+        attributes[key] = value;
+      } else {
+        droppedAttributesCount++;
+      }
+    }
+  }
+  if ((/^0+$/.test(traceId) || /^0+$/.test(spanId)) && !Object.keys(attributes).length) return;
+  return {
+    context: { traceId: traceId.toLowerCase(), spanId: spanId.toLowerCase(), traceFlags },
+    attributes,
+    droppedAttributesCount,
+  };
 }
 
 class Span {
@@ -439,16 +509,45 @@ class Span {
     return { ...(this.#record((recorder) => recorder.spanContext()) ?? INVALID_SPAN_CONTEXT) };
   }
 
-  setAttribute(key: string, value: boolean | number | string): this {
-    if (!this.#ended) this.#record((recorder) => recorder.setAttribute(key, value));
+  addLink(link: TracingSpanLink): this {
+    if (!this.isTraced) return this;
+    const copy = copySpanLink(link);
+    if (copy && !this.#ended) this.#record((recorder) => recorder.addLink?.(copy));
     return this;
   }
 
-  setAttributes(attributes: Record<string, boolean | number | string | undefined>): this {
-    if (this.#ended || !this.recorder) return this;
-    for (const [key, value] of Object.entries(attributes)) {
-      if (value !== undefined) this.setAttribute(key, value);
+  addLinks(links: readonly TracingSpanLink[]): this {
+    if (!this.isTraced || !Array.isArray(links)) return this;
+    // ← 446a6aef5. Reject oversized batches before invoking any element getters.
+    const length = links.length;
+    if (length > 512) return this;
+    for (let i = 0; i < length && this.isTraced; i++) this.addLink(links[i]);
+    return this;
+  }
+
+  #recordAttribute(key: string, value: SpanAttribute | undefined): void {
+    if (this.#ended || value === undefined) return;
+    if (Array.isArray(value)) {
+      this.#record((recorder) => recorder.setAttributeArray?.(key, value));
+    } else {
+      this.#record((recorder) => recorder.setAttribute(key, value));
     }
+  }
+
+  setAttribute(key: string, value: unknown): this {
+    this.#recordAttribute(key, copySpanAttribute(value));
+    return this;
+  }
+
+  setAttributes(attributes: Record<string, unknown>): this {
+    if (attributes === null || Array.isArray(attributes) ||
+        (typeof attributes !== "object" && typeof attributes !== "function")) {
+      throw new TypeError("Span.setAttributes requires an object.");
+    }
+    // ← 6dcf6f1de. A throwing getter must leave the entire batch unrecorded.
+    const converted = Object.keys(attributes).map((key) =>
+      [key, copySpanAttribute(attributes[key])] as const);
+    for (const [key, value] of converted) this.#recordAttribute(key, value);
     return this;
   }
 
@@ -621,6 +720,11 @@ export const tracing: Tracing = {
   Span: realm.Span,
   startSpan: (name) => createSpan(name, currentParent()),
   startActiveSpan,
+  // ← a14d809f6. The caller retains ownership, even for an ended span.
+  withActiveSpan(span, run, ...args) {
+    if (!(span instanceof realm.Span)) throw new TypeError("Expected a tracing Span");
+    return runInTraceScope({ span, parent: currentParent() }, () => run(...args));
+  },
   getActiveSpan: () => currentTraceScope()?.span,
   enterSpan(name, run, ...args) {
     return enterWorkerSpan(name, (span) => run(span, ...args), false);

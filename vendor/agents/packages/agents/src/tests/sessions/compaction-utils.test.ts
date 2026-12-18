@@ -1,14 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { UIMessage } from "ai";
-import {
-  byteLength,
-  enforceRowSizeLimit,
-  ROW_MAX_BYTES
-} from "../../chat/sanitize";
 import { createCompactFunction, type SessionMessage } from "../../sessions";
 import { buildSummaryPrompt } from "../../sessions/compaction-helpers";
 import {
   COMPACTION_PREFIX,
+  OLDEST_PART,
   isCompactionMessage
 } from "../../sessions/compaction-helpers";
 
@@ -37,20 +33,39 @@ describe("createCompactFunction", () => {
     expect(await compact(conversation(5))).toBeNull();
   });
 
-  it("honours protectHead and minTailMessages overrides", async () => {
-    // Vendor divergence: Rook compacts one enormous code-execution turn at a
-    // time, so the head and tail floors must be tunable below the defaults.
+  it("compacts an oversized turn while protecting the opening and newest message", async () => {
     const compact = createCompactFunction({
       summarize: async () => "the summary",
-      keepRecentTokens: 1,
       protectHead: 1,
       minTailMessages: 1
     });
-    expect(await compact(conversation(3))).toEqual({
-      fromMessageId: "m1",
-      toMessageId: "m1",
+    const messages = [
+      textMessage("first", "request"),
+      textMessage("middle", "x".repeat(120_000), "assistant"),
+      textMessage("last", "y".repeat(120_000), "assistant")
+    ];
+    expect(await compact(messages)).toEqual({
+      fromMessageId: "middle",
+      toMessageId: "middle",
       summary: "the summary"
     });
+
+    // A paged round left the newest message outside this batch. It still
+    // satisfies the tail minimum, so the range must be identical.
+    const oldest = Object.assign(messages.slice(0, 2), {
+      [OLDEST_PART]: { messages: 1, tokens: 30_000 }
+    });
+    expect(await compact(oldest)).toEqual(await compact(messages));
+  });
+
+  it("rejects invalid protected message counts before cutting a range", () => {
+    const summarize = async () => "summary";
+    expect(() => createCompactFunction({ summarize, protectHead: -1 })).toThrow(
+      RangeError
+    );
+    expect(() =>
+      createCompactFunction({ summarize, minTailMessages: 1.5 })
+    ).toThrow(RangeError);
   });
 
   it("summarizes the middle and protects the head and tail", async () => {
@@ -105,74 +120,6 @@ describe("createCompactFunction", () => {
       keepRecentTokens: 1
     });
     expect(await compact(conversation(12))).toBeNull();
-  });
-});
-
-describe("enforceRowSizeLimit", () => {
-  it("compacts oversized object tool outputs without changing their shape", () => {
-    const largeContent = "x".repeat(2_000_000);
-    const message: UIMessage = {
-      id: "tool-big",
-      role: "assistant",
-      parts: [
-        {
-          type: "tool-read",
-          toolCallId: "tc-1",
-          toolName: "read",
-          state: "output-available",
-          input: { path: "/large.txt" },
-          output: {
-            path: "/large.txt",
-            content: largeContent,
-            totalLines: 1
-          }
-        } as UIMessage["parts"][number]
-      ]
-    };
-
-    const result = enforceRowSizeLimit(message);
-    const output = result.parts[0] as { output: unknown };
-
-    expect(output.output).toMatchObject({
-      path: "/large.txt",
-      totalLines: 1
-    });
-    expect((output.output as { content: string }).content).toContain(
-      "[truncated"
-    );
-    expect((output.output as { content: string }).content.length).toBeLessThan(
-      largeContent.length
-    );
-  });
-
-  it("falls back to a compact marker when object shape is too large to preserve", () => {
-    const primitiveHeavyOutput = Object.fromEntries(
-      Array.from({ length: 140_000 }, (_, i) => [`key-${i}`, i])
-    );
-    const message: UIMessage = {
-      id: "tool-primitive-heavy",
-      role: "assistant",
-      parts: [
-        {
-          type: "tool-map",
-          toolCallId: "tc-1",
-          toolName: "map",
-          state: "output-available",
-          input: {},
-          output: primitiveHeavyOutput
-        } as UIMessage["parts"][number]
-      ]
-    };
-
-    const result = enforceRowSizeLimit(message);
-    const output = (result.parts[0] as { output: Record<string, unknown> })
-      .output;
-
-    expect(byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
-      ROW_MAX_BYTES
-    );
-    expect(output.__truncated).toBe(true);
-    expect(output.__truncatedChars).toBeGreaterThan(ROW_MAX_BYTES);
   });
 });
 

@@ -3,7 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { getAgentByName } from "agents";
 import { describe, expect, it } from "vitest";
 import { skills } from "../think";
-import type { ThinkWorkspaceSkillsAgent } from "./agents/think-session";
+import type { ThinkSkillsToolsTestAgent } from "./agents/skills-tools";
 
 // Vendor divergence: upstream Think exposes `run_skill_script` when
 // `getSkillScriptRunner()` returns a runner, and re-exports `skills.runner()`.
@@ -26,11 +26,11 @@ describe("Think skills without a script runner", () => {
 
   it("offers activate_skill and read_skill_resource, never run_skill_script", async () => {
     const stub = await getAgentByName(
-      env.ThinkWorkspaceSkillsAgent as unknown as DurableObjectNamespace<ThinkWorkspaceSkillsAgent>,
+      env.ThinkSkillsToolsTestAgent as unknown as DurableObjectNamespace<ThinkSkillsToolsTestAgent>,
       `skills-no-runner-${crypto.randomUUID()}`
     );
     await stub.writeSkill("pdf-tools", "Fill and read PDF forms.");
-    await runInDurableObject(stub, async (agent: ThinkWorkspaceSkillsAgent) => {
+    await runInDurableObject(stub, async (agent: ThinkSkillsToolsTestAgent) => {
       await agent.workspace.fs.mkdir(
         "/workspace/.agents/skills/pdf-tools/scripts",
         { recursive: true }
@@ -41,8 +41,8 @@ describe("Think skills without a script runner", () => {
       );
     });
 
-    await stub.testChat("Fill the form");
-    const names = await stub.getTurnToolNames();
+    await stub.turn("Fill the form");
+    const names = await stub.lastTurnToolNames();
     expect(names.filter((name) => name.includes("skill"))).toEqual([
       "activate_skill",
       "read_skill_resource"

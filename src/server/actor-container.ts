@@ -69,7 +69,7 @@ import {
   isExceptionFromInputGateBroken,
   tryCurrentIoContext,
 } from "../io/io-context";
-import type { InputGateHooks, OutputGateHooks } from "../io/io-gate";
+import type { InputGateHooks, Lock, OutputGateHooks } from "../io/io-gate";
 import { InputGate, OutputGate } from "../io/io-gate";
 import type { FacetManager, FacetStartInfo } from "../io/worker";
 import { asFacetStub } from "../io/worker";
@@ -532,6 +532,8 @@ export interface ActorContainer {
    * ← `WorkerInterface::runAlarm(scheduledTime, retryCount)`
    * (`io/worker-interface.h:107`), which is what `AlarmScheduler` calls and what
    * `ServiceWorkerGlobalScope::runAlarm` answers. Strictly serialised (§1.8).
+   * Equal times share a scheduled or running delivery. A new time replaces
+   * the scheduled delivery but never interrupts the running one.
    *
    * It reports rather than throws, because the two bits the scheduler's ladder
    * turns on — retry, and whether the retry counts against the limit — are not
@@ -544,8 +546,7 @@ export interface ActorContainer {
   deliverAlarm(scheduledTime: number, retryCount: number): Promise<AlarmResult>;
 
   /**
-   * ← `WorkerInterface::abandonAlarm` (`io/worker-interface.h:114`), forwarded to
-   * `ActorSqlite::abandonAlarm` (`io/actor-sqlite.c++:1039-1060`).
+   * ← workerd 7f905c44, `WorkerEntrypoint::abandonAlarm` and `ActorSqlite::abandonAlarm`.
    *
    * Called when the scheduler has given up retrying, so the actor clears its own
    * alarm state and `getAlarm()` stops reporting a time that will never fire.
@@ -1291,6 +1292,11 @@ function asFacetTransport(entry: FacetEntry, owner: ActorContainerImpl): Fetcher
 // =======================================================================================
 // ActorContainerImpl
 
+type AlarmDelivery = PromiseWithResolvers<AlarmResult> & {
+  readonly scheduledTime: number;
+  readonly retryCount: number;
+};
+
 class ActorContainerImpl implements ActorContainer {
   readonly #actor: ActorImpl;
   readonly #ctx: IoContext;
@@ -1305,8 +1311,9 @@ class ActorContainerImpl implements ActorContainer {
   readonly facetTree: FacetTree;
   readonly globals: ActorGlobalScope;
 
-  /** ← §1.8's "delivery is strictly serialized", measured. One at a time, in order. */
-  #alarmTail: Promise<unknown> = Promise.resolve();
+  /** ← Worker::Actor::Impl, one running alarm and at most one successor. */
+  #runningAlarm: AlarmDelivery | undefined;
+  #scheduledAlarm: AlarmDelivery | undefined;
 
   constructor(
     options: ActorContainerOptions,
@@ -1505,19 +1512,22 @@ class ActorContainerImpl implements ActorContainer {
    * discovery lazy for Cap'n Web's property-path dispatch.
    */
   bindReentryTarget<T extends object>(target: T): T {
-    const invoke = this.#ctx.makeReentryCallback(
-      async (_lock, property: string | symbol, args: unknown[]): Promise<unknown> => {
-        const value: unknown = Reflect.get(target, property, target);
-        if (typeof value !== "function") {
-          throw new TypeError(`This RPC callback has no method ${String(property)}.`);
-        }
-        // ← workerd 0b348c30b: an exception waits for the output gate as a result does.
-        try {
-          return await Reflect.apply(value as (...rest: unknown[]) => unknown, target, args);
-        } finally {
-          await this.#ctx.waitForOutputLocks();
-        }
-      },
+    const dispatch = async (property: string | symbol, args: unknown[]): Promise<unknown> => {
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value !== "function") {
+        throw new TypeError(`This RPC callback has no method ${String(property)}.`);
+      }
+      // ← workerd 0b348c30b: an exception waits for the output gate as a result does.
+      try {
+        return await Reflect.apply(value as (...rest: unknown[]) => unknown, target, args);
+      } finally {
+        await this.#ctx.waitForOutputLocks();
+      }
+    };
+    // ← workerd 05423555c. Only failures after admission belong to this target.
+    // A refused re-entry may carry the actor's shared onBroken reason.
+    const invoke = this.#ctx.makeReentryCallback((_lock, ...args: Parameters<typeof dispatch>) =>
+      dispatch(...args).catch(this.#throwRpcException),
     );
     const bound = new Map<string | symbol, unknown>();
     return new Proxy(target, {
@@ -1526,8 +1536,7 @@ class ActorContainerImpl implements ActorContainer {
         if (typeof value !== "function") return value;
         const cached = bound.get(property);
         if (cached !== undefined) return cached;
-        const callback = (...args: unknown[]): Promise<unknown> =>
-          invoke(property, args).catch(this.#throwRpcException);
+        const callback = (...args: unknown[]): Promise<unknown> => invoke(property, args);
         bound.set(property, callback);
         return callback;
       },
@@ -1587,19 +1596,69 @@ class ActorContainerImpl implements ActorContainer {
    * `_cf_executingScheduleRowId` upstream depends on.
    */
   deliverAlarm(scheduledTime: number, retryCount: number): Promise<AlarmResult> {
-    // A delivery queued behind the previous one is not an event yet; the lease covers the wait.
+    // ← WorkerEntrypoint::runAlarmImpl and Worker::Actor::getAlarm (12846ed8).
+    // A duplicate gets AlarmOutcome, without the owner's error description.
+    const running = this.#runningAlarm;
+    const scheduled = this.#scheduledAlarm;
+    for (const existing of [running, scheduled]) {
+      if (existing?.scheduledTime !== scheduledTime) continue;
+      return existing.promise.then(({ outcome, retry, retryCountsAgainstLimit }) => ({
+        outcome,
+        retry,
+        retryCountsAgainstLimit,
+      }));
+    }
+
+    const next = { scheduledTime, retryCount, ...Promise.withResolvers<AlarmResult>() };
+    this.#scheduledAlarm = next;
+    scheduled?.resolve({ outcome: "canceled", retry: false, retryCountsAgainstLimit: true });
+    // Publish before acquireActivity() can notify a re-entrant observer.
     const release = this.acquireActivity();
-    const delivery = this.#alarmTail.then(
-      () => this.#deliverAlarmImpl(scheduledTime, retryCount),
-      () => this.#deliverAlarmImpl(scheduledTime, retryCount),
-    );
-    this.#alarmTail = delivery.catch(() => undefined);
-    return delivery.finally(release);
+    if (!running && !scheduled) queueMicrotask(() => void this.#runScheduledAlarms());
+    return next.promise.finally(release);
   }
 
-  abandonAlarm(scheduledTime: number): Promise<number | null> {
+  async #runScheduledAlarms(): Promise<void> {
+    while (this.#scheduledAlarm) {
+      const delivery = this.#scheduledAlarm;
+      this.#scheduledAlarm = undefined;
+      this.#runningAlarm = delivery;
+      try {
+        const result = await this.#deliverAlarmImpl(delivery.scheduledTime, delivery.retryCount);
+        // The deferred deleter writes after the handler's own output-gate wait.
+        // Flush it before acknowledging success and admitting another delivery.
+        if (result.outcome === "ok") await this.#waitForAlarmOutput();
+        delivery.resolve(result);
+      } catch (error) {
+        delivery.reject(error);
+      } finally {
+        this.#runningAlarm = undefined;
+      }
+    }
+  }
+
+  async abandonAlarm(scheduledTime: number): Promise<number | null> {
+    // ← workerd 7f905c44. Hold the input gate through the entire cleanup,
+    // including the storage flush. This is not a user-code event slice.
     const release = this.acquireActivity();
-    return this.#cache.abandonAlarm(scheduledTime).finally(release);
+    const waiting = new AbortController();
+    let lock: Lock | undefined;
+    try {
+      const cleanup = this.#actor.getInputGate().wait(waiting.signal).then((granted) => {
+        // The waiter may have received a lock just as the abort won the race.
+        if (waiting.signal.aborted) {
+          granted.release();
+          return null;
+        }
+        lock = granted;
+        return this.#cache.abandonAlarm(scheduledTime);
+      });
+      return await this.#ctx.raceWithAbort(cleanup);
+    } finally {
+      waiting.abort();
+      lock?.release();
+      release();
+    }
   }
 
   waitOutputLocks(): Promise<void> {
@@ -1674,7 +1733,7 @@ class ActorContainerImpl implements ActorContainer {
     if (armed.kind === "cancel") {
       // ← `CancelAlarmHandler` (`global-scope.c++:684-688`). Not a failure: SQLite has moved past
       // this alarm and has asked the scheduler to re-register the time it does hold.
-      await armed.cancel.waitBeforeCancel;
+      await this.#ctx.raceWithAbort(armed.cancel.waitBeforeCancel);
       return { outcome: "canceled", retry: false, retryCountsAgainstLimit: true };
     }
 
@@ -1691,10 +1750,9 @@ class ActorContainerImpl implements ActorContainer {
       let result: AlarmResult;
       try {
         // There is no V8 termination here; observe abort even when the handler returns normally.
-        await Promise.race([
+        await this.#ctx.raceWithAbort(
           this.#ctx.run(() => this.#runAlarmHandler(scheduledTime, retryCount)),
-          this.#ctx.onAbort(),
-        ]);
+        );
         result = { outcome: "ok", retry: false, retryCountsAgainstLimit: true };
       } catch (exception) {
         // ← the `.catch_` (`global-scope.c++:593-641`). "We assume that exceptions thrown during
@@ -1714,7 +1772,7 @@ class ActorContainerImpl implements ActorContainer {
       try {
         // ← `context.waitForOutputLocks()` (`global-scope.c++:645`), which is where a write the
         // handler did not await gets its chance to fail.
-        await this.#ctx.waitForOutputLocks();
+        await this.#waitForAlarmOutput();
       } catch (exception) {
         // ← the output-lock error branch (`:647-681`), whose
         // `shouldRetryCountsAgainstLimits` is `isUserGeneratedError` alone: a gate that broke
@@ -1737,6 +1795,12 @@ class ActorContainerImpl implements ActorContainer {
     } finally {
       armed.run.deferredDelete.drop();
     }
+  }
+
+  // An alarm write can hold the output gate on an unresponsive scheduler.
+  // Shutdown ends this placement even if that request never acknowledges.
+  #waitForAlarmOutput(): Promise<void> {
+    return this.#ctx.raceWithAbort(this.#ctx.waitForOutputLocks());
   }
 
   #runAlarmHandler(scheduledTime: number, retryCount: number): unknown {

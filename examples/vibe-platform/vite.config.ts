@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { workersModuleAliases } from "@mcp-b/do-runtime/vite";
+import { browserHost } from "@mcp-b/do-runtime/vite";
 import nodeStdlib from "node-stdlib-browser";
 import { defineConfig } from "vite";
 
@@ -30,42 +30,45 @@ const crossOriginIsolation = {
   "Cross-Origin-Embedder-Policy": "credentialless",
 };
 
+// Vite prebundles Agents for the dev worker before the production worker
+// transform runs. Its crypto dependency reads process.version at import.
+const browserGlobals = {
+  process: nodeStdlib.process,
+  Buffer: [nodeStdlib.buffer, "Buffer"] as [string, string],
+};
+
 export default defineConfig({
   define: { global: "globalThis", "process.env": "{}" },
+  // Lifecycle startup re-enters the Agent from inside blockConcurrencyWhile.
+  // Both dev and production must carry its async context across awaits.
+  plugins: browserHost({
+    include: ["**/agents/dist/**", "**/partyserver/dist/**"],
+  }),
   worker: {
     rollupOptions: {
-      transform: {
-        inject: {
-          process: nodeStdlib.process,
-          Buffer: [nodeStdlib.buffer, "Buffer"],
-        },
-      },
+      transform: { inject: browserGlobals },
     },
   },
   resolve: {
     alias: [
-      // The package's own `cloudflare:workers` and `cloudflare:email`, so
-      // application code and runtime transport share one DurableObject/RpcTarget
-      // identity, while authored source keeps the exact platform specifier it
-      // will deploy with.
-      ...workersModuleAliases(),
       // Agents sessions hash stored content synchronously, including in browsers.
-      ...(["crypto", "buffer", "stream", "events"] as const).flatMap((name) => [
+      ...(["crypto", "buffer", "stream", "events", "util"] as const).flatMap((name) => [
         { find: name, replacement: nodeStdlib[name] },
         { find: `node:${name}`, replacement: nodeStdlib[name] },
       ]),
-      { find: "node:async_hooks", replacement: "unenv/node/async_hooks" },
       { find: "node:diagnostics_channel", replacement: "unenv/node/diagnostics_channel" },
       { find: "node:os", replacement: "unenv/node/os" },
       { find: "path", replacement: "unenv/node/path" },
     ],
   },
   optimizeDeps: {
+    rolldownOptions: { transform: { inject: browserGlobals } },
     // Both of these locate a `.wasm` with `new URL("…", import.meta.url)`.
     // Pre-bundling rewrites the module into `.vite/deps`, the relative URL
     // follows it, and the wasm is not there. The sqlite driver's own README
     // prescribes this exclusion for the same reason.
-    exclude: ["@sqlite.org/sqlite-wasm", "@rolldown/browser"],
+    // Keep the SDK modules visible to browserHost's await transform.
+    exclude: ["@sqlite.org/sqlite-wasm", "@rolldown/browser", "agents", "partyserver"],
   },
   server: {
     headers: crossOriginIsolation,

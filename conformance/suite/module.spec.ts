@@ -8,7 +8,7 @@
  * port (see each lane's `vitest.config.ts`). So the import below is the subject.
  */
 
-import { tracing } from "cloudflare:workers";
+import { tracing, WorkerEntrypoint } from "cloudflare:workers";
 import { expect, it } from "vitest";
 
 /**
@@ -95,4 +95,76 @@ it("§1.12 untraced spans expose a fresh all-zero span context, including after 
     manual.end();
     expect(manual.spanContext()).toEqual(invalid);
   });
+});
+
+// ← workerd a14d809f6 and 8555115b0.
+it("§1.12 withActiveSpan scopes an existing span without taking ownership", () => {
+  tracing.enterSpan("outer", (outer) => {
+    const manual = tracing.startSpan("manual");
+    for (const ended of [false, true]) {
+      if (ended) manual.end();
+      expect(tracing.withActiveSpan(manual, (value) => {
+        expect(tracing.getActiveSpan()).toBe(manual);
+        return value;
+      }, 42)).toBe(42);
+      expect(tracing.getActiveSpan()).toBe(outer);
+      expect(() => tracing.withActiveSpan(manual, () => {
+        throw new Error("stop");
+      })).toThrow("stop");
+      expect(tracing.getActiveSpan()).toBe(outer);
+    }
+  });
+});
+
+it("§1.12 untraced and ended spans ignore links without reading them", () => {
+  const span = tracing.startSpan("manual");
+  const link = {
+    get context(): never {
+      throw new Error("unexpected context read");
+    },
+  };
+  for (const ended of [false, true]) {
+    if (ended) span.end();
+    expect(span.addLink(link)).toBe(span);
+    expect(span.addLinks([link])).toBe(span);
+  }
+});
+
+it("§1.12 span attributes convert in order even without a recorder", () => {
+  const span = tracing.startSpan("conversion");
+  const order: string[] = [];
+  const values = ["first"];
+  Object.defineProperty(values, 0, { get() { order.push("array"); return "first"; } });
+  Reflect.apply(span.setAttributes, span, [{
+    first: { toString() { order.push("scalar"); return "ok"; } },
+    values,
+    get last() { order.push("last"); return 1; },
+  }]);
+  expect(order).toEqual(["scalar", "array", "last"]);
+  expect(() => Reflect.apply(span.setAttributes, span, [[]])).toThrow(TypeError);
+  span.end();
+});
+
+// ← workerd 6bc4cfbd9, src/tests/entrypoints/instance.js. WorkerEntrypoint
+// accepts any object for ctx, so this needs no service or actor binding.
+it("§1.12 entrypoint construction respects inherited ctx and env accessors", () => {
+  const ctx = {} as ExecutionContext;
+  class Entry extends WorkerEntrypoint {}
+  expect(Reflect.ownKeys(new Entry(ctx, {}))).toEqual(["ctx", "env"]);
+
+  let seen: unknown;
+  Object.defineProperties(Entry.prototype, {
+    ctx: { set(value: unknown) { seen = value; } },
+    env: { get() { return "getter"; } },
+  });
+  const entry = new Entry(ctx, {});
+  expect(seen).toBe(ctx);
+  expect(Reflect.get(entry, "env")).toBe("getter");
+  expect(Reflect.ownKeys(entry)).toEqual([]);
+
+  class Throws extends WorkerEntrypoint {}
+  Object.defineProperty(Throws.prototype, "env", {
+    set() { throw new Error("from env setter"); },
+  });
+  expect(() => new Throws(ctx, {})).toThrow("from env setter");
 });

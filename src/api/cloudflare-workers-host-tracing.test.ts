@@ -1,4 +1,4 @@
-import { expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import {
   captureWorkerTraceparent,
   installWorkerTracing,
@@ -9,11 +9,16 @@ import {
 
 const end = vi.fn();
 const setStatus = vi.fn();
+const addLink = vi.fn();
+const setAttribute = vi.fn();
+const setAttributeArray = vi.fn();
 const recordedContext = { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: 1 };
 const startSpan = vi.fn(() => ({
   isTraced: true,
   spanContext: () => recordedContext,
-  setAttribute() {},
+  addLink,
+  setAttribute,
+  setAttributeArray,
   recordException() {},
   updateName() {},
   setStatus,
@@ -21,6 +26,68 @@ const startSpan = vi.fn(() => ({
 }));
 const exportedTracing = tracing;
 installWorkerTracing(startSpan);
+beforeEach(() => { vi.clearAllMocks(); });
+
+test("span attribute batches copy homogeneous arrays and fail atomically", () => {
+  const span = tracing.startSpan("attributes");
+  const values = [1, null, undefined, 2];
+  span.setAttributes({
+    values,
+    get later() { values[0] = 3; return true; },
+  });
+  const oversized = new Array<string>(513);
+  Object.defineProperty(oversized, 0, { get() { throw new Error("oversized"); } });
+  span.setAttribute("oversized", oversized);
+  Reflect.apply(span.setAttribute, span, ["mixed", [1, "two"]]);
+  expect(() => span.setAttributes({
+    earlier: 1,
+    skipped: [false],
+    get failed(): never { throw new Error("getter failed"); },
+  })).toThrow("getter failed");
+  expect(setAttributeArray).toHaveBeenCalledExactlyOnceWith("values", [1, null, null, 2]);
+  expect(setAttribute).toHaveBeenCalledExactlyOnceWith("later", true);
+  span.end();
+});
+
+test("an ended span can parent a later operation without being ended again", async () => {
+  const span = tracing.startSpan("manual");
+  span.end();
+  const calls = end.mock.calls.length;
+  await tracing.withActiveSpan(span, async () => {
+    await Promise.resolve();
+    expect(tracing.getActiveSpan()).toBe(span);
+    const child = tracing.startSpan("child");
+    expect(startSpan).toHaveBeenLastCalledWith("child", recordedContext);
+    child.end();
+  });
+  expect(tracing.getActiveSpan()).toBeUndefined();
+  expect(end.mock.calls.length).toBe(calls + 1);
+});
+
+test("links snapshot valid fields, bound batches and stop reading when ended", () => {
+  const span = tracing.startSpan("linked");
+  const input = {
+    context: { ...recordedContext, spanId: "A".repeat(16) },
+    attributes: { count: 1, "": 2, absent: undefined },
+    get droppedAttributesCount(): never { throw new Error("caller count"); },
+  };
+  const oversized = new Array<TracingSpanLink>(513);
+  Object.defineProperty(oversized, 0, { get() { throw new Error("oversized"); } });
+  span.addLinks(oversized);
+  span.addLinks([{ context: { ...recordedContext, traceFlags: 256 } }, input]);
+  input.context.spanId = "invalid";
+  input.attributes.count++;
+  expect(addLink).toHaveBeenCalledExactlyOnceWith({
+    context: { ...recordedContext, spanId: "a".repeat(16) },
+    attributes: { count: 1 },
+    droppedAttributesCount: 1,
+  });
+  span.addLinks([
+    { get context() { span.end(); return recordedContext; } },
+    { get context(): never { throw new Error("ended"); } },
+  ]);
+  expect(addLink).toHaveBeenCalledTimes(1);
+});
 
 test("a host recorder follows Workerd's automatic and manual span lifetimes", async () => {
   const manual = exportedTracing.startActiveSpan("manual", (span) => span);

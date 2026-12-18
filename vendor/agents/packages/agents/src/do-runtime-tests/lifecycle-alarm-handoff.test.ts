@@ -1,40 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { createNodeSqlProvider } from "../../../../../../backends/node-sqlite";
-import type { Timer } from "../../../../../../src/io/io-context";
-import { createActorContainer } from "../../../../../../src/server/actor-container";
+import { lifecycleContainer } from "./lifecycle-container";
 import { AlarmHandoffObject } from "./lifecycle-alarm-handoff.actor";
 
-const timer: Timer = {
-  now: () => Date.now(),
-  afterDelay: (ms, signal) =>
-    new Promise<void>((resolve) => {
-      const handle = setTimeout(resolve, ms);
-      signal?.addEventListener("abort", () => clearTimeout(handle));
-    })
-};
-
-const noFacets = () => {
-  throw new Error("this test places no facets");
-};
-
 async function startObject() {
-  const container = await createActorContainer({
-    id: `alarm-handoff-${crypto.randomUUID()}`,
-    uniqueKey: "lifecycle-alarm-handoff",
-    exports: {},
-    env: {},
-    ports: {
-      sql: createNodeSqlProvider(),
-      alarms: { scheduleRun: () => Promise.resolve() },
-      facets: {
-        start: noFacets,
-        abort: noFacets,
-        deleteStorage: noFacets,
-        copyStorage: noFacets
-      },
-      timer
-    }
-  });
+  const container = await lifecycleContainer("lifecycle-alarm-handoff");
   const instance = await container.start(
     (ctx, env) => new AlarmHandoffObject(ctx, env)
   );

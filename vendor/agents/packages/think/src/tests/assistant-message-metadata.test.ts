@@ -7,7 +7,7 @@
  * `{ sendReasoning, onError }`, so the callback was dropped on the way through
  * `toUIMessageStream`. Think now forwards a `messageMetadata` writer — set on
  * the instance or overridden per turn via `TurnConfig` — so a turn can stamp
- * structured custom metadata onto the assistant message.
+ * structured metadata (e.g. a `createdAt` timestamp) onto the assistant message.
  *
  * The test agent (`ThinkClientToolsAgent`) stamps `scope: "turn"` from the
  * per-turn writer and `scope: "instance"` from the instance-level writer, so the
@@ -92,7 +92,8 @@ function runTurn(
 }
 
 /**
- * Read the persisted assistant after the terminal response.
+ * Wait for the persisted assistant message. The `done` broadcast lands BEFORE
+ * the row is durably persisted, so poll instead of betting on a fixed sleep.
  */
 async function waitForAssistant(agent: {
   getMessages(): Promise<unknown>;
@@ -106,16 +107,6 @@ async function waitForAssistant(agent: {
     },
     { timeout: 8000, interval: 25 }
   );
-}
-
-function expectServerTiming(metadata: Record<string, unknown>): void {
-  expect(metadata.createdAt).toEqual(expect.any(String));
-  expect(new Date(metadata.createdAt as string).toISOString()).toBe(
-    metadata.createdAt
-  );
-  expect(metadata.durationMs).toEqual(expect.any(Number));
-  expect(metadata.durationMs as number).toBeGreaterThanOrEqual(0);
-  expect(metadata.status).toBe("completed");
 }
 
 describe("Think — server-authored assistant-message metadata", () => {
@@ -132,10 +123,11 @@ describe("Think — server-authored assistant-message metadata", () => {
       await runTurn(ws, "hello");
 
       const assistant = await waitForAssistant(agent);
-      // Custom start/finish fields survive together; canonical server timing
-      // replaces the writer's arbitrary numeric timestamp.
+      // `createdAt`/`scope` come from the `start` part and `source` from
+      // `finish`; all three surviving proves the parts are shallow-merged, not
+      // clobbered.
       const metadata = assistant.metadata as Record<string, unknown>;
-      expectServerTiming(metadata);
+      expect(metadata.createdAt).toBe(1_700_000_000_000);
       expect(metadata.scope).toBe("turn");
       expect(metadata.source).toBe("server");
 
@@ -167,8 +159,11 @@ describe("Think — server-authored assistant-message metadata", () => {
     }
   );
 
+  // One reply is one assistant message: the continuation an approval
+  // starts extends the reply that asked. think@0.24.0 stored it as a
+  // second message.
   it(
-    "resolves the writer again for a continuation turn, which persists its own assistant message",
+    "resolves the writer again for a continuation turn, and its metadata joins the reply's",
     { timeout: 20_000 },
     async () => {
       const room = crypto.randomUUID();
@@ -179,6 +174,11 @@ describe("Think — server-authored assistant-message metadata", () => {
 
       await runTurn(ws, "update my trigger");
       const first = await waitForAssistant(agent);
+      expect(first.metadata).toEqual({
+        createdAt: 1_700_000_000_000,
+        scope: "turn",
+        source: "server"
+      });
 
       const continuationDone = new Promise<void>((resolve) => {
         const handler = (e: MessageEvent) => {
@@ -204,22 +204,16 @@ describe("Think — server-authored assistant-message metadata", () => {
         async () => {
           const messages = (await agent.getMessages()) as UIMessage[];
           const assistants = messages.filter((m) => m.role === "assistant");
-          expect(assistants).toHaveLength(2);
-          expect(assistants[0].id).toBe(first.id);
-          expect(assistants[0].metadata).toMatchObject({
+          // The same message, with what the writer returned for the
+          // continuation added to what it returned for the turn.
+          expect(assistants.map((m) => m.id)).toEqual([first.id]);
+          expect(assistants[0].metadata).toEqual({
+            createdAt: 1_700_000_000_000,
             scope: "turn",
-            source: "server"
+            source: "server",
+            continued: true
           });
-          expect(assistants[1].metadata).toMatchObject({
-            continued: true,
-            source: "server"
-          });
-          expect(assistants[0].metadata).toMatchObject({
-            createdAt: (first.metadata as Record<string, unknown>).createdAt
-          });
-          for (const assistant of assistants) {
-            expectServerTiming(assistant.metadata as Record<string, unknown>);
-          }
+          expect(assistants[0].parts.some((p) => p.type === "text")).toBe(true);
         },
         { timeout: 8000, interval: 25 }
       );
@@ -237,7 +231,7 @@ describe("Think — server-authored assistant-message metadata", () => {
         `metadata-recovery-${crypto.randomUUID()}`
       );
 
-      const { assistantMessages, metadata, originalCreatedAt, writerCalls } =
+      const { assistantMessages, metadata, writerCalls } =
         await agent.testRecoveryExtensionMetadataForTest();
 
       expect(assistantMessages).toBe(1);
@@ -245,13 +239,11 @@ describe("Think — server-authored assistant-message metadata", () => {
         false,
         true
       ]);
-      expect(originalCreatedAt).toEqual(expect.any(String));
-      expect(JSON.parse(metadata)).toMatchObject({
-        createdAt: originalCreatedAt,
+      expect(JSON.parse(metadata)).toEqual({
+        createdAt: 1,
         continuation: false,
         resumed: true
       });
-      expectServerTiming(JSON.parse(metadata));
     }
   );
 
@@ -271,8 +263,8 @@ describe("Think — server-authored assistant-message metadata", () => {
         });
 
       expect(assistantMessages).toBe(1);
-      expectServerTiming(JSON.parse(metadata));
-      expect(JSON.parse(metadata)).toMatchObject({
+      expect(JSON.parse(metadata)).toEqual({
+        createdAt: 1,
         continuation: false,
         toString: "kept",
         constructor: "kept"
@@ -298,8 +290,8 @@ describe("Think — server-authored assistant-message metadata", () => {
         createdAt: 1_700_000_000_000,
         scope: "turn"
       });
-      expectServerTiming(JSON.parse(metadataJson ?? "null"));
-      expect(JSON.parse(metadataJson ?? "null")).toMatchObject({
+      expect(JSON.parse(metadataJson ?? "null")).toEqual({
+        createdAt: 1_700_000_000_000,
         scope: "turn",
         source: "server"
       });
@@ -321,7 +313,7 @@ describe("Think — server-authored assistant-message metadata", () => {
       const assistant = await waitForAssistant(agent);
       const metadata = assistant.metadata as Record<string, unknown>;
       expect(metadata.scope).toBe("instance");
-      expectServerTiming(metadata);
+      expect(metadata.createdAt).toBe(1_600_000_000_000);
 
       ws.close(1000);
     }
@@ -345,14 +337,14 @@ describe("Think — server-authored assistant-message metadata", () => {
       const assistant = await waitForAssistant(agent);
       const metadata = assistant.metadata as Record<string, unknown>;
       expect(metadata.scope).toBe("turn");
-      expectServerTiming(metadata);
+      expect(metadata.createdAt).toBe(1_700_000_000_000);
 
       ws.close(1000);
     }
   );
 
   it(
-    "stamps server timing but no custom keys when no writer is configured",
+    "stamps no metadata keys when no writer is configured (opt-in)",
     { timeout: 15_000 },
     async () => {
       const room = crypto.randomUUID();
@@ -363,12 +355,41 @@ describe("Think — server-authored assistant-message metadata", () => {
       await runTurn(ws, "hello");
 
       const assistant = await waitForAssistant(agent);
-      // Custom fields are opt-in; canonical server timing is always present.
+      // The writer is opt-in: Think must not fabricate our fields on its own.
       const metadata = (assistant.metadata ?? {}) as Record<string, unknown>;
-      expectServerTiming(metadata);
+      expect(metadata.createdAt).toBeUndefined();
       expect(metadata.scope).toBeUndefined();
 
       ws.close(1000);
     }
   );
+
+  it("calls the writer once for the turn's start and once for its finish, around a tool round", async () => {
+    const agent = await getAgentByName(
+      env.ThinkRewriteContextTestAgent,
+      `meta-once-${crypto.randomUUID()}`
+    );
+    await agent.logMessageMetadataForTest();
+    const result = await agent.testChat("call the tool");
+    expect(result.done).toBe(true);
+    // One tool round, then the answer: still one start and one finish,
+    // neither of them a continuation.
+    expect(await agent.getMessageMetadataCallsForTest()).toEqual([
+      { type: "start", continuation: false },
+      { type: "finish", continuation: false }
+    ]);
+  });
+
+  it("writes the finish metadata on a reply that pauses for an approval", async () => {
+    const room = crypto.randomUUID();
+    const agent = await getAgentByName(env.ThinkClientToolsAgent, room);
+    await agent.setMessageMetadataMode(true);
+    await agent.setServerApprovalToolMode(true);
+    const ws = await connectWS(room);
+    await runTurn(ws, "update my trigger");
+    const paused = await waitForAssistant(agent);
+    // The reply ended waiting for the approval; it still got its finish.
+    expect(paused.metadata).toMatchObject({ source: "server" });
+    ws.close();
+  });
 });

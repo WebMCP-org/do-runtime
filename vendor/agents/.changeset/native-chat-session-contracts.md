@@ -10,6 +10,8 @@ Validate incoming chat frames and reject malformed recognized protocol messages.
 
 Expose `useAgentChatHistory` and `hasReceivedMessages` so applications load and adopt native transcripts without interpreting message-array identity. History follows `connectionKey`, retains successful reads across reconnects, retries interrupted first reads, and surfaces HTTP failures.
 
-Replace Think's deprecated session facade with the native `agents/sessions` handle. Configure blocks through `configureContext`, frozen-prompt storage through `configurePromptStore`, and compaction error handling through `Session.onCompactionError`. Durable storage migrations remain intact. Export the pure schedule grammar at `@cloudflare/think/schedules`.
+Replace Think's deprecated session facade with the native `agents/sessions` handle. Configure blocks through `configureContext`, frozen-prompt storage through `configurePromptStore`, and compaction error handling through `Session.onCompactionError`. Durable storage migrations remain intact.
+
+Import `tryParseDeclaredSchedule` and `ParsedDeclaredSchedule` from `agents/schedules/declared-timing`. This browser-safe entry replaces `@cloudflare/think/schedules` and the `tryParseDeclaredTaskSchedule` alias.
 
 Export `WorkspaceSource` and branded `SkillSummary` contracts and the `isSkillName` decoder for safe names that loaded with authoring warnings. Require native ranged reads and binary append in browser workspaces, and reject malformed pagination instead of reporting incomplete listings as successful. Client tool wire descriptions are strings and delegated execution preserves the required tool call ID.

@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type { UIMessage as ChatMessage } from "ai";
 import { connectChatWS } from "./test-utils";
 import { getAgentByName } from "agents";
@@ -8,7 +8,6 @@ describe("Message Sanitization", () => {
   it("strips OpenAI itemId from persisted messages", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -58,7 +57,6 @@ describe("Message Sanitization", () => {
   it("strips reasoningEncryptedContent from persisted messages", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -97,7 +95,6 @@ describe("Message Sanitization", () => {
   it("removes empty reasoning parts from persisted messages", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -136,7 +133,6 @@ describe("Message Sanitization", () => {
   it("preserves Anthropic redacted_thinking blocks with empty text", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -197,77 +193,57 @@ describe("Message Sanitization", () => {
     ws.close(1000);
   });
 
-  // Vendor divergence (2026-07-24 ledger entry, "reasoning parts keep OpenAI
-  // replay fields"): upstream strips `itemId`/`reasoningEncryptedContent` from
-  // every part and then drops the now-empty reasoning placeholder, so its
-  // version of this case asserts zero reasoning parts. The fork exempts
-  // reasoning parts from the strip — every host responses path runs
-  // `store: false`, where the encrypted content is what lets the next turn
-  // replay the reasoning instead of the provider skipping it with a
-  // "Non-OpenAI reasoning parts" warning — so the placeholder survives with
-  // its replay fields. Pinned here rather than weakened: the assertion states
-  // the fork's guarantee.
-  it("retains an empty OpenAI reasoning placeholder with its replay fields", async () => {
-    const room = crypto.randomUUID();
-    const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
+  it.each([null, "", "encrypted-blob"])(
+    "keeps empty reasoning only for encrypted replay (%s)",
+    async (encrypted) => {
+      const room = crypto.randomUUID();
+      const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
 
-    const agentStub = await getAgentByName(env.TestChatAgent, room);
+      const agentStub = await getAgentByName(env.TestChatAgent, room);
 
-    // OpenAI returns empty reasoning parts carrying only the replay fields.
-    const messageWithOpenAIReasoning: ChatMessage = {
-      id: "msg-sanitize-openai-reasoning",
-      role: "assistant",
-      parts: [
-        {
-          type: "reasoning",
-          text: "",
-          state: "done",
-          providerMetadata: {
-            openai: {
-              itemId: "item_reasoning_1",
-              reasoningEncryptedContent: "encrypted-blob"
+      const messageWithOpenAIReasoning: ChatMessage = {
+        id: "msg-sanitize-openai-reasoning",
+        role: "assistant",
+        parts: [
+          {
+            type: "reasoning",
+            text: "",
+            state: "done",
+            providerMetadata: {
+              openai: {
+                itemId: "item_reasoning_1",
+                reasoningEncryptedContent: encrypted
+              }
             }
-          }
-        },
-        { type: "text", text: "Final answer" }
-      ] as ChatMessage["parts"]
-    };
+          },
+          { type: "text", text: "Final answer" }
+        ] as ChatMessage["parts"]
+      };
 
-    await agentStub.persistMessages([messageWithOpenAIReasoning]);
+      await agentStub.persistMessages([messageWithOpenAIReasoning]);
 
-    const persisted = (await agentStub.getPersistedMessages()) as ChatMessage[];
-    expect(persisted.length).toBe(1);
+      const persisted =
+        (await agentStub.getPersistedMessages()) as ChatMessage[];
+      expect(persisted.length).toBe(1);
 
-    // The reasoning part keeps its OpenAI replay fields, so the empty-part
-    // filter (which drops a text-less reasoning part only when no metadata
-    // remains) keeps it.
-    const reasoningParts = persisted[0].parts.filter(
-      (p) => p.type === "reasoning"
-    );
-    expect(reasoningParts.length).toBe(1);
+      const reasoningParts = persisted[0].parts.filter(
+        (p) => p.type === "reasoning"
+      );
+      expect(reasoningParts).toEqual(
+        encrypted ? [messageWithOpenAIReasoning.parts[0]] : []
+      );
 
-    const reasoningPart = reasoningParts[0] as {
-      text: string;
-      providerMetadata?: Record<string, unknown>;
-    };
-    expect(reasoningPart.text).toBe("");
-    expect(reasoningPart.providerMetadata?.openai).toEqual({
-      itemId: "item_reasoning_1",
-      reasoningEncryptedContent: "encrypted-blob"
-    });
+      // Text part should be preserved
+      const textParts = persisted[0].parts.filter((p) => p.type === "text");
+      expect(textParts.length).toBe(1);
 
-    // Text part should be preserved
-    const textParts = persisted[0].parts.filter((p) => p.type === "text");
-    expect(textParts.length).toBe(1);
-
-    ws.close(1000);
-  });
+      ws.close(1000);
+    }
+  );
 
   it("strips callProviderMetadata from tool parts", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -308,7 +284,6 @@ describe("Message Sanitization", () => {
   it("preserves messages without OpenAI metadata unchanged", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -347,7 +322,6 @@ describe("Message Sanitization", () => {
   it("truncates large strings in provider-executed tool input and output", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -415,7 +389,6 @@ describe("Message Sanitization", () => {
   it("truncation is idempotent — re-persisting does not change the message", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -451,7 +424,6 @@ describe("Message Sanitization", () => {
   it("does not truncate tool payloads when providerExecuted is absent", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -476,7 +448,6 @@ describe("Message Sanitization", () => {
     const toolPart = persisted[0].parts[0] as Record<string, unknown>;
 
     // User-defined tool output should NOT be truncated by the provider stripping
-    // (it may still be compacted by _enforceRowSizeLimit at 1.8MB, but not here)
     expect(toolPart.output).toBe(longOutput);
 
     ws.close(1000);
@@ -485,7 +456,6 @@ describe("Message Sanitization", () => {
   it("preserves Anthropic web_search encryptedContent for multi-turn replay", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -539,7 +509,6 @@ describe("Message Sanitization", () => {
   it("preserves opaque encrypted fields while truncating other provider payload strings", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -585,7 +554,6 @@ describe("Message Sanitization", () => {
   it("preserves web_fetch payloads and nested encryptedIndex fields", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.TestChatAgent, room);
 
@@ -663,7 +631,6 @@ describe("Message Sanitization", () => {
   it("calls user-overridable sanitizeMessageForPersistence hook", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/custom-sanitize-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.CustomSanitizeAgent, room);
 
@@ -702,10 +669,55 @@ describe("Message Sanitization", () => {
     ws.close(1000);
   });
 
+  it("runs the hook on a tool result a tab sends, before it is stored or sent to tabs", async () => {
+    const room = crypto.randomUUID();
+    const { ws } = await connectChatWS(`/agents/custom-sanitize-agent/${room}`);
+    const updates: Array<{ message?: ChatMessage }> = [];
+    ws.addEventListener("message", (event: MessageEvent) => {
+      const frame = JSON.parse(event.data as string) as {
+        type?: string;
+        message?: ChatMessage;
+      };
+      if (frame.type === "cf_agent_message_updated") updates.push(frame);
+    });
+    const agentStub = await getAgentByName(env.CustomSanitizeAgent, room);
+    await agentStub.persistMessages([
+      {
+        id: "msg-call",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-myTool",
+            toolCallId: "call_answer",
+            state: "input-available",
+            input: { query: "test" }
+          }
+        ] as ChatMessage["parts"]
+      }
+    ]);
+    ws.send(
+      JSON.stringify({
+        type: "cf_agent_tool_result",
+        toolCallId: "call_answer",
+        toolName: "myTool",
+        output: { content: "sensitive data", metadata: "keep" },
+        autoContinue: false
+      })
+    );
+    // The tabs are sent the answered message, redacted.
+    await vi.waitFor(() => expect(updates.length).toBeGreaterThan(0));
+    const persisted = (await agentStub.getPersistedMessages()) as ChatMessage[];
+    const output = (persisted[0].parts[0] as { output?: { content?: string } })
+      .output;
+    expect(output?.content).toBe("[custom-redacted]");
+    expect(JSON.stringify(updates)).not.toContain("sensitive data");
+    expect(JSON.stringify(updates)).toContain("[custom-redacted]");
+    ws.close(1000);
+  });
+
   it("user hook runs after built-in sanitization", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/custom-sanitize-agent/${room}`);
-    await new Promise((r) => setTimeout(r, 50));
 
     const agentStub = await getAgentByName(env.CustomSanitizeAgent, room);
 

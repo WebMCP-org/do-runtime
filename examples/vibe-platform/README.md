@@ -110,10 +110,17 @@ still builds and the workspace still saves and persists — the iframe just rend
 detects this and prints `SKIP` for the three steps that need a rendered React app rather than
 failing; `VIBE_E2E_OFFLINE=1 node scripts/e2e.mjs` takes that path on purpose.
 
-**This is the Agents SDK's HTTP state path, not its whole platform.** The SDK eagerly imports Node
-and email modules, so Vite maps the Node imports through `unenv` and `cloudflare:email` to the
-package's data-only export. The
-starter keeps the SDK's default hibernatable sockets, but this host mirrors none of them
+**This example exercises the Agents SDK's HTTP state path.** Vite's `browserHost` preset
+provides the Workers modules, async context and await transform. Keep Agents and PartyServer
+out of dependency prebundling so the transform also runs in development. The crypto dependency
+uses the same browser globals in the dev optimizer and the production worker build.
+
+The authored module loads from a blob outside the Vite transform. A development build can
+warn about a missing input lock when the starter calls `setState` after reading a POST body.
+The example checks the stored result across restarts. It does not establish that arbitrary
+authored continuations can perform actor I/O.
+
+The starter keeps the SDK's default hibernatable sockets, but this host mirrors none of them
 (`ports.hibernation`): every source edit deliberately terminates the Worker and its local transport,
 and an in-Worker mirror would disappear with both. The [MV3 extension
 example](../extension/README.md) is the broader compatibility harness: it keeps the transport alive

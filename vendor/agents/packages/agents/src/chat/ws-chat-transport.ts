@@ -1,8 +1,3 @@
-import {
-  transition as transitionBroadcast,
-  type BroadcastStreamState,
-  type BroadcastStreamEvent
-} from "./broadcast-state";
 /**
  * Framework-neutral WebSocket transport for AI SDK chat clients.
  *
@@ -12,7 +7,6 @@ import {
 
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 import { nanoid } from "nanoid";
-import { STREAM_RESUME_NONE_REASONS } from "./protocol";
 import {
   applyChatResponseFrame,
   failChatStream,
@@ -38,7 +32,8 @@ const RESUME_PROBE_TIMEOUT_MS = 5000;
  */
 const RESUME_PENDING_TIMEOUT_MS = 60000;
 
-const SOCKET_CLOSED_MID_STREAM = "WebSocket closed mid-stream";
+/** @internal The error a stream ends with when its socket closes before its end. */
+export const SOCKET_CLOSED_MID_STREAM = "WebSocket closed mid-stream";
 
 /**
  * Ends a stream whose socket closed before the terminal `done` frame, so the
@@ -53,103 +48,6 @@ function interruptChatStream(
   batch?.flush();
   controller.enqueue({ type: "error", errorText: SOCKET_CLOSED_MID_STREAM });
   controller.close();
-}
-
-/**
- * A live-JavaScript-realm outbox keyed by AI SDK's stable chat id. Keeping the
- * exact serialized frame here lets a newly mounted hook/transport replay a
- * request whose persistence receipt was lost with the previous socket.
- */
-interface PendingChatRequest {
-  readonly requestId: string;
-  readonly frame: string;
-  readonly acknowledge?: () => void;
-}
-
-type StreamPendingFrame = Extract<
-  OutgoingMessage<UIMessage>,
-  { type: MessageType.CF_AGENT_STREAM_PENDING }
->;
-
-type StreamResumeNone = Pick<
-  Extract<
-    OutgoingMessage<UIMessage>,
-    { type: MessageType.CF_AGENT_STREAM_RESUME_NONE }
-  >,
-  "probeId" | "reason"
->;
-
-type StreamResumeOffer = Pick<
-  Extract<
-    OutgoingMessage<UIMessage>,
-    { type: MessageType.CF_AGENT_STREAM_RESUMING }
-  >,
-  "id" | "probeId"
->;
-
-interface ResumeHandshake {
-  readonly probeId: string;
-  cancel(): void;
-  retry(): void;
-  resume(requestId: string): void;
-  none(data: StreamResumeNone): boolean;
-  pending(receipt: PendingChatRequest | undefined): void;
-}
-
-type ChatResponseFrame = Extract<
-  OutgoingMessage<UIMessage>,
-  { type: MessageType.CF_AGENT_USE_CHAT_RESPONSE }
->;
-type ChatResponseReceipt = Pick<ChatResponseFrame, "error" | "outcome">;
-
-function isChatReceipt({ error, outcome }: ChatResponseReceipt): boolean {
-  return (
-    !error &&
-    (outcome === undefined ||
-      outcome === "completed" ||
-      outcome === "recovering")
-  );
-}
-
-const pendingChatRequests = new Map<string, PendingChatRequest>();
-
-function rememberPendingChatRequest(
-  chatId: string,
-  request: PendingChatRequest
-): void {
-  if (pendingChatRequests.has(chatId)) {
-    throw new Error("This chat already has an unacknowledged request");
-  }
-  pendingChatRequests.set(chatId, request);
-}
-
-function forgetPendingChatRequest(
-  chatId: string,
-  requestId: string
-): PendingChatRequest | undefined {
-  const pending = pendingChatRequests.get(chatId);
-  if (pending?.requestId === requestId) {
-    pendingChatRequests.delete(chatId);
-    return pending;
-  }
-}
-
-function forgetPendingChatRequestById(
-  requestId: string
-): PendingChatRequest | undefined {
-  for (const [chatId, request] of pendingChatRequests) {
-    if (request.requestId === requestId) {
-      pendingChatRequests.delete(chatId);
-      return request;
-    }
-  }
-}
-
-function lastUserMessageId(messages: readonly UIMessage[]): string | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index];
-    if (message?.role === "user") return message.id;
-  }
 }
 
 /**
@@ -172,6 +70,34 @@ export interface AgentConnection {
   ) => void;
 }
 
+// A Chrome port can look OPEN after its renderer disappeared. Keep only
+// the single unanswered user frame for a destination, across panel navigation.
+type PendingSend = {
+  sentAt: number;
+  id: string;
+  frame: string;
+  user: UIMessage;
+  previousId?: string;
+};
+const pendingSends = new Map<string, PendingSend>();
+
+function forgetSend(key: string, id?: string) {
+  if (id === undefined || pendingSends.get(key)?.id === id)
+    pendingSends.delete(key);
+}
+
+function rememberSend(key: string, send: PendingSend) {
+  pendingSends.set(key, send);
+  // Expire by id so a timer doesn't retain a large request or erase its successor.
+  setTimeout(forgetSend, RESUME_PENDING_TIMEOUT_MS, key, send.id);
+}
+
+type ResumeNone = {
+  probeId?: string;
+  reason?: string;
+  onRetry?: (message: UIMessage) => void;
+};
+
 export type WebSocketChatTransportOptions<
   ChatMessage extends UIMessage = UIMessage
 > = {
@@ -186,6 +112,12 @@ export type WebSocketChatTransportOptions<
     messageId?: string;
   }) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /**
+   * Optional set to track active request IDs.
+   * IDs are added when a request starts and removed when it completes.
+   * Used by the onAgentMessage handler to skip messages already handled by the transport.
+   */
+  activeRequestIds?: Set<string>;
+  /**
    * Whether generic client-side abort/cancel lifecycle should cancel the
    * server turn. Explicit cancellation via cancelActiveServerTurn() always
    * sends CF_AGENT_CHAT_REQUEST_CANCEL.
@@ -199,8 +131,8 @@ export type WebSocketChatTransportOptions<
    * reconnect transcript replay. `messageId` is the submitted user message's id.
    */
   onRequestBuffered?: (messageId: string | undefined) => void;
-  /** Reports the first server receipt for a submitted user message. */
-  onRequestAcknowledged?: (messageId: string) => void;
+  /** Called when an accepted pre-stream turn is discovered or the probe settles. */
+  onPendingServerTurnChange?: (requestId: string | null) => void;
 };
 
 /**
@@ -216,21 +148,60 @@ export class WebSocketChatTransport<
   ChatMessage extends UIMessage = UIMessage
 > implements ChatTransport<ChatMessage> {
   agent: AgentConnection;
+  retryUnacknowledgedKey?: string;
+
+  private get pendingSend() {
+    const key = this.retryUnacknowledgedKey;
+    return key ? pendingSends.get(key) : undefined;
+  }
+
+  forgetPendingSend(id?: string) {
+    const key = this.retryUnacknowledgedKey;
+    if (key) forgetSend(key, id);
+  }
+
+  checkTranscript(
+    messages: readonly UIMessage[],
+    source: "initial" | "live" = "live"
+  ) {
+    const lost = this.pendingSend;
+    if (
+      lost &&
+      // An initial list can be empty or stale. Only a live snapshot
+      // establishes that the conversation moved on without this user.
+      ((source === "live" && messages.at(-1)?.id !== lost.previousId) ||
+        messages.some((m) => m.id === lost.user.id))
+    )
+      this.forgetPendingSend();
+  }
+
   private prepareBody?: WebSocketChatTransportOptions<ChatMessage>["prepareBody"];
-  private readonly activeRequestIds = new Set<string>();
-  private readonly observerResumeAcks = new Set<string>();
-  private broadcastState: BroadcastStreamState = { status: "idle" };
+  private activeRequestIds?: Set<string>;
   private cancelOnClientAbort: boolean;
   private onRequestBuffered?: WebSocketChatTransportOptions<ChatMessage>["onRequestBuffered"];
-  private onRequestAcknowledged?: WebSocketChatTransportOptions<ChatMessage>["onRequestAcknowledged"];
 
+  private onPendingServerTurnChange?: WebSocketChatTransportOptions<ChatMessage>["onPendingServerTurnChange"];
+  private _pendingServerTurnId: string | null = null;
+
+  // Pending resume resolver — set by reconnectToStream, called by
+  // handleStreamResuming when onAgentMessage sees CF_AGENT_STREAM_RESUMING.
+  private _resumeResolver: ((data: { id: string }) => void) | null = null;
   /**
    * Continuation chunks this client applied, shared with the hook's fallback
    * observer so a replay after reconnect skips them on either path (#1951).
    */
   readonly appliedChunks = new AppliedChunkLedger();
-  // Only the pending handshake consumes replies from the shared handler.
-  private _resumeHandshake: ResumeHandshake | null = null;
+  // Pending "no stream" resolver — called by handleStreamResumeNone
+  // when onAgentMessage sees CF_AGENT_STREAM_RESUME_NONE.
+  private _resumeNoneResolver: ((data: ResumeNone) => boolean) | null = null;
+  // Keep-waiting hook (#1784) — set by whichever resume path is currently
+  // awaiting, called by handleStreamPending when onAgentMessage sees
+  // CF_AGENT_STREAM_PENDING. Extends the path's probe timeout so a slow
+  // pre-stream window (queue / MCP / model latency) does not resolve early.
+  private _onStreamPending: ((data: { id?: string }) => void) | null = null;
+  // Retransmits the current handshake on a replacement socket without starting
+  // a second AI SDK resume request. Set only while a resolver is active.
+  private _retryResumeProbe: (() => void) | null = null;
   // Set when a client-side tool result/approval is expected to trigger
   // a new continuation stream. In this mode reconnectToStream() returns
   // a deferred ReadableStream immediately so AI SDK status can transition
@@ -246,9 +217,10 @@ export class WebSocketChatTransport<
   constructor(options: WebSocketChatTransportOptions<ChatMessage>) {
     this.agent = options.agent;
     this.prepareBody = options.prepareBody;
+    this.activeRequestIds = options.activeRequestIds;
     this.cancelOnClientAbort = options.cancelOnClientAbort ?? false;
     this.onRequestBuffered = options.onRequestBuffered;
-    this.onRequestAcknowledged = options.onRequestAcknowledged;
+    this.onPendingServerTurnChange = options.onPendingServerTurnChange;
   }
 
   /**
@@ -262,77 +234,32 @@ export class WebSocketChatTransport<
     this.agent = agent;
   }
 
-  /** Native observed stream state, shared by resume and cross-tab paths. */
-  get observedStream(): BroadcastStreamState {
-    return this.broadcastState;
-  }
-
-  transitionObserved(event: BroadcastStreamEvent) {
-    const result = transitionBroadcast(this.broadcastState, event);
-    this.broadcastState = result.state;
-    return result;
-  }
-
-  /** Whether a response belongs to the AI SDK stream reader rather than the observer. */
-  ownsRequest(requestId: string): boolean {
-    return this.activeRequestIds.has(requestId);
-  }
-
-  /** Release terminal ownership after a cancelled reader has drained its final frame. */
-  releaseRequest(requestId: string): void {
-    this.activeRequestIds.delete(requestId);
-    this.observerResumeAcks.delete(requestId);
-  }
-
-  /** An observer may acknowledge an offer once per physical socket. */
-  hasAcknowledgedObserverResume(requestId: string): boolean {
-    return this.observerResumeAcks.has(requestId);
-  }
-
-  acknowledgeObserverResume(requestId: string): void {
-    if (this.ownsRequest(requestId) || this.observerResumeAcks.has(requestId))
-      return;
-    this.observerResumeAcks.add(requestId);
-    this.agent.send(
-      JSON.stringify({
-        type: MessageType.CF_AGENT_STREAM_RESUME_ACK,
-        id: requestId
-      })
-    );
-  }
-
-  /** A replacement socket needs a new ACK and full replay, even for the same turn. */
-  resetObserverResumes(): void {
-    this.observerResumeAcks.clear();
-  }
-
   setCancelOnClientAbort(cancelOnClientAbort: boolean) {
     this.cancelOnClientAbort = cancelOnClientAbort;
   }
 
-  /** Discard any unacknowledged request owned by an explicit chat clear. */
-  discardPendingRequest(chatId: string): boolean {
-    const discarded = pendingChatRequests.delete(chatId);
-    this.resetResumeState();
-    return discarded;
-  }
-
   /**
-   * Explicitly cancel the active server turn, if any.
+   * Explicitly cancel the active and accepted pending server turns, if any.
    * This is separate from generic client-side abort/cancel lifecycle so
    * clients can detach locally without stopping server work.
    */
   cancelActiveServerTurn(): boolean {
-    const requestId = this._activeServerTurnId;
-    let cancelledRequest = false;
-
-    if (requestId) {
-      forgetPendingChatRequestById(requestId);
-      this.sendCancelFrame(requestId);
-      this._cancelAttachedStream?.();
-      this.clearActiveServerTurn(requestId);
-      cancelledRequest = true;
+    // Stop cancels every turn this transport knows about. A pending queued
+    // turn may differ from the turn owning the attached stream.
+    this.forgetPendingSend();
+    const pendingId = this._pendingServerTurnId;
+    const activeId = this._activeServerTurnId;
+    const requestIds = new Set([pendingId, activeId]);
+    requestIds.delete(null);
+    for (const requestId of requestIds) {
+      if (requestId) this.sendCancelFrame(requestId);
     }
+    if (pendingId) this.cancelPendingResume();
+    if (activeId) {
+      this._cancelAttachedStream?.();
+      this.clearActiveServerTurn(activeId);
+    }
+    const cancelledRequest = requestIds.size > 0;
 
     const cancelledToolContinuation = this.abortActiveToolContinuation();
     return cancelledRequest || cancelledToolContinuation;
@@ -347,9 +274,33 @@ export class WebSocketChatTransport<
     return this._activeServerTurnId;
   }
 
-  private sendCancelFrame(requestId: string, agent = this.agent) {
+  /**
+   * The `requestIds` field of a resume request: the server turn this tab
+   * still waits on a terminal frame for. A turn that ended while the tab was
+   * away is then replayed to it.
+   */
+  resumeRequestIds(): { requestIds?: string[] } {
+    const requestId = this.pendingSend?.id ?? this._activeServerTurnId;
+    return requestId === null ? {} : { requestIds: [requestId] };
+  }
+
+  /**
+   * Accepted turn discovered by a resume probe, before a stream is attached.
+   * @internal
+   */
+  get pendingServerTurnId(): string | null {
+    return this._pendingServerTurnId;
+  }
+
+  private setPendingServerTurn(requestId: string | null) {
+    if (this._pendingServerTurnId === requestId) return;
+    this._pendingServerTurnId = requestId;
+    this.onPendingServerTurnChange?.(requestId);
+  }
+
+  private sendCancelFrame(requestId: string) {
     try {
-      agent.send(
+      this.agent.send(
         JSON.stringify({
           id: requestId,
           type: MessageType.CF_AGENT_CHAT_REQUEST_CANCEL
@@ -392,15 +343,10 @@ export class WebSocketChatTransport<
   }
 
   /**
-   * True when the transport is waiting for a resume handshake. If supplied,
-   * the probe ID must match that handshake.
+   * True when the transport is waiting for a resume handshake.
    */
-  isAwaitingResume(probeId?: string): boolean {
-    const handshake = this._resumeHandshake;
-    return (
-      handshake !== null &&
-      (probeId === undefined || handshake.probeId === probeId)
-    );
+  isAwaitingResume(): boolean {
+    return this._resumeResolver !== null || this._resumeNoneResolver !== null;
   }
 
   /**
@@ -408,10 +354,9 @@ export class WebSocketChatTransport<
    * server-idle response. Used when the owning hook/agent generation changes.
    */
   cancelPendingResume(): boolean {
-    const handshake = this._resumeHandshake;
-    if (!handshake) return false;
-    handshake.cancel();
-    return true;
+    const resolveNone = this._resumeNoneResolver;
+    if (!resolveNone) return false;
+    return resolveNone({});
   }
 
   /**
@@ -422,8 +367,6 @@ export class WebSocketChatTransport<
     this._expectToolContinuation = false;
     this.cancelPendingResume();
     this._detachResumeStream?.();
-    this.resetObserverResumes();
-    this.transitionObserved({ type: "clear" });
   }
 
   /**
@@ -432,9 +375,9 @@ export class WebSocketChatTransport<
    * with the previous WebSocket.
    */
   retryPendingResume(): boolean {
-    const handshake = this._resumeHandshake;
-    if (!handshake) return false;
-    handshake.retry();
+    const retry = this._retryResumeProbe;
+    if (!retry) return false;
+    retry();
     return true;
   }
 
@@ -444,11 +387,10 @@ export class WebSocketChatTransport<
    * (ACK + stream creation) and returns true. Otherwise returns false
    * so the caller can use its own fallback path.
    */
-  handleStreamResuming(data: StreamResumeOffer): boolean {
-    const handshake = this._resumeHandshake;
-    if (!handshake) return false;
-    // Consume an obsolete reply so it cannot attach through the fallback path.
-    if (this.isAwaitingResume(data.probeId)) handshake.resume(data.id);
+  handleStreamResuming(data: { id: string }): boolean {
+    this.forgetPendingSend(data.id);
+    if (!this._resumeResolver) return false;
+    this._resumeResolver(data);
     return true;
   }
 
@@ -457,8 +399,9 @@ export class WebSocketChatTransport<
    * If reconnectToStream is waiting, resolves the promise with null
    * immediately (no 5-second timeout). Returns true if handled.
    */
-  handleStreamResumeNone(data: StreamResumeNone = {}): boolean {
-    return this._resumeHandshake?.none(data) ?? false;
+  handleStreamResumeNone(data: ResumeNone = {}): boolean {
+    if (!this._resumeNoneResolver) return false;
+    return this._resumeNoneResolver(data);
   }
 
   /**
@@ -468,15 +411,11 @@ export class WebSocketChatTransport<
    * eventual STREAM_RESUMING / STREAM_RESUME_NONE instead of resolving null
    * after the short window). Returns true if a waiting path consumed it.
    */
-  handleStreamPending(data: StreamPendingFrame): boolean {
-    const handshake = this._resumeHandshake;
-    const receipt =
-      data.persisted === true && data.id
-        ? forgetPendingChatRequestById(data.id)
-        : undefined;
-    receipt?.acknowledge?.();
-    handshake?.pending(receipt);
-    return handshake !== null;
+  handleStreamPending(data: { id?: string } = {}): boolean {
+    this.forgetPendingSend(data.id);
+    if (!this._onStreamPending) return false;
+    this._onStreamPending(data);
+    return true;
   }
 
   /**
@@ -484,14 +423,8 @@ export class WebSocketChatTransport<
    * outside the currently attached transport stream, such as after local-only
    * client cleanup.
    */
-  handleServerTurnCompleted(requestId: string, response?: ChatResponseReceipt) {
-    const pending = forgetPendingChatRequestById(requestId);
-    if (response && isChatReceipt(response)) pending?.acknowledge?.();
+  handleServerTurnCompleted(requestId: string) {
     this.clearActiveServerTurn(requestId);
-  }
-
-  hasUnacknowledgedRequest(chatId: string): boolean {
-    return pendingChatRequests.has(chatId);
   }
 
   /**
@@ -512,12 +445,12 @@ export class WebSocketChatTransport<
     headers?: Record<string, string> | Headers;
     metadata?: unknown;
   }): Promise<ReadableStream<UIMessageChunk>> {
-    const chatId = options.chatId;
     const requestId = nanoid(8);
+    const key = this.retryUnacknowledgedKey;
+    this.forgetPendingSend();
     const abortController = new AbortController();
     let completed = false;
     let requestSent = false;
-    let requestAcknowledged = false;
 
     // Build the request body
     let extraBody: Record<string, unknown> = {};
@@ -541,8 +474,13 @@ export class WebSocketChatTransport<
       ...extraBody
     });
 
+    const frame = JSON.stringify({
+      id: requestId,
+      init: { method: "POST", body: bodyPayload },
+      type: MessageType.CF_AGENT_USE_CHAT_REQUEST
+    });
     // Track this request so the onAgentMessage handler skips it
-    this.activeRequestIds.add(requestId);
+    this.activeRequestIds?.add(requestId);
 
     // Create a ReadableStream<UIMessageChunk> that emits parsed chunks
     // as they arrive over the WebSocket
@@ -570,7 +508,7 @@ export class WebSocketChatTransport<
         // Stream may already be closed
       }
       if (!keepId) {
-        activeIds.delete(requestId);
+        activeIds?.delete(requestId);
       }
       abortController.abort();
     };
@@ -592,7 +530,6 @@ export class WebSocketChatTransport<
     const onAbort = () => {
       if (completed) return;
       if (this.cancelOnClientAbort) {
-        forgetPendingChatRequest(chatId, requestId);
         if (requestSent) {
           this.sendCancelFrame(requestId);
         }
@@ -616,20 +553,9 @@ export class WebSocketChatTransport<
               event.data as string
             ) as OutgoingMessage<ChatMessage>;
 
-            if (
-              data.type === MessageType.CF_AGENT_STREAM_PENDING &&
-              data.id === requestId &&
-              data.persisted === true
-            ) {
-              requestAcknowledged = true;
-              forgetPendingChatRequest(chatId, requestId)?.acknowledge?.();
-              return;
-            }
             if (data.type !== MessageType.CF_AGENT_USE_CHAT_RESPONSE) return;
             if (data.id !== requestId) return;
-            requestAcknowledged = true;
-            const pending = forgetPendingChatRequest(chatId, requestId);
-            if (isChatReceipt(data)) pending?.acknowledge?.();
+            if (key) forgetSend(key, requestId);
 
             if (data.error) {
               finish(() =>
@@ -649,7 +575,13 @@ export class WebSocketChatTransport<
             }
 
             if (data.done) {
-              finish(() => controller.close());
+              // "recovering" closes this stream, not the server turn: a Stop
+              // while recovery waits must still be able to cancel it.
+              finish(
+                () => controller.close(),
+                false,
+                data.outcome !== "recovering"
+              );
             }
           } catch {
             // Ignore non-JSON messages
@@ -657,16 +589,6 @@ export class WebSocketChatTransport<
         };
 
         const onClose = () => {
-          if (!requestAcknowledged) {
-            finish(() =>
-              controller.error(
-                new Error(
-                  "Connection closed before the chat request was acknowledged"
-                )
-              )
-            );
-            return;
-          }
           finish(() => interruptChatStream(controller), false, false);
         };
 
@@ -692,323 +614,572 @@ export class WebSocketChatTransport<
       return stream;
     }
 
-    const traceparent =
-      options.headers instanceof Headers
-        ? options.headers.get("traceparent")
-        : Object.entries(options.headers ?? {}).find(
-            ([name]) => name.toLowerCase() === "traceparent"
-          )?.[1];
-    const requestFrame = JSON.stringify({
-      id: requestId,
-      init: {
-        method: "POST",
-        body: bodyPayload,
-        ...(traceparent ? { headers: { traceparent } } : {})
-      },
-      type: MessageType.CF_AGENT_USE_CHAT_REQUEST
-    });
-    const userMessageId =
-      options.trigger === "submit-message" && this.onRequestAcknowledged
-        ? lastUserMessageId(options.messages)
-        : undefined;
-    try {
-      rememberPendingChatRequest(chatId, {
-        requestId,
-        frame: requestFrame,
-        ...(userMessageId
-          ? {
-              acknowledge: () => {
-                void Promise.resolve()
-                  .then(() => this.onRequestAcknowledged?.(userMessageId))
-                  .catch(() =>
-                    console.error(
-                      "Chat request acknowledgement observer failed"
-                    )
-                  );
-              }
-            }
-          : {})
-      });
-    } catch (error) {
-      finish(() =>
-        streamController.error(
-          error instanceof Error ? error : new Error(String(error))
-        )
-      );
-      throw error;
-    }
-
     // Send the request over WebSocket. `send()` returns false when the frame
     // was buffered (socket not OPEN) rather than sent immediately; a buffered
     // submit means the server hasn't seen the message yet, so tell the hook to
     // preserve it across the reconnect transcript replay. Only an explicit
     // false counts — non-PartySocket doubles return undefined (treated as sent).
     requestSent = true;
-    const sent = agent.send(requestFrame);
+    const sent = agent.send(frame);
+    const user = options.messages.at(-1);
+    // Navigation can dispose the hook before its socket closes. PartySocket
+    // owns buffered frames; record only frames it reported sent.
+    if (
+      sent !== false &&
+      !completed &&
+      key &&
+      options.trigger === "submit-message" &&
+      user?.role === "user"
+    ) {
+      rememberSend(key, {
+        sentAt: Date.now(),
+        id: requestId,
+        frame,
+        user,
+        previousId: options.messages.at(-2)?.id
+      });
+    }
     if (sent === false && options.trigger === "submit-message") {
-      this.onRequestBuffered?.(
-        userMessageId ?? lastUserMessageId(options.messages)
-      );
+      const lastUserMessage = [...options.messages]
+        .reverse()
+        .find((message) => message.role === "user");
+      this.onRequestBuffered?.(lastUserMessage?.id);
     }
 
     return stream;
   }
 
-  async reconnectToStream({
-    chatId
-  }: {
+  async reconnectToStream(options: {
     chatId: string;
+    abortSignal?: AbortSignal;
   }): Promise<ReadableStream<UIMessageChunk> | null> {
-    // One handshake per transport. The hook serializes its normal entry points.
-    if (this._resumeHandshake) return null;
+    // A transport has one handshake slot. Returning null for an unexpected
+    // concurrent caller is safer than overwriting callbacks owned by the first
+    // AI SDK request (StrictMode/manual overlap); the hook serializes its normal
+    // mount, tool, public, and reconnect entry points.
+    if (options.abortSignal?.aborted || this.isAwaitingResume()) return null;
 
-    const toolContinuation = this._expectToolContinuation;
-    this._expectToolContinuation = false;
-    const pendingRequest = toolContinuation
-      ? undefined
-      : pendingChatRequests.get(chatId);
-    const previousTurnId = this._activeServerTurnId;
+    if (this._expectToolContinuation) {
+      this._expectToolContinuation = false;
+      return this._createToolContinuationStream();
+    }
+
+    // Detect whether the server has an active stream for this chat.
+    // Instead of registering another message listener (which races with the
+    // hook), expose identity-owned callbacks consumed synchronously by the
+    // shared handler.
+    const activeIds = this.activeRequestIds;
     const probeId = nanoid(8);
-    const listenerAbort = new AbortController();
-    const abortError = new Error("Aborted");
-    abortError.name = "AbortError";
-    let agent = this.agent;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    let completed = false;
-    let attachment: {
-      requestId: string;
-      replayFilter: ContinuationReplayFilter<ChatResponseFrame>;
-      ackSent: boolean;
-    } | null = null;
+    const lost = this.pendingSend;
 
-    let resolveResume!: (stream: ReadableStream<UIMessageChunk> | null) => void;
-    const resumed = new Promise<ReadableStream<UIMessageChunk> | null>(
-      (resolve) => {
-        resolveResume = resolve;
-      }
-    );
-    let controller!: ReadableStreamDefaultController<UIMessageChunk>;
-    const stream = new ReadableStream<UIMessageChunk>({
-      start(reader) {
-        controller = reader;
-      },
-      cancel: () => {
-        if (attachment && this.cancelOnClientAbort) {
-          if (!toolContinuation)
-            forgetPendingChatRequestById(attachment.requestId);
-          this.sendCancelFrame(attachment.requestId);
-          finish(() => {}, true);
-        } else {
-          finish(() => {}, false, true);
+    return new Promise<ReadableStream<UIMessageChunk> | null>((resolve) => {
+      let resolved = false;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let resumeResolver: ((data: { id: string }) => void) | null = null;
+      let resumeNoneResolver: ((data: ResumeNone) => boolean) | null = null;
+      let onStreamPending: ((data: { id?: string }) => void) | null = null;
+      let retryResumeProbe: (() => void) | null = null;
+
+      const clearOwnedCallbacks = () => {
+        if (resumeResolver && this._resumeResolver === resumeResolver) {
+          this._resumeResolver = null;
         }
-      }
-    });
-    const batch = new ReplayChunkBatch(controller);
+        if (
+          resumeNoneResolver &&
+          this._resumeNoneResolver === resumeNoneResolver
+        ) {
+          this._resumeNoneResolver = null;
+        }
+        if (onStreamPending && this._onStreamPending === onStreamPending) {
+          this._onStreamPending = null;
+        }
+        if (retryResumeProbe && this._retryResumeProbe === retryResumeProbe) {
+          this._retryResumeProbe = null;
+        }
+      };
 
-    const clearHandshake = () => {
-      if (this._resumeHandshake === handshake) this._resumeHandshake = null;
-      clearTimeout(timeout);
-    };
-    const finish = (
-      action: () => void,
-      keepRequestId = false,
-      keepServerTurn = false
-    ): boolean => {
-      if (completed) return false;
-      completed = true;
-      clearHandshake();
-      if (this._detachResumeStream === detach) this._detachResumeStream = null;
-      if (this._abortToolContinuation === abortToolContinuation)
-        this._abortToolContinuation = null;
-      try {
-        action();
-      } catch {
-        // The reader may already be closed.
-      }
-      batch.discard();
-      if (attachment) {
-        if (!toolContinuation && !keepServerTurn)
-          this.clearActiveServerTurn(attachment.requestId);
-        if (!keepRequestId) this.activeRequestIds.delete(attachment.requestId);
-      }
-      listenerAbort.abort();
-      resolveResume(attachment ? stream : null);
-      return true;
-    };
-    const close = () => finish(() => controller.close());
-    const detach = () =>
-      finish(() => {
-        batch.flush();
-        controller.close();
-      });
-    const cancelAttached = () =>
-      finish(() => controller.error(abortError), true);
-    const abortToolContinuation = () => {
-      if (completed) return false;
-      if (attachment) {
-        this.sendCancelFrame(attachment.requestId, agent);
-        return cancelAttached();
-      }
-      return finish(() => controller.error(abortError));
-    };
-    const onClose = () => {
-      if (attachment) {
-        finish(() => interruptChatStream(controller, batch), false, true);
-      } else {
-        // A tool continuation's deferred stream has no server turn to interrupt yet.
-        close();
-      }
-    };
-    const sendResumeAck = () => {
-      if (!attachment || attachment.ackSent) return;
-      attachment.ackSent = true;
-      try {
-        agent.send(
+      const done = (value: ReadableStream<UIMessageChunk> | null) => {
+        if (resolved) return;
+        resolved = true;
+        clearOwnedCallbacks();
+        this.setPendingServerTurn(null);
+        options.abortSignal?.removeEventListener("abort", onAbort);
+        if (timeout) clearTimeout(timeout);
+        resolve(value);
+      };
+
+      const onAbort = () => done(null);
+
+      const armTimeout = (delay: number) => {
+        if (timeout) clearTimeout(timeout);
+        timeout = setTimeout(() => done(null), delay);
+      };
+
+      // Keep-waiting (#1784): the server says a turn is accepted but its stream
+      // has not started. Extend this operation's own timeout only.
+      onStreamPending = (data) => {
+        if (resolved) return;
+        if (data.id) this.setPendingServerTurn(data.id);
+        armTimeout(RESUME_PENDING_TIMEOUT_MS);
+      };
+
+      resumeNoneResolver = (data) => {
+        if (data.probeId && data.probeId !== probeId) return false;
+        // A timeout or an uncorrelated NONE is not proof of inactivity.
+        // Reuse the request id and bytes, never regenerate a tool response.
+        if (
+          lost &&
+          this.pendingSend === lost &&
+          Date.now() - lost.sentAt < RESUME_PENDING_TIMEOUT_MS &&
+          !activeIds?.has(lost.id) &&
+          data.reason === "idle" &&
+          data.probeId === probeId &&
+          data.onRetry
+        ) {
+          this.forgetPendingSend();
+          activeIds?.add(lost.id);
+          const stream = this._createResumeStream(lost.id);
+          try {
+            this.agent.send(lost.frame);
+          } catch {
+            void stream.cancel();
+            done(null);
+            return true;
+          }
+          data.onRetry(lost.user);
+          done(stream);
+          return true;
+        }
+        done(null);
+        return true;
+      };
+
+      resumeResolver = (data: { id: string }) => {
+        const requestId = data.id;
+        activeIds?.add(requestId);
+        const stream = this._createResumeStream(requestId);
+
+        this.agent.send(
           JSON.stringify({
             type: MessageType.CF_AGENT_STREAM_RESUME_ACK,
-            id: attachment.requestId
+            id: requestId
           })
         );
-      } catch {
-        onClose();
-      }
-    };
-    const onMessage = (event: MessageEvent) => {
-      if (!attachment) return;
-      const { requestId, replayFilter } = attachment;
-      try {
-        const data = JSON.parse(
-          event.data as string
-        ) as OutgoingMessage<UIMessage>;
-        if (
-          data.type === MessageType.CF_AGENT_STREAM_RESUMING &&
-          data.id === requestId
-        ) {
-          sendResumeAck();
-          return;
-        }
-        if (
-          data.type !== MessageType.CF_AGENT_USE_CHAT_RESPONSE ||
-          data.id !== requestId
-        )
-          return;
-        if (!toolContinuation) {
-          const pending = forgetPendingChatRequestById(requestId);
-          if (isChatReceipt(data)) pending?.acknowledge?.();
-        }
-        if (data.error) {
-          this.appliedChunks.forget(requestId);
-          finish(() => failChatStream(batch, data.body || "Stream error"));
-          return;
-        }
-        for (const frame of replayFilter.frames(data)) {
-          applyChatResponseFrame(batch, frame);
-        }
-        // The hook can clear a hydrated assistant on replay chunk zero before
-        // the AI SDK takes its snapshot after reconnectToStream resolves.
-        resolveResume(stream);
-        if (data.done) {
-          this.appliedChunks.forget(requestId);
-          close();
-        }
-      } catch {
-        // Ignore non-JSON messages.
-      }
-    };
-    const listen = () => {
-      agent.addEventListener("message", onMessage, {
-        signal: listenerAbort.signal
-      });
-      agent.addEventListener("close", onClose, {
-        signal: listenerAbort.signal
-      });
-    };
-    const attach = (requestId: string, offer: boolean) => {
-      clearHandshake();
-      attachment = {
-        requestId,
-        replayFilter: new ContinuationReplayFilter(
-          this.appliedChunks,
-          requestId
-        ),
-        ackSent: false
+
+        done(stream);
       };
-      this.activeRequestIds.add(requestId);
-      this._detachResumeStream = detach;
-      if (!toolContinuation) {
-        this.setActiveServerTurn(requestId, cancelAttached);
-        // A probe may survive a replacement socket. Attach on the latest one.
-        agent = this.agent;
-        listen();
-      }
-      if (offer) sendResumeAck();
-    };
-    const armTimeout = (delay: number) => {
-      clearTimeout(timeout);
-      timeout = setTimeout(close, delay);
-    };
-    const handshake: ResumeHandshake = {
-      probeId,
-      cancel: close,
-      retry: () => {
+
+      // Re-arm both the request and timeout on each replacement socket. This is
+      // a retransmission of this resolver's handshake, not a second Chat resume.
+      retryResumeProbe = () => {
+        if (resolved) return;
         armTimeout(RESUME_PROBE_TIMEOUT_MS);
         try {
-          if (
-            pendingRequest &&
-            pendingChatRequests.get(chatId) === pendingRequest
-          ) {
-            this.agent.send(pendingRequest.frame);
-          }
           this.agent.send(
             JSON.stringify({
               type: MessageType.CF_AGENT_STREAM_RESUME_REQUEST,
-              probeId
+              probeId,
+              ...this.resumeRequestIds()
             })
           );
         } catch {
-          // The next socket open can retry this same handshake.
+          // The next socket open retries again; the timeout remains a backstop.
         }
-      },
-      resume: (requestId) => attach(requestId, true),
-      none: (data) => {
-        if (data.probeId && data.probeId !== probeId) return false;
-        if (
-          pendingRequest &&
-          pendingChatRequests.get(chatId) === pendingRequest
-        ) {
-          // NONE answers the probe, not the retained request's persistence receipt.
-          armTimeout(RESUME_PENDING_TIMEOUT_MS);
-          return true;
-        }
-        if (
-          !toolContinuation &&
-          previousTurnId &&
-          data.probeId === probeId &&
-          data.reason === STREAM_RESUME_NONE_REASONS.IDLE
-        ) {
-          this.clearActiveServerTurn(previousTurnId);
-        }
-        close();
-        return true;
-      },
-      pending: (receipt) => {
-        if (receipt && receipt === pendingRequest) {
-          // This receipt attaches the retained request. ACK only once the
-          // server offers a replay for it.
-          attach(receipt.requestId, false);
-        } else {
-          armTimeout(RESUME_PENDING_TIMEOUT_MS);
-        }
+      };
+
+      this._onStreamPending = onStreamPending;
+      this._resumeNoneResolver = resumeNoneResolver;
+      this._resumeResolver = resumeResolver;
+      this._retryResumeProbe = retryResumeProbe;
+      options.abortSignal?.addEventListener("abort", onAbort, { once: true });
+      retryResumeProbe();
+    });
+  }
+
+  /**
+   * Creates a deferred ReadableStream for client-side tool continuations.
+   * The stream is returned immediately so AI SDK status becomes "submitted"
+   * right after addToolOutput()/addToolApprovalResponse(), then it waits for
+   * the server to announce the continuation via STREAM_RESUMING.
+   */
+  private _createToolContinuationStream(): ReadableStream<UIMessageChunk> {
+    const agent = this.agent;
+    const activeIds = this.activeRequestIds;
+    const streamController = new AbortController();
+    const abortError = new Error("Aborted");
+    abortError.name = "AbortError";
+    let completed = false;
+    let requestId: string | null = null;
+    let readerController: ReadableStreamDefaultController<UIMessageChunk> | null =
+      null;
+    // Held outside start() so the close and detach paths can flush replayed
+    // content before they close the stream.
+    let replayBatch: ReplayChunkBatch | null = null;
+    const probeId = nanoid(8);
+    let onResumeRef: ((data: { id: string }) => void) | null = null;
+    let onResumeNoneRef: ((data: ResumeNone) => boolean) | null = null;
+    let onStreamPendingRef: (() => void) | null = null;
+    let retryResumeProbeRef: (() => void) | null = null;
+    let abortToolContinuationRef: (() => boolean) | null = null;
+    let detachResumeStreamRef: (() => boolean) | null = null;
+
+    const clearOwnedHandshake = () => {
+      if (onResumeRef && this._resumeResolver === onResumeRef) {
+        this._resumeResolver = null;
+      }
+      if (onResumeNoneRef && this._resumeNoneResolver === onResumeNoneRef) {
+        this._resumeNoneResolver = null;
+      }
+      if (onStreamPendingRef && this._onStreamPending === onStreamPendingRef) {
+        this._onStreamPending = null;
+      }
+      if (
+        retryResumeProbeRef &&
+        this._retryResumeProbe === retryResumeProbeRef
+      ) {
+        this._retryResumeProbe = null;
       }
     };
-    if (toolContinuation) {
-      this._abortToolContinuation = abortToolContinuation;
-      this._detachResumeStream = detach;
-      listen();
-    }
-    this._resumeHandshake = handshake;
-    handshake.retry();
-    // Tool output puts the AI SDK into "submitted" before the server streams.
-    return toolContinuation ? stream : resumed;
+
+    const finish = (action: () => void, keepRequestId = false) => {
+      if (completed) return;
+      completed = true;
+      if (this._abortToolContinuation === abortToolContinuationRef) {
+        this._abortToolContinuation = null;
+      }
+      if (this._detachResumeStream === detachResumeStreamRef) {
+        this._detachResumeStream = null;
+      }
+      clearOwnedHandshake();
+      try {
+        action();
+      } catch {
+        // Stream may already be closed
+      }
+      if (requestId && !keepRequestId) {
+        activeIds?.delete(requestId);
+      }
+      streamController.abort();
+    };
+
+    const transport = this;
+
+    abortToolContinuationRef = () => {
+      if (completed) return false;
+
+      if (requestId === null) {
+        // The continuation has not announced itself, so there is no request
+        // id to cancel. Tell the server to stop the one this connection
+        // waits on: without this the stop only ended the local stream, and
+        // the server ran the model anyway.
+        try {
+          agent.send(
+            JSON.stringify({
+              type: MessageType.CF_AGENT_CHAT_REQUEST_CANCEL,
+              continuation: true
+            })
+          );
+        } catch {
+          // Ignore failures (e.g. agent already disconnected)
+        }
+        finish(() => readerController?.error(abortError));
+        return true;
+      }
+
+      try {
+        agent.send(
+          JSON.stringify({
+            type: MessageType.CF_AGENT_CHAT_REQUEST_CANCEL,
+            id: requestId
+          })
+        );
+      } catch {
+        // Ignore failures (e.g. agent already disconnected)
+      }
+
+      // Keep the ID so the shared message handler ignores in-flight chunks
+      // until the server's terminal frame performs its normal cleanup.
+      finish(() => readerController?.error(abortError), true);
+      return true;
+    };
+    this._abortToolContinuation = abortToolContinuationRef;
+    detachResumeStreamRef = () => {
+      if (completed) return false;
+      finish(() => {
+        replayBatch?.flush();
+        readerController?.close();
+      });
+      return true;
+    };
+    this._detachResumeStream = detachResumeStreamRef;
+
+    return new ReadableStream<UIMessageChunk>({
+      start(controller) {
+        readerController = controller;
+        const batch = new ReplayChunkBatch(controller);
+        replayBatch = batch;
+        let replayFilter: ContinuationReplayFilter<
+          OutgoingMessage<UIMessage> & {
+            type: MessageType.CF_AGENT_USE_CHAT_RESPONSE;
+          }
+        > | null = null;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+
+        const armTimeout = (delay: number) => {
+          if (timeout) clearTimeout(timeout);
+          timeout = setTimeout(() => finish(() => controller.close()), delay);
+        };
+
+        const onResumeNone = (data: ResumeNone) => {
+          if (data.probeId && data.probeId !== probeId) return false;
+          finish(() => controller.close());
+          return true;
+        };
+
+        const onResume = (data: { id: string }) => {
+          if (requestId) return;
+
+          requestId = data.id;
+          activeIds?.add(requestId);
+          clearOwnedHandshake();
+          if (timeout) clearTimeout(timeout);
+
+          agent.send(
+            JSON.stringify({
+              type: MessageType.CF_AGENT_STREAM_RESUME_ACK,
+              id: requestId
+            })
+          );
+        };
+
+        const onStreamPending = () => {
+          if (completed) return;
+          armTimeout(RESUME_PENDING_TIMEOUT_MS);
+        };
+
+        const retryResumeProbe = () => {
+          if (completed || requestId !== null) return;
+          armTimeout(RESUME_PROBE_TIMEOUT_MS);
+          try {
+            transport.agent.send(
+              JSON.stringify({
+                type: MessageType.CF_AGENT_STREAM_RESUME_REQUEST,
+                probeId,
+                ...transport.resumeRequestIds()
+              })
+            );
+          } catch {
+            // A later socket open can retry this same deferred handshake.
+          }
+        };
+
+        onResumeRef = onResume;
+        onResumeNoneRef = onResumeNone;
+        onStreamPendingRef = onStreamPending;
+        retryResumeProbeRef = retryResumeProbe;
+        transport._resumeResolver = onResume;
+        transport._resumeNoneResolver = onResumeNone;
+        transport._onStreamPending = onStreamPending;
+        transport._retryResumeProbe = retryResumeProbe;
+
+        const onMessage = (event: MessageEvent) => {
+          // As for a resumed stream: once ended, it reads nothing more.
+          if (completed) return;
+          try {
+            const data = JSON.parse(
+              event.data as string
+            ) as OutgoingMessage<UIMessage>;
+
+            if (
+              data.type !== MessageType.CF_AGENT_USE_CHAT_RESPONSE ||
+              requestId == null ||
+              data.id !== requestId
+            ) {
+              return;
+            }
+
+            if (data.error) {
+              transport.appliedChunks.forget(requestId);
+              finish(() => failChatStream(batch, data.body || "Stream error"));
+              return;
+            }
+
+            replayFilter ??= new ContinuationReplayFilter(
+              transport.appliedChunks,
+              requestId
+            );
+            for (const frame of replayFilter.frames(data)) {
+              applyChatResponseFrame(batch, frame);
+            }
+
+            if (data.done) {
+              transport.appliedChunks.forget(requestId);
+              finish(() => controller.close());
+            }
+          } catch {
+            // Ignore non-JSON messages
+          }
+        };
+
+        // Before the resume handshake there is no server turn to interrupt;
+        // closing cleanly lets the hook re-probe on the next open.
+        const onClose = () =>
+          finish(() =>
+            requestId === null
+              ? controller.close()
+              : interruptChatStream(controller, batch)
+          );
+
+        agent.addEventListener("message", onMessage, {
+          signal: streamController.signal
+        });
+        agent.addEventListener("close", onClose, {
+          signal: streamController.signal
+        });
+
+        retryResumeProbe();
+      },
+      cancel() {
+        if (requestId && transport.cancelOnClientAbort) {
+          transport.sendCancelFrame(requestId);
+          finish(() => {}, true);
+        } else {
+          finish(() => {});
+        }
+      }
+    });
+  }
+
+  /**
+   * Creates a ReadableStream that receives resumed stream chunks
+   * and forwards them to useChat as UIMessageChunk objects.
+   */
+  private _createResumeStream(
+    requestId: string
+  ): ReadableStream<UIMessageChunk> {
+    // Read agent at resolve time (not when reconnectToStream was called)
+    // so chunk listener attaches to the latest socket after _pk changes.
+    const agent = this.agent;
+    const activeIds = this.activeRequestIds;
+    const chunkController = new AbortController();
+    const abortError = new Error("Aborted");
+    abortError.name = "AbortError";
+    let completed = false;
+    let detachResumeStream: (() => boolean) | null = null;
+
+    const finish = (
+      action: () => void,
+      keepId = false,
+      clearServerTurn = true
+    ) => {
+      if (completed) return;
+      completed = true;
+      if (clearServerTurn) {
+        this.clearActiveServerTurn(requestId);
+      }
+      if (this._detachResumeStream === detachResumeStream) {
+        this._detachResumeStream = null;
+      }
+      try {
+        action();
+      } catch {
+        // Stream may already be closed
+      }
+      if (!keepId) {
+        activeIds?.delete(requestId);
+      }
+      chunkController.abort();
+    };
+
+    let streamController: ReadableStreamDefaultController<UIMessageChunk> | null =
+      null;
+    // Held outside start() so the close and detach paths can flush replayed
+    // content before they close the stream.
+    let replayBatch: ReplayChunkBatch | null = null;
+    const cancelActiveRequest = () => {
+      if (completed) return false;
+      finish(() => streamController?.error(abortError), true);
+      return true;
+    };
+    this.setActiveServerTurn(requestId, cancelActiveRequest);
+
+    const transport = this;
+    detachResumeStream = () => {
+      if (completed) return false;
+      finish(() => {
+        replayBatch?.flush();
+        streamController?.close();
+      });
+      return true;
+    };
+    this._detachResumeStream = detachResumeStream;
+
+    return new ReadableStream<UIMessageChunk>({
+      start(controller) {
+        streamController = controller;
+        const batch = new ReplayChunkBatch(controller);
+        replayBatch = batch;
+        const replayFilter = new ContinuationReplayFilter<
+          OutgoingMessage<UIMessage> & {
+            type: MessageType.CF_AGENT_USE_CHAT_RESPONSE;
+          }
+        >(transport.appliedChunks, requestId);
+
+        const onMessage = (event: MessageEvent) => {
+          // A stream that has ended reads nothing more: a later stream for
+          // the same request shares the record of applied chunks, and a
+          // frame this one counted would be dropped from that one.
+          if (completed) return;
+          try {
+            const data = JSON.parse(
+              event.data as string
+            ) as OutgoingMessage<UIMessage>;
+
+            if (data.type !== MessageType.CF_AGENT_USE_CHAT_RESPONSE) return;
+            if (data.id !== requestId) return;
+
+            if (data.error) {
+              transport.appliedChunks.forget(requestId);
+              finish(() => failChatStream(batch, data.body || "Stream error"));
+              return;
+            }
+
+            for (const frame of replayFilter.frames(data)) {
+              applyChatResponseFrame(batch, frame);
+            }
+
+            if (data.done) {
+              transport.appliedChunks.forget(requestId);
+              finish(
+                () => controller.close(),
+                false,
+                data.outcome !== "recovering"
+              );
+            }
+          } catch {
+            // Ignore non-JSON messages
+          }
+        };
+
+        const onClose = () => {
+          finish(() => interruptChatStream(controller, batch), false, false);
+        };
+
+        agent.addEventListener("message", onMessage, {
+          signal: chunkController.signal
+        });
+        agent.addEventListener("close", onClose, {
+          signal: chunkController.signal
+        });
+      },
+      cancel() {
+        if (transport.cancelOnClientAbort) {
+          transport.sendCancelFrame(requestId);
+          finish(() => {}, true);
+        } else {
+          finish(() => {}, false, false);
+        }
+      }
+    });
   }
 }

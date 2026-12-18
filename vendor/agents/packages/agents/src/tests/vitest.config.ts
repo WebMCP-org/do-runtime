@@ -1,31 +1,17 @@
-import { createRequire } from "node:module";
 import path from "node:path";
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import agents from "agents/vite";
 import { exposeWorkerdGC } from "../../../../scripts/vitest/expose-workerd-gc";
 import { stripNodeModulesSourceMapReferences } from "../../../../scripts/vitest/strip-node-modules-source-map-references";
 import { defineConfig } from "vitest/config";
 
 const testsDir = import.meta.dirname;
-const workspaceRequire = createRequire(
-  path.resolve(testsDir, "../../../..", "package.json")
-);
 
 // Memory tests force a full GC to prove evicted objects are released.
 exposeWorkerdGC();
 
 export default defineConfig({
   resolve: {
-    alias: [
-      {
-        find: "@cloudflare/codemode/mcp",
-        replacement: workspaceRequire.resolve("@cloudflare/codemode/mcp")
-      },
-      {
-        find: "@cloudflare/codemode",
-        replacement: workspaceRequire.resolve("@cloudflare/codemode")
-      }
-    ],
     dedupe: ["vitest"]
   },
   plugins: [
@@ -39,7 +25,10 @@ export default defineConfig({
   ],
   test: {
     name: "workers",
-    retry: 3,
+    retry: 0,
+    // A test that reaches its end without one assertion fails: it proves
+    // nothing, and reads as coverage.
+    expect: { requireAssertions: true },
     include: [path.join(testsDir, "**/*.test.ts")],
     setupFiles: [path.join(testsDir, "setup.ts")],
     testTimeout: 10000,

@@ -10,9 +10,10 @@ type ColdRpcStub = {
     messages: UIMessage[];
     onStartCount: number;
   }>;
-  _hostGetMessages(): Promise<
-    Array<{ id: string; role: string; content: string }>
-  >;
+  _cfHostBridge(
+    operation: "getMessages",
+    args: []
+  ): Promise<Array<{ id: string; role: string; content: string }>>;
 };
 
 function uniqueName(): string {
@@ -35,9 +36,7 @@ describe("native RPC initialization", () => {
     // with this instance is a native Durable Object RPC.
     await stub.addMessages([message]);
 
-    const stored = await stub.getMessages();
-    expect(stored).toMatchObject([message]);
-    expect(stored[0].metadata).toMatchObject({ createdAt: expect.any(String) });
+    expect(await stub.getMessages()).toEqual([message]);
     expect(await stub.getSessionMessagesForColdRpcTest()).toMatchObject({
       onStartCount: 1
     });
@@ -73,7 +72,7 @@ describe("native RPC initialization", () => {
     const hostStub = namespace.get(
       namespace.idFromString(durableStub.id.toString())
     ) as unknown as ColdRpcStub;
-    expect(await hostStub._hostGetMessages()).toEqual([
+    expect(await hostStub._cfHostBridge("getMessages", [])).toEqual([
       {
         id: message.id,
         role: message.role,
@@ -93,13 +92,12 @@ describe("native RPC initialization", () => {
     };
 
     await stub.addMessages([message]);
-    const stored = await stub.getMessages();
     await evictDurableObject(durableStub);
 
     // Reuse the existing native stub directly: no getAgentByName() handshake
     // may initialize the reconstructed instance before this RPC.
     expect(await stub.getSessionMessagesForColdRpcTest()).toEqual({
-      messages: stored,
+      messages: [message],
       onStartCount: 1
     });
   });

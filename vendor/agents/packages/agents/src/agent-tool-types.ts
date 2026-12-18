@@ -64,7 +64,12 @@ export type AgentToolFailure = {
   retryable: boolean;
   /** Present only when `status` is `interrupted` — machine-readable cause. */
   reason?: AgentToolInterruptedReason;
-  /** Child execution settlement; see {@link RunAgentToolResult.childStillRunning}. */
+  /**
+   * Present only when `status` is `interrupted`. `true` when the child facet was
+   * still non-terminal (running / advancing) at the moment the parent stopped
+   * waiting; `false` once the parent has torn the child down so it is no longer
+   * doing work. Lets a caller decide between re-dispatching vs. reconnecting.
+   */
   childStillRunning?: boolean;
 };
 
@@ -168,8 +173,8 @@ export type AgentToolMilestone = {
 /**
  * Latest progress snapshot persisted on the child run row and surfaced through
  * `inspectAgentToolRun` + `AgentToolRunState`. Only the safe-to-inspect fields
- * are retained by default. `at` is the original signal time; legacy rows that
- * did not retain it fall back to their last recorded activity time.
+ * are retained by default; `at` is the emit timestamp (drives the resetting
+ * no-progress budget).
  */
 export type AgentToolProgressSnapshot = {
   fraction?: number;
@@ -209,7 +214,10 @@ export type AgentToolLifecycleResult = {
   error?: string;
   /** Present only when `status` is `interrupted` — machine-readable cause. */
   reason?: AgentToolInterruptedReason;
-  /** Child execution settlement; see {@link RunAgentToolResult.childStillRunning}. */
+  /**
+   * Present only when `status` is `interrupted`. Whether the child facet was
+   * still non-terminal when the parent stopped waiting (before any teardown).
+   */
   childStillRunning?: boolean;
 };
 
@@ -340,23 +348,13 @@ export type RunAgentToolResult<Output = unknown> = {
    */
   reason?: AgentToolInterruptedReason;
   /**
-   * For `interrupted` or `aborted`, `false` confirms no remaining owned child
-   * execution; `true` means execution may continue, and absent means unknown.
-   * Settlement retains the facet and history, does not undo external effects,
-   * and does not make an intentionally aborted run retryable.
+   * Present only when `status` is `interrupted`. `true` when the child facet was
+   * still non-terminal (running / advancing) at the moment the parent stopped
+   * waiting and before any teardown; `false` once the parent has torn the child
+   * down so it is no longer doing work.
    */
   childStillRunning?: boolean;
 };
-
-/** Outcome of one cancellation command, separate from the retained run status. */
-export type AgentToolCancellationResult =
-  | { runId: string; status: "fulfilled" }
-  | {
-      runId: string;
-      status: "rejected";
-      /** Diagnostic text may be empty; use `status` to identify failure. */
-      error: string;
-    };
 
 /** Retained parent-owned metadata and the accepted result for one run. */
 export type AgentToolRunSnapshot<Output = unknown> = AgentToolRunInfo &
@@ -375,12 +373,6 @@ export function agentToolRunMayExecute(
 }
 
 export type ChatCapableAgentClass<T extends Agent = Agent> = SubAgentClass<T>;
-
-/** A position in one live producer or persisted stream; epochs are opaque. */
-export type AgentToolReplayCursor = {
-  epoch: string;
-  sequence: number;
-};
 
 export type AgentToolRunInspection<Output = unknown> = {
   runId: string;
@@ -405,22 +397,11 @@ export type AgentToolRunInspection<Output = unknown> = {
    * work and milestone notifications without having observed the live stream.
    */
   milestones?: AgentToolMilestone[];
-  /**
-   * Optional atomic transcript/progress snapshot requested by a reconnecting
-   * projection. `cursor` is the exclusive next live position; chunk cursors
-   * identify included persisted stream positions. No history is re-emitted.
-   */
-  replay?: {
-    chunks: AgentToolStoredChunk[];
-    /** Absent on a legacy child that cannot provide an atomic live boundary. */
-    cursor?: AgentToolReplayCursor;
-  };
 };
 
 export type AgentToolStoredChunk = {
   sequence: number;
   body: string;
-  cursor?: AgentToolReplayCursor;
   /**
    * Set when the child broadcast this chunk but could not store it (it exceeds
    * the stored-chunk size limit). The chunk is never replayed, so it carries
@@ -434,6 +415,12 @@ export type AgentToolChildAdapter<Input = unknown, Output = unknown> = {
     input: Input,
     options: {
       runId: string;
+      /**
+       * Aborting it cancels the run, the same as `cancelAgentToolRun`. An
+       * `AbortSignal` does not cross a Durable Object RPC call, so this
+       * works for a caller in the same isolate. A parent reaching the child
+       * over RPC cancels with `cancelAgentToolRun(runId, reason)`.
+       */
       signal?: AbortSignal;
       /**
        * `"terminal"` means no client is watching this run's chunks, so the
@@ -442,15 +429,10 @@ export type AgentToolChildAdapter<Input = unknown, Output = unknown> = {
       eventDelivery?: AgentToolEventDelivery;
     }
   ): Promise<AgentToolRunInspection<Output>>;
-  /** A false acknowledgment confirms settlement; a void reply leaves it unknown. */
-  cancelAgentToolRun(
-    runId: string,
-    reason?: unknown
-  ): Promise<void | { childStillRunning: boolean }>;
+  cancelAgentToolRun(runId: string, reason?: unknown): Promise<void>;
   inspectAgentToolRun(
     runId: string,
     options?: {
-      includeChunks?: boolean;
       /**
        * `false` reports the stored row as-is instead of first reconciling
        * (and possibly sealing) a stale run. Defaults to `true`.
@@ -458,19 +440,19 @@ export type AgentToolChildAdapter<Input = unknown, Output = unknown> = {
       reconcile?: boolean;
     }
   ): Promise<AgentToolRunInspection<Output> | null>;
+  /**
+   * The run's stored chunks after `afterSequence`, in order, one page per
+   * call: at most 16 MiB of chunk bodies (always at least one chunk), so the
+   * reply fits in one RPC call. To read them all, call again with the last
+   * sequence returned until a call returns none.
+   */
   getAgentToolChunks(
     runId: string,
     options?: { afterSequence?: number }
   ): Promise<AgentToolStoredChunk[]>;
   tailAgentToolRun?(
     runId: string,
-    options?: {
-      /** Legacy offset in the stored transcript. */
-      afterSequence?: number;
-      /** Prefer the source-scoped offset when a stream may have restarted. */
-      afterCursor?: AgentToolReplayCursor;
-      signal?: AbortSignal;
-    }
+    options?: { afterSequence?: number; signal?: AbortSignal }
   ): Promise<ReadableStream<AgentToolStoredChunk>>;
 };
 
@@ -487,19 +469,8 @@ export type AgentToolEvent =
       kind: "chunk";
       runId: string;
       body: string;
-      cursor?: AgentToolReplayCursor;
       /** See {@link AgentToolStoredChunk.unstoredId}. */
       unstoredId?: string;
-    }
-  | {
-      kind: "snapshot";
-      runId: string;
-      /** Lifecycle remains owned by the parent, not the child's inspection. */
-      run: AgentToolRunSnapshot;
-      snapshot?: Pick<
-        AgentToolRunInspection,
-        "progress" | "milestones" | "replay"
-      >;
     }
   | {
       kind: "finished";
@@ -515,7 +486,7 @@ export type AgentToolEvent =
       kind: "aborted";
       runId: string;
       reason?: string;
-      /** Child execution settlement; see {@link RunAgentToolResult.childStillRunning}. */
+      /** Only false confirms that the child has exited. */
       childStillRunning?: boolean;
     }
   | {
@@ -524,7 +495,11 @@ export type AgentToolEvent =
       error: string;
       /** Machine-readable cause of the interrupt (#1630 follow-up). */
       reason?: AgentToolInterruptedReason;
-      /** Child execution settlement; see {@link RunAgentToolResult.childStillRunning}. */
+      /**
+       * Whether the child facet was still non-terminal when the parent stopped
+       * waiting (before any teardown). Lets a UI distinguish a still-running
+       * child from one the parent has torn down.
+       */
       childStillRunning?: boolean;
     };
 
@@ -533,286 +508,8 @@ export type AgentToolEventMessage = {
   parentToolCallId?: string;
   sequence: number;
   replay?: true;
-  /** Scope renumbered replay frames to one connection's replay. */
-  replayId?: string;
-  /** Parent-instance live event order, independent of per-run tail sequence. */
-  revision?: number;
   event: AgentToolEvent;
 };
-
-export type AgentToolCollectionState = {
-  status: "loading" | "ready" | "error";
-  /** Last-known rows may be stale while reconnecting or after a failed read. */
-  stale: boolean;
-  error?: string;
-};
-
-/** Collection metadata uses the existing agent-tool-event envelope. */
-export type AgentToolCollectionMessage = {
-  type: "agent-tool-event";
-  replay: true;
-  replayId: string;
-  sequence: number;
-  event:
-    | { kind: "collection"; status: "loading" }
-    | {
-        kind: "collection";
-        status: "ready";
-        /** Complete roster, including [] when no runs are retained. */
-        runIds: string[];
-      }
-    | {
-        kind: "collection";
-        status: "error";
-        /** Roster enumeration itself failed; the retained rows are stale. */
-        error: string;
-      };
-};
-
-export type AgentToolProjectionMessage =
-  | AgentToolEventMessage
-  | AgentToolCollectionMessage;
-
-type UnknownRecord = Record<string, unknown>;
-type AgentToolSnapshotPayload = NonNullable<
-  Extract<AgentToolEvent, { kind: "snapshot" }>["snapshot"]
->;
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isOptionalString(value: unknown): boolean {
-  return value === undefined || typeof value === "string";
-}
-
-function isOptionalNumber(value: unknown): boolean {
-  return value === undefined || typeof value === "number";
-}
-
-function isOptionalBoolean(value: unknown): boolean {
-  return value === undefined || typeof value === "boolean";
-}
-
-function isAgentToolRunStatus(value: unknown): value is AgentToolRunStatus {
-  return (
-    value === "starting" ||
-    value === "running" ||
-    value === "completed" ||
-    value === "error" ||
-    value === "aborted" ||
-    value === "interrupted"
-  );
-}
-
-function isAgentToolInterruptedReason(
-  value: unknown
-): value is AgentToolInterruptedReason {
-  return (
-    value === "no-progress" ||
-    value === "window-exceeded" ||
-    value === "not-tailable" ||
-    value === "inspect-timeout" ||
-    value === "inspect-failed" ||
-    value === "recovery-deadline" ||
-    value === "budget-exceeded"
-  );
-}
-
-function isAgentToolReplayCursor(
-  value: unknown
-): value is AgentToolReplayCursor {
-  return (
-    isRecord(value) &&
-    typeof value.epoch === "string" &&
-    typeof value.sequence === "number"
-  );
-}
-
-function isAgentToolStoredChunk(value: unknown): value is AgentToolStoredChunk {
-  return (
-    isRecord(value) &&
-    typeof value.sequence === "number" &&
-    typeof value.body === "string" &&
-    (value.cursor === undefined || isAgentToolReplayCursor(value.cursor))
-  );
-}
-
-function isAgentToolProgressSnapshot(
-  value: unknown
-): value is AgentToolProgressSnapshot {
-  return (
-    isRecord(value) &&
-    isOptionalNumber(value.fraction) &&
-    isOptionalString(value.message) &&
-    isOptionalString(value.phase) &&
-    isOptionalString(value.milestone) &&
-    typeof value.at === "number"
-  );
-}
-
-function isAgentToolMilestone(value: unknown): value is AgentToolMilestone {
-  return (
-    isRecord(value) &&
-    typeof value.name === "string" &&
-    typeof value.sequence === "number" &&
-    typeof value.at === "number"
-  );
-}
-
-function isAgentToolRunSnapshot(value: unknown): value is AgentToolRunSnapshot {
-  return (
-    isRecord(value) &&
-    typeof value.runId === "string" &&
-    typeof value.agentType === "string" &&
-    isOptionalString(value.parentToolCallId) &&
-    isAgentToolRunStatus(value.status) &&
-    (value.display === undefined || isRecord(value.display)) &&
-    isOptionalString(value.notifySource) &&
-    typeof value.displayOrder === "number" &&
-    typeof value.startedAt === "number" &&
-    isOptionalNumber(value.completedAt) &&
-    isOptionalString(value.summary) &&
-    isOptionalString(value.error) &&
-    (value.reason === undefined ||
-      isAgentToolInterruptedReason(value.reason)) &&
-    isOptionalBoolean(value.childStillRunning)
-  );
-}
-
-function isAgentToolSnapshotPayload(
-  value: unknown
-): value is AgentToolSnapshotPayload {
-  if (!isRecord(value)) return false;
-  if (
-    value.progress !== undefined &&
-    !isAgentToolProgressSnapshot(value.progress)
-  ) {
-    return false;
-  }
-  if (
-    value.milestones !== undefined &&
-    (!Array.isArray(value.milestones) ||
-      !value.milestones.every(isAgentToolMilestone))
-  ) {
-    return false;
-  }
-  if (value.replay === undefined) return true;
-  return (
-    isRecord(value.replay) &&
-    Array.isArray(value.replay.chunks) &&
-    value.replay.chunks.every(isAgentToolStoredChunk) &&
-    (value.replay.cursor === undefined ||
-      isAgentToolReplayCursor(value.replay.cursor))
-  );
-}
-
-function isAgentToolEvent(value: unknown): value is AgentToolEvent {
-  if (!isRecord(value) || typeof value.runId !== "string") return false;
-  switch (value.kind) {
-    case "started":
-      return (
-        typeof value.agentType === "string" &&
-        typeof value.order === "number" &&
-        (value.display === undefined || isRecord(value.display))
-      );
-    case "chunk":
-      return (
-        typeof value.body === "string" &&
-        (value.cursor === undefined || isAgentToolReplayCursor(value.cursor))
-      );
-    case "snapshot":
-      return (
-        isAgentToolRunSnapshot(value.run) &&
-        (value.snapshot === undefined ||
-          isAgentToolSnapshotPayload(value.snapshot))
-      );
-    case "finished":
-      return typeof value.summary === "string";
-    case "error":
-      return typeof value.error === "string";
-    case "aborted":
-      return (
-        isOptionalString(value.reason) &&
-        isOptionalBoolean(value.childStillRunning)
-      );
-    case "interrupted":
-      return (
-        typeof value.error === "string" &&
-        (value.reason === undefined ||
-          isAgentToolInterruptedReason(value.reason)) &&
-        isOptionalBoolean(value.childStillRunning)
-      );
-    default:
-      return false;
-  }
-}
-
-function hasAgentToolMessageEnvelope(value: UnknownRecord): boolean {
-  return (
-    value.type === "agent-tool-event" &&
-    typeof value.sequence === "number" &&
-    isOptionalString(value.parentToolCallId) &&
-    (value.replay === undefined || value.replay === true) &&
-    isOptionalString(value.replayId) &&
-    isOptionalNumber(value.revision)
-  );
-}
-
-/** Narrow a parsed projection message to its collection variant. */
-export function isAgentToolCollectionMessage(
-  value: unknown
-): value is AgentToolCollectionMessage {
-  if (
-    !isRecord(value) ||
-    !hasAgentToolMessageEnvelope(value) ||
-    value.replay !== true ||
-    typeof value.replayId !== "string" ||
-    !isRecord(value.event) ||
-    value.event.kind !== "collection"
-  ) {
-    return false;
-  }
-  switch (value.event.status) {
-    case "loading":
-      return true;
-    case "ready":
-      return (
-        Array.isArray(value.event.runIds) &&
-        value.event.runIds.every((runId) => typeof runId === "string")
-      );
-    case "error":
-      return typeof value.event.error === "string";
-    default:
-      return false;
-  }
-}
-
-function isAgentToolEventMessage(
-  value: unknown
-): value is AgentToolEventMessage {
-  return (
-    isRecord(value) &&
-    hasAgentToolMessageEnvelope(value) &&
-    isAgentToolEvent(value.event)
-  );
-}
-
-/** Parse and validate one untrusted `agent-tool-event` WebSocket frame. */
-export function parseAgentToolProjectionMessage(
-  data: string
-): AgentToolProjectionMessage | undefined {
-  let value: unknown;
-  try {
-    value = JSON.parse(data);
-  } catch {
-    return undefined;
-  }
-  if (isAgentToolCollectionMessage(value) || isAgentToolEventMessage(value)) {
-    return value;
-  }
-  return undefined;
-}
 
 export type AgentToolRunPart = { type: string };
 
@@ -825,7 +522,7 @@ export type AgentToolRunState<
   inputPreview?: unknown;
   order: number;
   display?: AgentToolDisplayMetadata;
-  status: AgentToolRunStatus;
+  status: "running" | "completed" | "error" | "aborted" | "interrupted";
   /**
    * Message parts reconstructed from the child agent's streamed chunks.
    *
@@ -838,10 +535,11 @@ export type AgentToolRunState<
   summary?: string;
   error?: string;
   /**
-   * The cause is present for `interrupted`.
+   * Present only when `status` is `interrupted` — machine-readable cause and
+   * whether the child is still running, mirrored from the wire event so a UI
+   * can render the reason without parsing `error` (#1630 follow-up).
    */
   reason?: AgentToolInterruptedReason;
-  /** Child execution settlement; see {@link RunAgentToolResult.childStillRunning}. */
   childStillRunning?: boolean;
   /**
    * Latest progress snapshot, projected from the child's transient
@@ -863,5 +561,4 @@ export type AgentToolEventState<
   runsById: Record<string, AgentToolRunState<Part>>;
   runsByToolCallId: Record<string, AgentToolRunState<Part>[]>;
   unboundRuns: AgentToolRunState<Part>[];
-  collection: AgentToolCollectionState;
 };

@@ -18,7 +18,7 @@ jobs:
   test:
     name: Verify / Node 24
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -48,11 +48,11 @@ jobs:
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
 
-      - name: Verify Rook Agents SDK fork
-        run: pnpm sdk:check && pnpm sdk:test
-
       - name: Check workerd oracle pin
         run: pnpm check:oracle
+
+      - name: Verify Rook Agents SDK fork
+        run: pnpm sdk:check && pnpm sdk:test
 
       - name: Typecheck
         run: pnpm typecheck

@@ -61,8 +61,37 @@ const NOT_ACCEPTED: CapturedError = {
 };
 
 describe("acceptWebSocket and getWebSockets", () => {
+  it("§1.8 reassigning a classic WebSocket handler keeps its listener position", async () => {
+    const actor = await host.spawn("ws-handler-position");
+    expect(await actor.call("socketHandlerPosition")).toEqual(["first", "middle:global", "last"]);
+  });
+
+  it("validates pair writes before acceptance and across a no-status handshake", async () => {
+    const actor = await host.spawn("ws-write-sequence");
+    const beforeAccept = {
+      name: "TypeError",
+      message:
+        "You must call one of accept() or state.acceptWebSocket() on this WebSocket before sending messages.",
+    };
+    expect(await actor.call("socketWriteSequence")).toEqual({
+      send: beforeAccept,
+      close: beforeAccept,
+      reason: {
+        name: "InvalidAccessError",
+        message: "If you specify a WebSocket close reason, you must also specify a code.",
+      },
+      invalid: { name: "InvalidAccessError", message: "Invalid WebSocket close code: 1005." },
+      events: [[1005, true, 3], [1005, true, 3]],
+    });
+  });
+
   it("A1-A4 refuses cross-accepts, enforces pair use, and permits the client half", async () => {
     const actor = await host.spawn("ws-accept");
+    const usedPair = {
+      name: "Error",
+      message:
+        "Cannot call `acceptWebSocket()` on this WebSocket because its pair has already been accepted or used in a Response.",
+    };
     expect(await actor.call("acceptanceSemantics")).toEqual({
       doubleHibernation: {
         name: "Error",
@@ -77,11 +106,8 @@ describe("acceptWebSocket and getWebSockets", () => {
         message: "Can't accept() WebSocket after enabling hibernation.",
       },
       clientHalfAccepted: ["client-half"],
-      usedPair: {
-        name: "Error",
-        message:
-          "Cannot call `acceptWebSocket()` on this WebSocket because its pair has already been accepted or used in a Response.",
-      },
+      bothHibernatable: usedPair,
+      usedPair,
     });
 
     expect(await actor.call("acceptAfterAwait")).toEqual(["after-await"]);
@@ -129,6 +155,26 @@ describe("acceptWebSocket and getWebSockets", () => {
       freshArray: true,
       sameObjects: true,
     });
+  });
+
+  it("counts classic sockets independently and returns both slots after close", async () => {
+    const actor = await host.spawn("ws-classic-capacity");
+    const full = {
+      name: "Error",
+      message: "only 32768 non-hibernatable websockets can be open on a single Durable Object instance",
+    };
+    expect(await actor.call("classicSocketCapacity")).toEqual({
+      full,
+      repeated: null,
+      independent: null,
+      recovered: null,
+      fullAgain: full,
+    });
+  }, 60_000);
+
+  it("a repeated accept preserves allowHalfOpen and permits a final reply", async () => {
+    const actor = await host.spawn("ws-half-open");
+    expect(await actor.call("halfOpenSocket")).toEqual([2, "last", 4002]);
   });
 
   it("I enforces the per-instance 32768 socket cap", async () => {
@@ -247,6 +293,18 @@ describe("handler dispatch and close state", () => {
     ]);
   });
 
+  it("a classic peer can reply until the read loop reaches close", async () => {
+    const actor = await host.spawn("ws-before-close");
+    expect(await actor.call("replyBeforeSocketClose")).toEqual({
+      events: [
+        ["message", 1, null],
+        ["close", 3, "TypeError"],
+      ],
+      replies: ["reply"],
+      drained: 0,
+    });
+  });
+
   it("D5/B4 reports peer close while listed, tolerates reciprocity, then evicts", async () => {
     const actor = await host.spawn("ws-peer-close");
     await actor.call("openSelfSocket", "socket", ["socket"]);
@@ -264,6 +322,8 @@ describe("handler dispatch and close state", () => {
       sendAfterPeerClose: null,
       reciprocalClose: null,
     });
+    // The sender is still reading. webSocketClose may send a final frame before replying.
+    expect(result.clients.socket).toEqual(["after-peer-close"]);
     // The close the handler sent completes after the close event was dispatched,
     // which releases the socket (`web-socket.c++:1216-1229`).
     expect(result.afterTurn).toEqual([
@@ -621,4 +681,56 @@ it("a socket rehydrated after eviction can send to its client and delivers the c
   expect(result.afterTurn).toEqual([
     { id: "connection-id", event: "close", listed: false, tags: NOT_ACCEPTED },
   ]);
+});
+
+describe("§1.8 WebSocket write batch", () => {
+  // UTF-8 bytes, view lengths and Blob sizes. Neither close nor its reason counts.
+  const amounts = [0, 6, 9, 19, 23, 23, 25, 26, 29, 29];
+  const frames = [
+    "é🪶",
+    [1, 2, 3],
+    [...new TextEncoder().encode("0123456789")],
+    "next",
+    [],
+    [2, 3],
+    [6],
+    "end",
+  ];
+  const close = { code: 4001, reason: "done", wasClean: true };
+
+  for (const mode of ["classic", "classic-default", "hibernatable-send"]) {
+    it(`${mode} keeps unread bytes counted and uses the peer’s binaryType`, async () => {
+      const actor = await host.spawn(`ws-batch-${mode}`);
+      const key = mode === "classic-default" ? "blob" : "buffer";
+      expect(await actor.call("socketWriteBatch", mode)).toEqual({
+        amounts,
+        afterClose: "TypeError",
+        waiting: 29,
+        drained: 0,
+        delivered: [
+          ...frames.map((frame) => (typeof frame === "string" ? frame : { [key]: frame })),
+          close,
+        ],
+      });
+    });
+  }
+
+  it("delivers every Blob to webSocketMessage in order before webSocketClose", async () => {
+    const actor = await host.spawn("ws-batch-hibernatable-receive");
+    expect.soft(await actor.call("socketWriteBatch", "hibernatable-receive")).toEqual({
+      amounts,
+      afterClose: "TypeError",
+    });
+    const result = await eventually(
+      () => journal(actor),
+      (value) => value.events.some((event) => event.close),
+    );
+    expect(result.events.map((event) => event.message ?? event.close)).toEqual([
+      ...frames.map((value) => ({
+        kind: typeof value === "string" ? "string" : "ArrayBuffer",
+        value,
+      })),
+      close,
+    ]);
+  });
 });

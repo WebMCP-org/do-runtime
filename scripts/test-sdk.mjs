@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 
 const workerdPath = createRequire(import.meta.url)("workerd").default;
 
-// The Workers pool pins its own older binary. Exercise the SDK against the
+// The Workers plugin can resolve its own binary. Exercise the SDK against the
 // same exact workerd oracle as runtime conformance, including in CI.
 const result = spawnSync("pnpm", ["--dir", "vendor/agents", "test"], {
   stdio: "inherit",

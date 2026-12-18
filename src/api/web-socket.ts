@@ -10,6 +10,7 @@
 import { atCheckpointEnd, type IoContext } from "../io/io-context";
 import type { CriticalSection } from "../io/io-gate";
 import { deserializeValue, serializeValue } from "./actor-state";
+import { platformWebSocket } from "./platform";
 import { observeWorkerOperation } from "./cloudflare-workers";
 
 export interface RawWebSocket {
@@ -17,6 +18,8 @@ export interface RawWebSocket {
   send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void;
   close(code?: number, reason?: string): void;
   readonly readyState?: number;
+  /** Bytes the transport still holds after send() returns, when available. */
+  readonly bufferedAmount?: number;
   binaryType?: string;
 }
 
@@ -73,7 +76,7 @@ type RuntimeWebSocketPair = {
   1: AcceptedWebSocket;
 };
 
-/** ← the `JSG_REQUIRE(!native.state.is<Accepted>(), ...)` at the head of `accept()`. */
+/** Host adoption must install a single read loop, even across different actors. */
 export const ALREADY_ACCEPTED_MESSAGE =
   "acceptWebSocket(): this socket has already been accepted by an actor. A socket's frames are " +
   "delivered by exactly one read loop, and a second accept would deliver them under two gates.";
@@ -85,6 +88,8 @@ const HIBERNATION_AFTER_ACCEPT_MESSAGE =
 const HIBERNATION_PAIR_USED_MESSAGE =
   "Cannot call `acceptWebSocket()` on this WebSocket because its pair has already been accepted or used in a Response.";
 
+// ← workerd 46d3b421. The two limits are independent.
+const MAX_CLASSIC_SOCKETS = 32_768;
 const MAX_HIBERNATABLE_SOCKETS = 32_768;
 const MAX_TAGS = 10;
 const MAX_TAG_LENGTH = 256;
@@ -111,7 +116,6 @@ type SocketEvent = (typeof SOCKET_EVENTS)[number];
 
 type PairState = {
   used: boolean;
-  hibernationAccepted: boolean;
   /** One half went out in a Response, so the other half's peer is the network. */
   coupled?: true;
   /** Both halves, so coupling one can settle what the other already wrote. */
@@ -121,6 +125,8 @@ type PairState = {
 type SocketAcceptance =
   | { mode: "classic" }
   | { mode: "hibernatable"; registry: HibernatableWebSocketRegistry; tags: readonly string[] };
+
+type ClassicSlot = WeakRef<AcceptedWebSocket>;
 
 type SocketDelivery =
   | { mode: "pending" }
@@ -191,7 +197,7 @@ function completeOwnClose(state: SocketMetadata): void {
 }
 
 /** Raw listeners follow transport ownership without retaining a released actor wrapper. */
-type SocketReceiver = { socket: AcceptedWebSocket };
+type SocketReceiver = { socket: AcceptedWebSocket; reading?: Promise<void> };
 
 const metadata = new WeakMap<object, SocketMetadata>();
 
@@ -275,7 +281,9 @@ function deserializeAttachmentMethod(this: unknown): unknown {
 }
 
 function cloneMessageData(data: unknown): string | ArrayBuffer | Blob {
-  if (typeof data === "string" || data instanceof Blob) return data;
+  if (typeof data === "string") return data;
+  // The wire carries the Blob's bytes, independent of shadowed size or read methods.
+  if (data instanceof Blob) return Blob.prototype.slice.call(data);
   if (data instanceof ArrayBuffer) return data.slice(0);
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer;
@@ -283,16 +291,31 @@ function cloneMessageData(data: unknown): string | ArrayBuffer | Blob {
   return String(data);
 }
 
+function payloadBytes(message: string | ArrayBuffer | Blob): number {
+  if (typeof message === "string") return textEncoder.encode(message).byteLength;
+  return message instanceof Blob ? message.size : message.byteLength;
+}
+
 class MemoryWebSocketEndpoint extends EventTarget implements RawWebSocket {
   peer!: MemoryWebSocketEndpoint;
   #sentClose = false;
+  bufferedAmount = 0;
 
-  send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void {
+  // AcceptedWebSocket already took an owned snapshot before queuing.
+  send(data: string | ArrayBuffer | Blob, bytes = payloadBytes(data)): void {
     if (this.#sentClose) return;
-    this.peer.dispatchEvent(new MessageEvent("message", { data: cloneMessageData(data) }));
+    this.bufferedAmount += bytes;
+    this.peer.dispatchEvent(new MessageEvent("message", { data }));
   }
 
-  close(code = 1000, reason = ""): void {
+  // A pair drains as the peer reads, even if accept() came after send().
+  consumed(event: MessageEvent<string | ArrayBuffer>): void {
+    this.peer.bufferedAmount -= payloadBytes(event.data);
+  }
+
+  // A close frame without a body is reported as 1005. Applications cannot send
+  // that reserved code explicitly (LegacyWebSocketAdapter::close).
+  close(code = 1005, reason = ""): void {
     if (this.#sentClose) return;
     this.#sentClose = true;
     this.peer.dispatchEvent(new CloseEvent("close", { code, reason, wasClean: true }));
@@ -335,7 +358,7 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   declare readonly OPEN: 1;
   declare readonly CLOSING: 2;
   declare readonly CLOSED: 3;
-  readonly bufferedAmount = 0;
+  #queuedBytes = 0;
   readonly extensions = "";
   readonly protocol = "";
   readonly url = "";
@@ -350,13 +373,59 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   #pending: { type: SocketEvent; event: Event }[] = [];
   #readyState: WebSocket["readyState"] = AcceptedWebSocket.OPEN;
   #ownClose = false;
+  #allowHalfOpen = false;
+  #classicSlot: ClassicSlot | undefined;
   #peerClose = false;
   #binaryType: "blob" | "arraybuffer" = "blob";
 
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onclose: ((event: CloseEvent) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
+  declare onopen: WebSocket["onopen"];
+  declare onmessage: WebSocket["onmessage"];
+  declare onclose: WebSocket["onclose"];
+  declare onerror: WebSocket["onerror"];
+  #handlers?: Partial<Record<SocketEvent, object>>;
+
+  // ← workerd 7e5a277b, EventTarget::setEventHandlerAttribute. The listener
+  // owns a position, independent of the current function's identity. Replacing
+  // the function keeps that position. Clearing the attribute gives it up.
+  static {
+    for (const type of SOCKET_EVENTS) {
+      Object.defineProperty(this.prototype, `on${type}`, {
+        configurable: true,
+        enumerable: true,
+        get(this: AcceptedWebSocket) {
+          return this.#handlers?.[type] ?? null;
+        },
+        set(this: AcceptedWebSocket, value: unknown) {
+          if (typeof value === "function" || (typeof value === "object" && value !== null)) {
+            this.#handlers ??= {};
+            if (this.#handlers[type] === undefined) {
+              this.removeEventListener(type, this.#invokeHandler);
+              this.addEventListener(type, this.#invokeHandler);
+            }
+            this.#handlers[type] = value;
+          } else if (this.#handlers?.[type] !== undefined) {
+            delete this.#handlers[type];
+            this.removeEventListener(type, this.#invokeHandler);
+          }
+        },
+      });
+    }
+  }
+
+  #invokeHandler(event: Event): void {
+    try {
+      const type = event.type as SocketEvent;
+      const handler = this.#handlers?.[type] ?? this[`on${type}`];
+      if (typeof handler !== "function") return;
+      // JSG passes the global object as the receiver (socketHandlerPosition).
+      if (Reflect.apply(handler, globalThis, [event]) === true) event.preventDefault();
+    } catch (error) {
+      // EventTarget reports throws to the host. Keep actor failures on the
+      // same waitUntil channel as the rest of the gated delivery.
+      if (this.#ctx === undefined) throw error;
+      this.#ctx.addWaitUntil(Promise.reject(error));
+    }
+  }
 
   constructor(
     ctx: IoContext | undefined,
@@ -370,12 +439,16 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     this.#pairState = pairState;
     this.#receiver = receiver ?? { socket: this };
     this.#receiver.socket = this;
-    if (pairState === undefined) this.#enableClassic();
+    // ← EventTarget::dispatchEventImpl. An own property that bypasses the
+    // setter runs before ordinary listeners. The first assignment through
+    // the setter moves this listener to its registration position.
+    for (const type of SOCKET_EVENTS) super.addEventListener(type, this.#invokeHandler);
+    if (pairState === undefined && ctx !== undefined) this.#enableClassic();
     if (receiver === undefined) {
       const target = this.#receiver;
       for (const type of SOCKET_EVENTS) {
         socket.addEventListener(type, (event: Event) => {
-          target.socket.#receive(type, event);
+          target.socket.#read(type, event);
         });
       }
     }
@@ -385,35 +458,58 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     return this.#readyState;
   }
 
+  get bufferedAmount(): number {
+    if (this.#released) return 0;
+    return this.#queuedBytes + (this.#socket.bufferedAmount ?? 0);
+  }
+
   get binaryType(): "blob" | "arraybuffer" {
     return this.#binaryType;
   }
 
   set binaryType(value: "blob" | "arraybuffer") {
-    this.#binaryType = value;
+    if (value === "blob" || value === "arraybuffer") this.#binaryType = value;
   }
 
-  accept(): void {
+  accept(options?: WebSocketAcceptOptions): void {
     if (this.#released) {
       throw new TypeError("Can't accept() WebSocket that was already used in a response.");
     }
     if (this.#delivery.mode === "hibernatable") {
       throw new TypeError(HIBERNATION_AFTER_ACCEPT_MESSAGE);
     }
-    if (this.#delivery.mode === "classic") throw new Error(ALREADY_ACCEPTED_MESSAGE);
-    if (this.#pairState !== undefined) this.#pairState.used = true;
-    this.#enableClassic();
+    // ← LegacyWebSocketAdapter::accept. Repeated calls keep the original options.
+    if (this.#delivery.mode === "classic") return;
+    this.#enableClassic(options?.allowHalfOpen ?? false);
+    this.#markPairUsed();
+  }
+
+  #requireAccepted(): void {
+    if (this.#delivery.mode === "pending" && this.#ctx !== undefined) {
+      throw new TypeError(
+        "You must call one of accept() or state.acceptWebSocket() on this WebSocket before sending messages.",
+      );
+    }
   }
 
   send(data: string | ArrayBufferLike | ArrayBufferView | Blob): void {
     if (this.#released) return;
-    if (this.#delivery.mode === "hibernatable" && this.#ownClose) {
+    if (this.#ownClose && !this.#ctx?.isAborted()) {
       throw new TypeError("Can't call WebSocket send() after close().");
     }
-    if (this.#peerClose || this.#readyState === AcceptedWebSocket.CLOSED) return;
-    this.#markPairUsed();
+    this.#requireAccepted();
     const message = cloneMessageData(data);
-    this.#enqueue(() => this.#socket.send(message));
+    const bytes = payloadBytes(message);
+    this.#queuedBytes += bytes;
+    // A hibernation handler can write back on a pair until it replies with close.
+    if (this.#readyState === AcceptedWebSocket.CLOSED) return;
+    if (this.#peerClose && this.#pairState === undefined) return;
+    this.#markPairUsed();
+    this.#enqueue(() => {
+      if (this.#socket instanceof MemoryWebSocketEndpoint) this.#socket.send(message, bytes);
+      else this.#socket.send(message);
+      this.#queuedBytes -= bytes;
+    });
   }
 
   /** Internal hibernation replies share the pump without waiting on unrelated storage. */
@@ -422,17 +518,20 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     this.#enqueue(() => this.#socket.send(message), Promise.resolve());
   }
 
-  close(code?: number, reason = ""): void {
+  close(code?: number, reason?: string): void {
     if (this.#released) return;
-    if (this.#readyState === AcceptedWebSocket.CLOSED || this.#ownClose) return;
+    // workerd validates even a repeated close before consulting readyState.
     if (this.#delivery.mode === "hibernatable" || this.#pairState !== undefined) {
       validateClose(code, reason);
     }
+    if (this.#readyState === AcceptedWebSocket.CLOSED || this.#ownClose) return;
+    this.#requireAccepted();
     this.#markPairUsed();
     this.#ownClose = true;
     this.#readyState = this.#peerClose ? AcceptedWebSocket.CLOSED : AcceptedWebSocket.CLOSING;
     this.#enqueue(() => {
       this.#socket.close(code, reason);
+      if (this.#peerClose) this.#releaseClassic();
       if (this.#delivery.mode === "hibernatable") {
         ownCloseWritten(
           socketMetadata(this),
@@ -472,16 +571,11 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     if (this.#delivery.mode !== "pending") {
       throw new Error(HIBERNATION_ALREADY_ACCEPTED_MESSAGE);
     }
-    if (
-      this.#ctx === undefined ||
-      (this.#pairState?.used === true && !this.#pairState.hibernationAccepted)
-    ) {
+    // ← DurableObjectState::acceptWebSocket requires the peer to be awaiting coupling.
+    if (this.#ctx === undefined || this.#pairState?.used) {
       throw new Error(HIBERNATION_PAIR_USED_MESSAGE);
     }
-    if (this.#pairState !== undefined) {
-      this.#pairState.used = true;
-      this.#pairState.hibernationAccepted = true;
-    }
+    this.#markPairUsed();
     this.#activateHibernation(registry, this.#ctx);
   }
 
@@ -490,6 +584,7 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
   }
 
   #activateHibernation(registry: HibernatableWebSocketRegistry, ctx: IoContext): void {
+    this.#releaseClassic();
     this.#ctx = ctx;
     this.#delivery = { mode: "hibernatable", registry };
     this.#pending = [];
@@ -513,7 +608,8 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     host.#readyState = this.#readyState;
     host.#ownClose = this.#ownClose;
     host.#peerClose = this.#peerClose;
-    host.#binaryType = this.#binaryType;
+    // This half now carries wire frames to the host, including MessagePorts.
+    host.#binaryType = "arraybuffer";
     this.#markPairUsed();
     if (this.#pairState !== undefined) {
       this.#pairState.coupled = true;
@@ -537,24 +633,67 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     if (this.#pairState !== undefined) this.#pairState.used = true;
   }
 
-  #enableClassic(): void {
+  // One abort hook per actor. Neither the hook nor the quota should keep
+  // an otherwise unreachable pair alive. A completed handshake returns
+  // the slot immediately, even when the application keeps its wrapper.
+  static readonly #classic = new WeakMap<IoContext, {
+    live: Set<ClassicSlot>;
+    collected: FinalizationRegistry<ClassicSlot>;
+  }>();
+
+  static #claimClassic(ctx: IoContext, socket: AcceptedWebSocket): ClassicSlot {
+    if (ctx.isAborted()) throw ctx.getAbortReason();
+    let slots = this.#classic.get(ctx);
+    if (slots === undefined) {
+      const live = new Set<ClassicSlot>();
+      slots = { live, collected: new FinalizationRegistry((slot) => live.delete(slot)) };
+      this.#classic.set(ctx, slots);
+      void ctx.onAbort().catch(() => {
+        for (const slot of live) {
+          const current = slot.deref();
+          if (!current) continue;
+          try {
+            current.#dropWith(ctx);
+          } catch (error) {
+            // A host transport can throw from close(). Drop the other sockets too.
+            ctx.addWaitUntil(Promise.reject(error));
+          }
+        }
+        live.clear();
+      });
+    }
+    if (slots.live.size >= MAX_CLASSIC_SOCKETS) {
+      throw new Error(
+        `only ${MAX_CLASSIC_SOCKETS} non-hibernatable websockets can be open on a single Durable Object instance`,
+      );
+    }
+    const slot = new WeakRef(socket);
+    slots.live.add(slot);
+    slots.collected.register(socket, slot, slot);
+    return slot;
+  }
+
+  #releaseClassic(): void {
+    if (!this.#classicSlot || !this.#ctx) return;
+    const slots = AcceptedWebSocket.#classic.get(this.#ctx)!;
+    slots.live.delete(this.#classicSlot);
+    slots.collected.unregister(this.#classicSlot);
+    this.#classicSlot = undefined;
+  }
+
+  #enableClassic(allowHalfOpen = false): void {
     const ctx = this.#ctx;
+    if (ctx) this.#classicSlot = AcceptedWebSocket.#claimClassic(ctx, this);
+    this.#allowHalfOpen = allowHalfOpen;
     const delivery: SocketDelivery = {
       mode: "classic",
       criticalSection: ctx?.getCriticalSection(),
     };
     this.#delivery = delivery;
     socketMetadata(this).accepted = { mode: "classic" };
-    ctx?.onAbort().catch(() => {
-      this.#dropWith(ctx, delivery);
-    });
     const pending = this.#pending;
     this.#pending = [];
     for (const item of pending) {
-      // ← the `accept()` read loop answers a close it finds queued, as it would
-      // one that arrives later; raw workerd fires `webSocketClose` on the other
-      // half after a late `accept()` with no echo from the handler.
-      if (item.type === "close") this.#answerPeerClose(item.event as CloseEvent);
       this.#deliverClassic(item.type, item.event, delivery.criticalSection);
     }
   }
@@ -565,11 +704,17 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
    * A dropped connection leaves nobody to answer.
    */
   #answerPeerClose(event: CloseEvent): void {
-    if (this.#pairState === undefined || this.#ownClose) return;
-    if (!event.wasClean || event.code === 1005 || event.code === 1006 || event.code === 1015) {
+    if (
+      this.#pairState === undefined ||
+      !event.wasClean ||
+      event.code === 1006 ||
+      event.code === 1015
+    ) {
       this.#readyState = AcceptedWebSocket.CLOSED;
-    } else {
-      this.close(event.code, event.reason);
+      this.#releaseClassic();
+    } else if (!this.#allowHalfOpen) {
+      if (event.code === 1005) this.close();
+      else this.close(event.code, event.reason);
     }
   }
 
@@ -580,8 +725,9 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
    * A socket that moved on (to a host, to hibernation, to another context) is
    * no longer this context's to drop.
    */
-  #dropWith(ctx: IoContext, delivery: SocketDelivery): void {
-    if (this.#released || this.#ctx !== ctx || this.#delivery !== delivery) return;
+  #dropWith(ctx: IoContext): void {
+    if (this.#ctx !== ctx || this.#delivery.mode !== "classic") return;
+    this.#releaseClassic();
     if (this.#readyState === AcceptedWebSocket.CLOSED) return;
     this.#readyState = AcceptedWebSocket.CLOSED;
     this.#ownClose = true;
@@ -590,31 +736,65 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     else socket.close();
   }
 
-  #receive(type: SocketEvent, event: Event): void {
-    if (type === "close") {
-      this.#receiveClose(event as CloseEvent);
+  // Blob reads in the JS host can take several turns. Keep later frames
+  // (including close) behind the read, following the receiver if it moves
+  // into a Response in the meantime. Other traffic stays synchronous.
+  #read(type: SocketEvent, event: Event): void {
+    const target = this.#receiver;
+    const data: unknown = type === "message" ? (event as MessageEvent).data : undefined;
+    // Host transports may reuse a view as soon as their listener returns.
+    // Pair frames already own a snapshot taken at send().
+    if (
+      !(this.#socket instanceof MemoryWebSocketEndpoint) &&
+      (ArrayBuffer.isView(data) || data instanceof ArrayBuffer)
+    ) {
+      event = messageEvent(event as MessageEvent, cloneMessageData(data));
+    }
+    if (target.reading === undefined && !(data instanceof Blob)) {
+      this.#receive(type, event);
       return;
     }
+    const read = async () => {
+      if (data instanceof Blob) {
+        const bytes = await Blob.prototype.arrayBuffer.call(data);
+        event = messageEvent(event as MessageEvent, bytes);
+      }
+      target.socket.#receive(type, event);
+    };
+    const reading = (target.reading ?? Promise.resolve())
+      .then(read)
+      .catch(() => target.socket.#receive("error", new Event("error")));
+    target.reading = reading;
+    const complete = reading.then(() => {
+      if (target.reading === reading) delete target.reading;
+    });
+    this.#ctx?.addWaitUntil(complete);
+  }
+
+  #receive(type: SocketEvent, event: Event): void {
     const delivery = this.#delivery;
     if (delivery.mode === "pending") this.#pending.push({ type, event });
     else if (delivery.mode === "classic") {
       this.#deliverClassic(type, event, delivery.criticalSection);
-    } else delivery.registry.receive(this, type, event);
+    } else {
+      this.#beginDelivery(type, event);
+      delivery.registry.receive(this, type, event);
+    }
   }
 
-  #receiveClose(event: CloseEvent): void {
+  #beginDelivery(type: SocketEvent, event: Event): void {
+    if (type === "message" && this.#socket instanceof MemoryWebSocketEndpoint) {
+      this.#socket.consumed(event as MessageEvent);
+    }
+    if (type !== "close") return;
     if (this.#ownClose) {
       this.#readyState = AcceptedWebSocket.CLOSED;
+      this.#releaseClassic();
     } else {
       this.#peerClose = true;
       this.#readyState = AcceptedWebSocket.CLOSING;
-      if (this.#delivery.mode === "classic") this.#answerPeerClose(event);
+      if (this.#delivery.mode === "classic") this.#answerPeerClose(event as CloseEvent);
     }
-    const delivery = this.#delivery;
-    if (delivery.mode === "pending") this.#pending.push({ type: "close", event });
-    else if (delivery.mode === "classic") {
-      this.#deliverClassic("close", event, delivery.criticalSection);
-    } else delivery.registry.receive(this, "close", event);
   }
 
   #deliverClassic(
@@ -623,10 +803,10 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
     criticalSection: CriticalSection | undefined,
   ): void {
     const deliver = (): void => {
-      const delivered = cloneEventFor(type, event);
-      this.dispatchEvent(delivered);
-      const handler = this[`on${type}`] as ((event: Event) => void) | null;
-      handler?.(delivered);
+      // The read loop advances under the input gate. Earlier message handlers
+      // can still send replies even if the raw close frame is already queued.
+      this.#beginDelivery(type, event);
+      this.dispatchEvent(cloneEventFor(type, event, this.#binaryType));
     };
     const ctx = this.#ctx;
     if (ctx === undefined) queueMicrotask(deliver);
@@ -834,16 +1014,11 @@ export class HibernatableWebSocketRegistry {
         }
         return;
       }
-      const message = cloneMessageData(data);
-      if (message instanceof Blob) {
-        this.#ctx.addWaitUntil(
-          message.arrayBuffer().then((buffer) => {
-            this.#schedule(entry, "message", () => this.#dispatch.message(socket, buffer));
-          }),
-        );
-        return;
+      // The wrapper decodes Blob and view inputs before admitting the event.
+      if (typeof data !== "string" && !(data instanceof ArrayBuffer)) {
+        throw new TypeError("Expected a decoded WebSocket frame");
       }
-      this.#schedule(entry, "message", () => this.#dispatch.message(socket, message));
+      this.#schedule(entry, "message", () => this.#dispatch.message(socket, data));
       return;
     }
     if (type === "close") {
@@ -927,7 +1102,8 @@ export class HibernatableWebSocketRegistry {
    */
   #wrap(raw: RawWebSocket): AcceptedWebSocket {
     const state = socketMetadata(raw);
-    state.wrapper ??= new AcceptedWebSocket(this.#ctx, raw);
+    // Start pending. A hibernation transport never occupies a classic slot.
+    state.wrapper ??= new AcceptedWebSocket(undefined, raw);
     metadata.set(state.wrapper, state);
     state.wrapper.rehydrateHibernation(this, this.#ctx);
     return state.wrapper;
@@ -959,7 +1135,7 @@ export class HibernatableWebSocketRegistry {
   }
 
   #createPair(): RuntimeWebSocketPair {
-    const pairState: PairState = { used: false, hibernationAccepted: false };
+    const pairState: PairState = { used: false };
     const left = new MemoryWebSocketEndpoint();
     const right = new MemoryWebSocketEndpoint();
     left.peer = right;
@@ -980,8 +1156,8 @@ export function acceptWebSocket(ctx: IoContext, socket: RawWebSocket): AcceptedW
     socket.accept();
     return socket;
   }
-  state.accepted = { mode: "classic" };
   const accepted = new AcceptedWebSocket(ctx, socket);
+  state.accepted = { mode: "classic" };
   return accepted;
 }
 
@@ -989,11 +1165,24 @@ export function markWebSocketUsed(socket: RawWebSocket): void {
   if (socket instanceof AcceptedWebSocket) socket.markUsedInResponse();
 }
 
+// Agents wraps each connection's close method and calls the Workers prototype
+// to reach the original. A native close rejects pair halves as illegal receivers.
+// Give actor scopes their own prototype and leave the host transport untouched.
+export class ActorWebSocket extends platformWebSocket {
+  override close(code?: number, reason?: string): void {
+    if (this instanceof AcceptedWebSocket) {
+      AcceptedWebSocket.prototype.close.call(this, code, reason);
+    } else {
+      super.close(code, reason);
+    }
+  }
+}
+
 export function installWebSocketGlobals(
   target: object,
   pairConstructor: WebSocketPairConstructor,
 ): void {
-  const constructor = globalThis.WebSocket;
+  const constructor = ActorWebSocket;
   for (const [name, value] of Object.entries(WEB_SOCKET_READY_STATES)) {
     defineValue(constructor, name, value);
     defineValue(constructor.prototype, name, value);
@@ -1041,7 +1230,7 @@ function validateAutoResponseSize(side: "Request" | "Response", value: string): 
   }
 }
 
-function validateClose(code: number | undefined, reason: string): void {
+function validateClose(code: number | undefined, reason?: string): void {
   // Match the pinned workerd oracle without the opt-in pedantic_wpt flag.
   // Server policy/restart codes are valid; only reserved wire codes are excluded.
   // isCleanWireClose() in browser/message-port-websocket.ts mirrors these rules.
@@ -1057,6 +1246,12 @@ function validateClose(code: number | undefined, reason: string): void {
       "SyntaxError",
     );
   }
+  if (code === undefined && reason !== undefined) {
+    throw new DOMException(
+      "If you specify a WebSocket close reason, you must also specify a code.",
+      "InvalidAccessError",
+    );
+  }
 }
 
 function isValidClose(code: number, reason: string): boolean {
@@ -1068,14 +1263,20 @@ function isValidClose(code: number, reason: string): boolean {
   }
 }
 
-function cloneEventFor(type: SocketEvent, event: Event): Event {
+function messageEvent(source: MessageEvent, data: unknown): MessageEvent {
+  return new MessageEvent("message", {
+    data,
+    origin: source.origin,
+    lastEventId: source.lastEventId,
+  });
+}
+
+function cloneEventFor(type: SocketEvent, event: Event, binaryType: BinaryType): Event {
   if (type === "message") {
     const source = event as MessageEvent;
-    return new MessageEvent("message", {
-      data: source.data,
-      origin: source.origin,
-      lastEventId: source.lastEventId,
-    });
+    const data: unknown = source.data;
+    const binary = binaryType === "blob" && data instanceof ArrayBuffer;
+    return messageEvent(source, binary ? new Blob([data]) : data);
   }
   if (type === "close") {
     const source = event as CloseEvent;

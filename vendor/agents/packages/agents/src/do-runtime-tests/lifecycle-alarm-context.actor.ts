@@ -86,6 +86,13 @@ export class AlarmContextObject extends DurableObject {
     await this.lifecycle.start();
   }
 
+  async failStartupAndFallback(): Promise<void> {
+    this.probe.failStart = true;
+    this.ctx.storage.setAlarm = () =>
+      Promise.reject(new Error("fallback write rejected"));
+    await this.lifecycle.start();
+  }
+
   /**
    * Push two jobs from the invocation's synchronous body with no await
    * between them, then await both.

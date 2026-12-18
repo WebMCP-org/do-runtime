@@ -459,7 +459,12 @@ async function place(): Promise<Live> {
     brokeWhileStarting = true;
     brokenReason = String(reason);
     console.error("[do-runtime example] the actor container broke:", reason);
-    if (live?.container === container) live = undefined;
+    if (live?.container === container) {
+      // The replacement root owns a new facet tree, just as on eviction.
+      live = undefined;
+      restoringFacets = facets.snapshot();
+      facets.closeAll();
+    }
     storage.close();
   });
 
@@ -561,6 +566,7 @@ class HostTarget extends RpcTarget implements HostRpc {
       to: "counter@example.com",
       headers: new Headers({ Subject: subject }),
       rawSize: bytes.byteLength,
+      canBeForwarded: false,
       raw: new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(bytes);

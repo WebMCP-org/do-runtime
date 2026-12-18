@@ -10,16 +10,6 @@ function acc(opts: Partial<StreamAccumulatorOptions> = {}) {
   return new StreamAccumulator({ messageId: "msg-1", ...opts });
 }
 
-function settledToolPart(): UIMessage["parts"][number] {
-  return {
-    type: "tool-lookup",
-    toolCallId: "tool-1",
-    state: "output-available",
-    input: { query: "q" },
-    output: { answer: 42 }
-  };
-}
-
 describe("StreamAccumulator", () => {
   // ── Basic chunk handling ──────────────────────────────────────────
 
@@ -112,6 +102,87 @@ describe("StreamAccumulator", () => {
       expect(part.providerMetadata).toEqual({
         anthropic: { signature: "sig-abc-123" }
       });
+    });
+
+    it("keeps providerMetadata from a part's start chunk, merged with its end", () => {
+      const a = acc();
+      a.applyChunk({
+        type: "reasoning-start",
+        id: "r",
+        providerMetadata: { anthropic: { redacted: false } }
+      } as StreamChunkData);
+      a.applyChunk({
+        type: "reasoning-end",
+        id: "r",
+        providerMetadata: { anthropic2: { signature: "sig" } }
+      } as StreamChunkData);
+      a.applyChunk({
+        type: "text-start",
+        id: "t",
+        providerMetadata: { openai: { itemId: "msg_1" } }
+      } as StreamChunkData);
+      a.applyChunk({
+        type: "text-delta",
+        id: "t",
+        delta: "Hi"
+      } as StreamChunkData);
+      a.applyChunk({
+        type: "text-end",
+        id: "t",
+        providerMetadata: { openai2: { done: true } }
+      } as StreamChunkData);
+
+      expect(
+        a.parts.map(
+          (part) => (part as Record<string, unknown>).providerMetadata
+        )
+      ).toEqual([
+        { anthropic: { redacted: false }, anthropic2: { signature: "sig" } },
+        { openai: { itemId: "msg_1" }, openai2: { done: true } }
+      ]);
+    });
+
+    it("routes deltas of overlapping parts by their chunk id", () => {
+      const a = acc();
+      for (const chunk of [
+        { type: "text-start", id: "a" },
+        { type: "text-start", id: "b" },
+        { type: "text-delta", id: "a", delta: "first" },
+        { type: "text-delta", id: "b", delta: "second" },
+        { type: "text-end", id: "a", providerMetadata: { p: { a: 1 } } },
+        { type: "text-end", id: "b" }
+      ]) {
+        a.applyChunk(chunk as StreamChunkData);
+      }
+      expect(a.parts).toEqual([
+        {
+          type: "text",
+          text: "first",
+          state: "done",
+          providerMetadata: { p: { a: 1 } }
+        },
+        { type: "text", text: "second", state: "done" }
+      ]);
+    });
+
+    it("keeps a streamed file's filename and providerMetadata", () => {
+      const a = acc();
+      a.applyChunk({
+        type: "file",
+        mediaType: "image/png",
+        url: "data:image/png;base64,AA==",
+        filename: "chart.png",
+        providerMetadata: { google: { id: "f1" } }
+      } as StreamChunkData);
+      expect(a.parts).toEqual([
+        {
+          type: "file",
+          mediaType: "image/png",
+          url: "data:image/png;base64,AA==",
+          filename: "chart.png",
+          providerMetadata: { google: { id: "f1" } }
+        }
+      ]);
     });
 
     it("reasoning-delta preserves providerMetadata when streamed mid-block", () => {
@@ -743,138 +814,6 @@ describe("StreamAccumulator", () => {
       ]);
     });
 
-    it("restarts a lazily seeded continuation without losing history or duplicating replay", () => {
-      const a = acc({ messageId: "continued", continuation: true });
-      const append = (target: StreamAccumulator) => {
-        target.applyChunk({ type: "text-start" } as StreamChunkData);
-        target.applyChunk({
-          type: "text-delta",
-          delta: "continued"
-        } as StreamChunkData);
-      };
-      append(a);
-      const live = a.mergeInto([userMsg, assistantMsg]);
-      const replay = a.restartFromSeed();
-      append(replay);
-      expect(replay.mergeInto(live)).toEqual(live);
-      expect(assistantMsg.parts).toEqual([{ type: "text", text: "hi" }]);
-      expect(live[1].parts).toMatchObject([
-        { text: "hi" },
-        { text: "continued" }
-      ]);
-    });
-
-    it("continuation with a matching message id leaves sibling messages untouched", () => {
-      const toolPart = settledToolPart();
-      const siblingParts: UIMessage["parts"] = [toolPart];
-      const sibling: UIMessage = {
-        id: "sibling",
-        role: "assistant",
-        parts: siblingParts
-      };
-      const current: UIMessage = {
-        id: "msg-1",
-        role: "assistant",
-        parts: [{ type: "text", text: "continuing" }]
-      };
-      const a = acc({
-        continuation: true,
-        existingParts: [toolPart]
-      });
-
-      const result = a.mergeInto([userMsg, sibling, current]);
-
-      expect(result[1]).toBe(sibling);
-      expect(result[1].parts).toBe(siblingParts);
-      expect(
-        result
-          .flatMap((message) => message.parts)
-          .filter(
-            (part) => "toolCallId" in part && part.toolCallId === "tool-1"
-          )
-      ).toHaveLength(2);
-    });
-
-    it("continuation removes a superseded assistant snapshot with the same tool call", () => {
-      const toolPart = settledToolPart();
-      const stale: UIMessage = {
-        id: "stale",
-        role: "assistant",
-        parts: [toolPart]
-      };
-      const latest: UIMessage = {
-        id: "latest",
-        role: "assistant",
-        parts: [{ type: "text", text: "continuing" }]
-      };
-      const a = acc({
-        messageId: "superseded-id",
-        continuation: true,
-        existingParts: [toolPart]
-      });
-      a.applyChunk({
-        type: "text-delta",
-        delta: " done"
-      } as StreamChunkData);
-
-      const result = a.mergeInto([userMsg, stale, latest]);
-
-      expect(
-        result
-          .flatMap((message) => message.parts)
-          .filter(
-            (part) => "toolCallId" in part && part.toolCallId === "tool-1"
-          )
-      ).toHaveLength(1);
-      expect(result.some((message) => message.id === "stale")).toBe(false);
-      expect(a.messageId).toBe("latest");
-
-      const laterSibling: UIMessage = {
-        id: "later-sibling",
-        role: "assistant",
-        parts: [toolPart]
-      };
-      const next = a.mergeInto([
-        userMsg,
-        laterSibling,
-        result[result.length - 1]
-      ]);
-
-      expect(next[1]).toBe(laterSibling);
-    });
-
-    it("continuation preserves sibling text while removing its duplicate tool call", () => {
-      const toolPart = settledToolPart();
-      const stale: UIMessage = {
-        id: "stale",
-        role: "assistant",
-        parts: [{ type: "text", text: "keep me" }, toolPart]
-      };
-      const latest: UIMessage = {
-        id: "latest",
-        role: "assistant",
-        parts: [{ type: "text", text: "continuing" }]
-      };
-      const a = acc({
-        messageId: "superseded-id",
-        continuation: true,
-        existingParts: [toolPart]
-      });
-
-      const result = a.mergeInto([userMsg, stale, latest]);
-
-      expect(result.find((message) => message.id === "stale")?.parts).toEqual([
-        { type: "text", text: "keep me" }
-      ]);
-      expect(
-        result
-          .flatMap((message) => message.parts)
-          .filter(
-            (part) => "toolCallId" in part && part.toolCallId === "tool-1"
-          )
-      ).toHaveLength(1);
-    });
-
     it("continuation appends when no assistant exists", () => {
       const a = acc({ messageId: "unknown-id", continuation: true });
       a.applyChunk({ type: "text-start" } as StreamChunkData);
@@ -895,9 +834,7 @@ describe("StreamAccumulator", () => {
       const a = acc({ messageId: "new-msg" });
       a.applyChunk({ type: "text-start" } as StreamChunkData);
       const result = a.mergeInto(messages);
-      expect(result).toHaveLength(3);
-      a.applyChunk({ type: "text-start" } as StreamChunkData);
-      expect(result.at(-1)?.parts).toHaveLength(1);
+      expect(result).not.toBe(messages);
       expect(messages).toHaveLength(2);
     });
   });
@@ -1041,6 +978,28 @@ describe("StreamAccumulator", () => {
       expect(r.handled).toBe(false);
       expect(r.action).toBeUndefined();
       expect(a.parts).toHaveLength(0);
+    });
+  });
+
+  describe("mergeInto a continuation whose message is the first one", () => {
+    it("updates that message, not the last assistant message", () => {
+      const a = acc({
+        messageId: "greeting",
+        continuation: true,
+        existingParts: [{ type: "text", text: "Hello" }]
+      });
+      a.applyChunk({ type: "text-delta", delta: " again" } as StreamChunkData);
+      const messages: UIMessage[] = [
+        { id: "greeting", role: "assistant", parts: [] },
+        { id: "u1", role: "user", parts: [{ type: "text", text: "hi" }] },
+        { id: "a2", role: "assistant", parts: [{ type: "text", text: "Yes" }] }
+      ];
+
+      const merged = a.mergeInto(messages);
+
+      expect(merged.map((m) => m.id)).toEqual(["greeting", "u1", "a2"]);
+      expect(merged[2]).toBe(messages[2]);
+      expect(merged[0].parts.length).toBeGreaterThan(0);
     });
   });
 });

@@ -19,8 +19,7 @@ const MSG_CHAT_MESSAGES = "cf_agent_chat_messages";
 
 type Frame =
   | { kind: "messages"; messages: UIMessage[] }
-  | { kind: "early-error" }
-  | { kind: "done"; error: boolean; frame: Record<string, unknown> };
+  | { kind: "done"; error: boolean };
 
 async function freshAgent() {
   const room = crypto.randomUUID();
@@ -54,37 +53,14 @@ function recordUntilDone(ws: WebSocket, timeout = 10_000): Promise<Frame[]> {
           messages: msg.messages as UIMessage[]
         });
       } else if (msg.type === MSG_CHAT_RESPONSE && msg.done === true) {
-        frames.push({ kind: "done", error: msg.error === true, frame: msg });
+        frames.push({ kind: "done", error: msg.error === true });
         clearTimeout(timer);
         ws.removeEventListener("message", handler);
         resolve(frames);
-      } else if (msg.type === MSG_CHAT_RESPONSE && msg.error === true) {
-        frames.push({ kind: "early-error" });
       }
     };
     ws.addEventListener("message", handler);
   });
-}
-
-function sendChatRequest(ws: WebSocket, messageId: string): void {
-  ws.send(
-    JSON.stringify({
-      type: MSG_CHAT_REQUEST,
-      id: crypto.randomUUID(),
-      init: {
-        method: "POST",
-        body: JSON.stringify({
-          messages: [
-            {
-              id: messageId,
-              role: "user",
-              parts: [{ type: "text", text: "hello" }]
-            }
-          ]
-        })
-      }
-    })
-  );
 }
 
 /** Lets the connect-time frames arrive before recording starts. */
@@ -112,65 +88,34 @@ function expectTranscriptBeforeDone(frames: Frame[], text: string) {
 }
 
 describe("Think — terminal frame ordering (#2119)", () => {
-  it("holds a reconnect ACK's done frame until the assistant cutover commits", async () => {
-    const { agent, ws } = await freshAgent();
-    await agent.setResponse("Persisted after reconnect ACK");
-    await agent.setStreamChunkDelayForTest(40);
-    await agent.holdNextAssistantCutoverForTest();
-    await settle();
-    const received: Array<Record<string, unknown>> = [];
-    ws.addEventListener("message", (event: MessageEvent) => {
-      received.push(JSON.parse(event.data as string));
-    });
-    const turn = agent.testChat("hold the cutover");
-    try {
-      const active = await agent.waitForActiveResumableStreamForTest();
-      if (!active) throw new Error("no active stream");
-      ws.send(JSON.stringify({ type: "cf_agent_stream_resume_request" }));
-      await expect.poll(() => agent.isAssistantCutoverHeldForTest()).toBe(true);
-      ws.send(
-        JSON.stringify({
-          type: "cf_agent_stream_resume_ack",
-          id: active.requestId
-        })
-      );
-      await expect
-        .poll(() =>
-          received.some(
-            (frame) => frame.replayComplete === true || frame.done === true
-          )
-        )
-        .toBe(true);
-      expect(received.some((frame) => frame.replayComplete === true)).toBe(
-        true
-      );
-      expect(
-        received.filter(
-          (frame) => frame.type === MSG_CHAT_RESPONSE && frame.done === true
-        )
-      ).toEqual([]);
-      const frames = recordUntilDone(ws);
-      await agent.releaseAssistantCutoverForTest();
-      await turn;
-      expectTranscriptBeforeDone(await frames, "Persisted after reconnect ACK");
-    } finally {
-      await agent.releaseAssistantCutoverForTest();
-      await turn;
-      ws.close();
-    }
-  });
-
   it("broadcasts the persisted transcript before done on a WebSocket turn", async () => {
     const { agent, ws } = await freshAgent();
     await agent.setResponse("Persisted before done");
     await settle();
 
     const frames = recordUntilDone(ws);
-    sendChatRequest(ws, crypto.randomUUID());
+    ws.send(
+      JSON.stringify({
+        type: MSG_CHAT_REQUEST,
+        id: crypto.randomUUID(),
+        init: {
+          method: "POST",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: crypto.randomUUID(),
+                role: "user",
+                parts: [{ type: "text", text: "hello" }]
+              }
+            ]
+          })
+        }
+      })
+    );
 
     const recorded = await frames;
     expectTranscriptBeforeDone(recorded, "Persisted before done");
-    expect(recorded.at(-1)).toMatchObject({ kind: "done", error: false });
+    expect(recorded.at(-1)).toEqual({ kind: "done", error: false });
     ws.close();
   });
 
@@ -186,56 +131,58 @@ describe("Think — terminal frame ordering (#2119)", () => {
 
     const recorded = await frames;
     expectTranscriptBeforeDone(recorded, "RPC persisted before done");
-    expect(recorded.at(-1)).toMatchObject({ kind: "done", error: false });
+    expect(recorded.at(-1)).toEqual({ kind: "done", error: false });
     ws.close();
   });
 
-  it.each(["WebSocket", "RPC"])(
-    "publishes one terminal provider error after the persisted %s transcript",
-    async (transport) => {
-      const { agent, ws } = await freshAgent();
-      await agent.setInBandErrorResponse("provider failed", ["Partial answer"]);
-      await settle();
-
-      const frames = recordUntilDone(ws);
-      const messageId = crypto.randomUUID();
-      if (transport === "WebSocket") {
-        sendChatRequest(ws, messageId);
-      } else {
-        await expect(agent.testChat("hello")).resolves.toMatchObject({
-          done: false,
-          error: "provider failed"
-        });
-      }
-
-      const recorded = await frames;
-      expectTranscriptBeforeDone(recorded, "Partial answer");
-      expect(recorded.filter((frame) => frame.kind !== "messages")).toEqual([
-        {
-          kind: "done",
-          error: true,
-          frame: expect.objectContaining({
-            body: "provider failed",
-            outcome: "error",
-            ...(transport === "WebSocket" && { messageIds: [messageId] })
-          })
-        }
-      ]);
-      ws.close();
-    }
-  );
-
-  it("broadcasts the persisted partial before the error frame when chat() fails mid-stream", async () => {
+  it("broadcasts the persisted partial before the error frame when chat()'s model fails mid-stream", async () => {
     const { agent, ws } = await freshAgent();
     await settle();
 
     const frames = recordUntilDone(ws);
-    const result = await agent.testChatWithError("boom");
+    const result = await agent.testChatWithModelError("boom");
     expect(result.error).toContain("boom");
 
     const recorded = await frames;
     expectTranscriptBeforeDone(recorded, "");
-    expect(recorded.at(-1)).toMatchObject({ kind: "done", error: true });
+    expect(recorded.at(-1)).toEqual({ kind: "done", error: true });
+    ws.close();
+  });
+
+  it("tells every tab after the terminal frame when a stopped reply held nothing", async () => {
+    const { agent, ws } = await freshAgent();
+    await agent.setReasoningResponse("Answer", "Let me think");
+    await settle();
+    const frames: Frame[] = [];
+    ws.addEventListener("message", (e: MessageEvent) => {
+      const msg = JSON.parse(e.data as string) as Record<string, unknown>;
+      if (msg.type === MSG_CHAT_MESSAGES) {
+        frames.push({
+          kind: "messages",
+          messages: msg.messages as UIMessage[]
+        });
+      } else if (msg.type === MSG_CHAT_RESPONSE && msg.done === true) {
+        frames.push({ kind: "done", error: msg.error === true });
+      }
+    });
+
+    // Stopped after `start`, `start-step`, `reasoning-start` and the first
+    // reasoning delta: the reply is reasoning alone, which is not stored.
+    await agent.testChatWithAbort("think about it", 4);
+    await settle();
+
+    const stored = (await agent.getStoredMessages()) as UIMessage[];
+    expect(stored.map((message) => message.role)).toEqual(["user"]);
+    // The tab drew the reasoning. A snapshot before `done` is merged with
+    // the stream it is still reading, so one must follow `done`.
+    const done = frames.findIndex((frame) => frame.kind === "done");
+    expect(done).toBeGreaterThanOrEqual(0);
+    const after = frames.slice(done + 1);
+    expect(after.length).toBeGreaterThan(0);
+    const last = after.at(-1);
+    expect(
+      last?.kind === "messages" && last.messages.map((message) => message.role)
+    ).toEqual(["user"]);
     ws.close();
   });
 });

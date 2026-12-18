@@ -87,19 +87,78 @@ describe("incoming frames", () => {
     expect(seen).toEqual(["one:gated", "two:gated"]);
   });
 
-  test("both the listener and the on* handler see the frame", async () => {
-    // The reason `WebSocketFacade` does the same: a client library sets handlers, a
-    // server library listens, and both are consumers of one socket.
+  test("a raw transport can reuse its view while an earlier Blob is decoding", async () => {
     const { ctx, socket } = newFixture();
-    const seen: string[] = [];
-
     const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    accepted.binaryType = "arraybuffer";
+    Reflect.set(accepted, "binaryType", "invalid");
+    expect(accepted.binaryType).toBe("arraybuffer");
+    const seen: (number[] | string)[] = [];
+    accepted.onmessage = (event) => seen.push([...new Uint8Array(event.data)]);
+    accepted.onclose = () => seen.push("close");
+    const bytes = new Uint8Array([1, 2, 3]);
+    socket.dispatchEvent(new MessageEvent("message", { data: new Blob(["a", "b", "c"]) }));
+    socket.dispatchEvent(new MessageEvent("message", { data: bytes.subarray(1) }));
+    bytes.fill(0);
+    socket.dispatchEvent(new CloseEvent("close"));
+    await ctx.drainWaitUntil();
+    expect(seen).toEqual([[97, 98, 99], [2, 3], "close"]);
+  });
+
+  test("§1.8 socket handler attributes retain objects but only invoke functions", async () => {
+    // ← workerd 7e5a277b, websocket-handlers-test.js
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    for (const type of ["open", "message", "close", "error"] as const) {
+      const key = `on${type}` as const;
+      expect(Object.hasOwn(accepted, key)).toBe(false);
+      expect(accepted[key]).toBeNull();
+      let called = false;
+      const object = {
+        handleEvent() {
+          called = true;
+        },
+      };
+      Reflect.set(accepted, key, object);
+      accepted.dispatchEvent(new Event(type));
+      expect(accepted[key]).toBe(object);
+      expect(called).toBe(false);
+      Reflect.set(accepted, key, 2);
+      expect(accepted[key]).toBeNull();
+      expect(Object.hasOwn(accepted, key)).toBe(false);
+    }
+  });
+
+  test("an own handler bypassing the setter runs before ordinary listeners", async () => {
+    // ← workerd EventTarget::dispatchEventImpl's unmanaged on<event> lookup.
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    const seen: string[] = [];
     accepted.addEventListener("message", () => seen.push("listener"));
-    accepted.onmessage = () => seen.push("handler");
+    Object.defineProperty(accepted, "onmessage", {
+      value(event: MessageEvent) {
+        seen.push(event.currentTarget === accepted ? "own" : "wrong target");
+      },
+    });
 
     socket.deliver("x");
     await quiesce();
-    expect(seen.sort()).toEqual(["handler", "listener"]);
+    expect(seen).toEqual(["own", "listener"]);
+  });
+
+  test("clearing a handler frees its position without removing a matching listener", async () => {
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    const seen: string[] = [];
+    const record = () => seen.push("shared");
+    accepted.onmessage = record;
+    accepted.addEventListener("message", record);
+    accepted.addEventListener("message", () => seen.push("middle"));
+    accepted.onmessage = null;
+    accepted.onmessage = () => seen.push("new");
+    socket.deliver("x");
+    await quiesce();
+    expect(seen).toEqual(["shared", "middle", "new"]);
   });
 
   test("§1.8 a socket accepted inside a critical section delivers inside it", async () => {
@@ -146,6 +205,27 @@ describe("incoming frames", () => {
     socket.deliver("x");
     await quiesce();
     expect((ctx.waitUntilStatus() as Error).message).toBe("listener exploded");
+  });
+
+  test("a raw disconnect with no error event leaves the accepted socket closed", async () => {
+    // ← workerd 61445c901. The host owns both directions of this transport.
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    const events: string[] = [];
+    accepted.onclose = (event) => events.push(`close:${event.code}`);
+    accepted.onerror = () => events.push("error");
+
+    await ctx.run(() => accepted.send("last"));
+    await ctx.drainWaitUntil();
+    expect(socket.sent).toEqual(["last"]);
+    socket.dispatchEvent(new CloseEvent("close", { code: 1006, wasClean: false }));
+    await ctx.drainWaitUntil();
+
+    expect(events).toEqual(["close:1006"]);
+    expect(accepted.readyState).toBe(AcceptedWebSocket.CLOSED);
+    await ctx.run(() => accepted.close());
+    await ctx.drainWaitUntil();
+    expect(socket.closed).toEqual([]);
   });
 
   test("close and error events are delivered gated too", async () => {
@@ -201,6 +281,22 @@ describe("outgoing messages", () => {
     expect(socket.sent).toEqual([]);
     expect(socket.closed).toEqual([undefined]);
     expect(ctx.waitUntilStatus()).toBeUndefined();
+  });
+
+  test("a failing host close cannot leave another socket open on abort", async () => {
+    const { ctx, socket } = newFixture();
+    const failure = new Error("transport failed to close");
+    const broken = new FakeSocket();
+    broken.close = () => {
+      throw failure;
+    };
+    acceptWebSocket(ctx, broken);
+    const other = acceptWebSocket(ctx, socket);
+    ctx.abort(new Error("actor stopped"));
+    await quiesce();
+    expect(other.readyState).toBe(AcceptedWebSocket.CLOSED);
+    expect(socket.closed).toEqual([undefined]);
+    expect(ctx.waitUntilStatus()).toBe(failure);
   });
 
   test("an aborted actor's pair half drops the connection the host holds", async () => {
@@ -411,9 +507,11 @@ describe("outgoing messages", () => {
     await quiesce();
     expect(socket.sent).toEqual([]);
     expect(socket.closed).toEqual([]);
+    expect(accepted.bufferedAmount).toBe(4);
 
     write.resolve();
     await quiesce();
+    expect(accepted.bufferedAmount).toBe(0);
     expect(socket.sent).toEqual(["last"]);
     expect(socket.closed).toEqual([1001]);
   });
@@ -421,9 +519,8 @@ describe("outgoing messages", () => {
 
 describe("accept", () => {
   test("accepting the same socket twice refuses by name", async () => {
-    // ← the `JSG_REQUIRE(!native.state.is<Accepted>(), …)` at the head of `accept()`. Two
-    // read loops on one socket would deliver its frames under two gates, and each would
-    // see half of them.
+    // Adopting a raw transport twice would install two read loops. Calling
+    // accept() twice on the same pair half reuses the existing read loop.
     const { ctx, socket } = newFixture();
     await ctx.run(() => acceptWebSocket(ctx, socket));
     expect(() => acceptWebSocket(ctx, socket)).toThrow(ALREADY_ACCEPTED_MESSAGE);
@@ -524,6 +621,20 @@ describe("hibernatable close settlement", () => {
     ]);
     expect(observe(() => registry, wrapper)).toEqual({ tags: ["t"], listed: false });
     expect(observe(() => registry, socket)).toEqual({ tags: ["t"], listed: false });
+  });
+
+  test("a released pair half cannot observe bytes the host queued after handoff", async () => {
+    const { ctx } = newFixture();
+    const { registry } = recordingRegistry(ctx);
+    const { 0: client, 1: server } = new registry.WebSocketPair();
+    const host = (client as AcceptedWebSocket).coupleToHost();
+    host.accept();
+    host.send("abc");
+    expect(host.bufferedAmount).toBe(3);
+    expect(client.bufferedAmount).toBe(0);
+    await ctx.run(() => server.accept());
+    await quiesce();
+    expect(host.bufferedAmount).toBe(0);
   });
 
   test("a pair coupled to the host closes like a network transport: own close then echo keeps the tags", async () => {

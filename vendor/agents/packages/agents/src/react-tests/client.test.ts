@@ -4,12 +4,7 @@
  * against a real miniflare worker.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import {
-  AgentClient,
-  AgentConnectionClosedError,
-  AgentCallTimeoutError,
-  agentFetch
-} from "../client";
+import { AgentClient, agentFetch } from "../client";
 import { getTestWorkerHost, getTestWorkerUrl } from "./test-config";
 
 describe("AgentClient", () => {
@@ -472,12 +467,9 @@ describe("AgentClient", () => {
       await client.ready;
 
       // Use asyncMethod with a delay, but with a very short timeout
-      const call = client.call("asyncMethod", [5000], { timeout: 10 });
-      await expect(call).rejects.toBeInstanceOf(AgentCallTimeoutError);
-      await expect(call).rejects.toMatchObject({
-        method: "asyncMethod",
-        timeout: 10
-      });
+      await expect(
+        client.call("asyncMethod", [5000], { timeout: 10 })
+      ).rejects.toThrow(/timed out/);
     });
 
     it("should handle streaming RPC responses", async () => {
@@ -526,13 +518,45 @@ describe("AgentClient", () => {
       client.close();
 
       // The call should be rejected immediately (not waiting for WebSocket close handshake)
-      await expect(callPromise).rejects.toBeInstanceOf(
-        AgentConnectionClosedError
-      );
+      await expect(callPromise).rejects.toThrow("Connection closed");
     });
   });
 
   describe("RPC robustness", () => {
+    it("drops an RPC that timed out before connecting", async () => {
+      client = new AgentClient({
+        ...getTestWorkerHost(),
+        agent: "TestCallableAgent",
+        name: `queued-timeout-${crypto.randomUUID()}`,
+        startClosed: true
+      });
+
+      await expect(client.call("bump", [], { timeout: 10 })).rejects.toThrow(
+        /timed out/
+      );
+
+      const retry = client.call("bump");
+      client.reconnect();
+      await expect(retry).resolves.toBe(1);
+    });
+
+    it("drops an RPC rejected by close() before connecting", async () => {
+      client = new AgentClient({
+        ...getTestWorkerHost(),
+        agent: "TestCallableAgent",
+        name: `queued-close-${crypto.randomUUID()}`,
+        startClosed: true
+      });
+
+      const first = client.call("bump");
+      client.close();
+      await expect(first).rejects.toThrow("Connection closed");
+
+      client.reconnect();
+      await client.ready;
+      await expect(client.call("bump")).resolves.toBe(1);
+    });
+
     it("rejects transmitted calls on a transient disconnect", async () => {
       const { host, protocol } = getTestWorkerHost();
 
@@ -550,7 +574,7 @@ describe("AgentClient", () => {
       const inFlight = client.call("asyncMethod", [10000]);
       client.reconnect();
 
-      await expect(inFlight).rejects.toBeInstanceOf(AgentConnectionClosedError);
+      await expect(inFlight).rejects.toThrow("Connection closed");
     });
 
     it("stops reconnecting and reports connectionError on terminal close", async () => {
@@ -602,7 +626,11 @@ describe("AgentClient", () => {
         gate.close();
       }
 
-      const onConnectionError = vi.fn();
+      let markErrored = () => {};
+      const errored = new Promise<void>((resolve) => {
+        markErrored = resolve;
+      });
+      const onConnectionError = vi.fn(() => markErrored());
       const onOpen = vi.fn();
       client = new AgentClient({
         agent: "HookingSubAgentParent",
@@ -615,15 +643,16 @@ describe("AgentClient", () => {
         onConnectionError
       });
       client.addEventListener("open", onOpen);
-      // Assert now: the close rejects the call during the waitFor below, and
+      // Assert now: the close rejects the call before the error is reported, and
       // a rejection with no handler by then is reported as unhandled.
       const pending = expect(client.call("add", [1, 2])).rejects.toThrow(
         "Connection closed"
       );
 
-      await vi.waitFor(() => {
-        expect(onConnectionError).toHaveBeenCalledOnce();
-      });
+      // The client reports once it stops retrying; how long that takes
+      // depends on the machine, so wait for the report itself.
+      await errored;
+      expect(onConnectionError).toHaveBeenCalledOnce();
       expect(client.connectionError).toMatchObject({
         code: 4404,
         reason: "Sub-agent connection rejected (404)"
@@ -638,7 +667,11 @@ describe("AgentClient", () => {
 
     it("reports a connection error once maxRetries is spent", async () => {
       const { host, protocol } = getTestWorkerHost();
-      const onConnectionError = vi.fn();
+      let markErrored = () => {};
+      const errored = new Promise<void>((resolve) => {
+        markErrored = resolve;
+      });
+      const onConnectionError = vi.fn(() => markErrored());
 
       client = new AgentClient({
         agent: "NoSuchAgentForRetries",
@@ -654,9 +687,10 @@ describe("AgentClient", () => {
         "Connection closed"
       );
 
-      await vi.waitFor(() => {
-        expect(onConnectionError).toHaveBeenCalledOnce();
-      });
+      // The client reports once it stops retrying; how long that takes
+      // depends on the machine, so wait for the report itself.
+      await errored;
+      expect(onConnectionError).toHaveBeenCalledOnce();
       expect(client.retryCount).toBe(2);
       expect(client.connectionError).toBeInstanceOf(Error);
       await pending;
@@ -907,7 +941,76 @@ describe("AgentClient", () => {
         agent: "ignored", // Should be ignored when basePath is set
         host,
         protocol: protocol === "ws" ? "http" : "https",
+        // A leading slash is dropped, so the path is /agents/..., not //agents/...
         basePath: "/agents/test-state-agent/basepath-test/state"
+      });
+
+      expect(response.ok).toBe(true);
+      const data = await response.json();
+      expect(data).toHaveProperty("state");
+    });
+
+    it("should request the site root when basePath is /", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      const response = await agentFetch({
+        agent: "ignored",
+        host,
+        protocol: protocol === "ws" ? "http" : "https",
+        basePath: "/"
+      });
+
+      expect(response.ok).toBe(true);
+      expect(await response.json()).toEqual({ pathname: "/" });
+    });
+
+    it("should drop a leading slash from prefix", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      const response = await agentFetch({
+        agent: "TestStateAgent",
+        name: "prefix-slash-fetch",
+        host,
+        protocol: protocol === "ws" ? "http" : "https",
+        // The path is /agents/..., not //agents/..., which
+        // routeAgentRequest does not match
+        prefix: "/agents",
+        path: "state"
+      });
+
+      expect(response.ok).toBe(true);
+      const data = await response.json();
+      expect(data).toHaveProperty("state");
+    });
+
+    it("should drop a trailing slash from prefix", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      const response = await agentFetch({
+        agent: "TestStateAgent",
+        name: "prefix-trailing-slash-fetch",
+        host,
+        protocol: protocol === "ws" ? "http" : "https",
+        // The path is /agents/test-state-agent/..., not
+        // /agents//test-state-agent/..., which routeAgentRequest does not match
+        prefix: "agents/",
+        path: "state"
+      });
+
+      expect(response.ok).toBe(true);
+      const data = await response.json();
+      expect(data).toHaveProperty("state");
+    });
+
+    it("should append path to the site root when basePath is /", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      const response = await agentFetch({
+        agent: "ignored",
+        host,
+        protocol: protocol === "ws" ? "http" : "https",
+        basePath: "/",
+        path: "agents/test-state-agent/basepath-root-path/state"
       });
 
       expect(response.ok).toBe(true);
@@ -1221,7 +1324,7 @@ describe("AgentClient", () => {
     });
   });
 
-  describe("basePath routing", () => {
+  describe("basePath and prefix routing", () => {
     it("should connect via custom basePath", async () => {
       const { host, protocol } = getTestWorkerHost();
 
@@ -1229,6 +1332,7 @@ describe("AgentClient", () => {
         agent: "ignored",
         host,
         protocol,
+        // A leading slash is dropped, so the path is /agents/..., not //agents/...
         basePath: "/agents/test-state-agent/basepath-ws-test"
       });
 
@@ -1237,6 +1341,61 @@ describe("AgentClient", () => {
       // Should connect and identify
       expect(client.identified).toBe(true);
       expect(client.name).toBe("basepath-ws-test");
+    });
+
+    it("should drop a leading slash from prefix", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      client = new AgentClient({
+        agent: "TestStateAgent",
+        name: "prefix-slash-ws",
+        host,
+        protocol,
+        // The path is /agents/..., not //agents/..., which
+        // routeAgentRequest does not match
+        prefix: "/agents"
+      });
+
+      await client.ready;
+
+      expect(client.identified).toBe(true);
+      expect(client.name).toBe("prefix-slash-ws");
+    });
+
+    it("should drop a trailing slash from prefix", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      client = new AgentClient({
+        agent: "TestStateAgent",
+        name: "prefix-trailing-slash-ws",
+        host,
+        protocol,
+        // The path is /agents/test-state-agent/..., not
+        // /agents//test-state-agent/..., which routeAgentRequest does not match
+        prefix: "agents/"
+      });
+
+      await client.ready;
+
+      expect(client.identified).toBe(true);
+      expect(client.name).toBe("prefix-trailing-slash-ws");
+    });
+
+    it("should connect to the site root when basePath is /", async () => {
+      const { host, protocol } = getTestWorkerHost();
+
+      client = new AgentClient({
+        agent: "ignored",
+        host,
+        protocol,
+        basePath: "/"
+      });
+
+      await client.ready;
+
+      // The test worker sends a WebSocket at / to the "site-root" instance
+      expect(client.identified).toBe(true);
+      expect(client.name).toBe("site-root");
     });
   });
 });

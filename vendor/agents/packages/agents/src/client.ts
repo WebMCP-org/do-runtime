@@ -1,29 +1,9 @@
 import {
-  ClientReadiness,
-  socketDestinationKey,
-  parseClientFrame
-} from "./client-connection";
-import {
-  JsonRpcClient,
-  NativeCallQueue,
-  nativeCall,
-  DEFAULT_CALL_TIMEOUT_MS,
-  AgentConnectionClosedError,
-  type CallOptions
-} from "./client-rpc";
-export {
-  DEFAULT_CALL_TIMEOUT_MS,
-  AgentConnectionClosedError,
-  AgentCallTimeoutError,
-  type CallOptions,
-  type StreamOptions
-} from "./client-rpc";
-import {
   type PartyFetchOptions,
   PartySocket,
   type PartySocketOptions
 } from "partysocket";
-import type { Agent } from "./";
+import type { Agent, RPCRequest, RPCResponse } from "./";
 import type {
   ClientParameters,
   Method,
@@ -32,7 +12,13 @@ import type {
   SerializableValue
 } from "./serializable";
 import { MessageType } from "./types";
-import { camelCaseToKebabCase, isInternalJsStubProp } from "./utils";
+import { reconnectDefaults, reconnectTimingFor } from "./reconnect-timing";
+import {
+  camelCaseToKebabCase,
+  isInternalJsStubProp,
+  normalizeBasePath,
+  normalizePrefix
+} from "./utils";
 import {
   boundCapnWebSocket,
   type CapnWebSocket
@@ -193,6 +179,195 @@ export type AgentClientOptions<State = unknown> = Omit<
   };
 
 /**
+ * Default timeout (in milliseconds) applied to non-streaming RPC calls
+ * that don't pass an explicit `timeout`. Acts as a backstop so calls
+ * whose response is lost (e.g. the connection drops mid-flight) reject
+ * instead of hanging forever. Override per client via
+ * `defaultCallTimeout`, or per call via `timeout` (0 disables).
+ */
+export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+
+/**
+ * Options for streaming RPC calls
+ */
+export type StreamOptions = {
+  /** Called when a chunk of data is received */
+  onChunk?: (chunk: unknown) => void;
+  /** Called when the stream ends */
+  onDone?: (finalChunk: unknown) => void;
+  /** Called when an error occurs */
+  onError?: (error: string) => void;
+};
+
+/**
+ * Options for RPC calls
+ */
+export type CallOptions = {
+  /** Timeout in milliseconds. If the call doesn't complete within this time, it will be rejected. */
+  timeout?: number;
+  /** Streaming options for handling streaming responses */
+  stream?: StreamOptions;
+};
+
+/**
+ * Normalize `call()` options. The legacy shape is the stream callbacks
+ * themselves (`{ onChunk, onDone, onError }`); the current shape nests
+ * them under `stream` beside `timeout`.
+ */
+export function splitCallOptions(
+  options: CallOptions | StreamOptions | undefined
+): {
+  stream: StreamOptions | undefined;
+  timeout: number | undefined;
+} {
+  const legacy =
+    options !== undefined &&
+    ("onChunk" in options || "onDone" in options || "onError" in options);
+  return legacy
+    ? { stream: options as StreamOptions, timeout: undefined }
+    : {
+        stream: (options as CallOptions | undefined)?.stream,
+        timeout: (options as CallOptions | undefined)?.timeout
+      };
+}
+
+/**
+ * One native call on the Cap'n Web transport, with the timeout and
+ * stream-callback contract `call()` has on the JSON wire. The timeout
+ * covers the whole call, draining included: on expiry the stream reader is
+ * cancelled and the promise rejects once. A `ReadableStream` result is
+ * drained into the stream callbacks when they are given; any other value,
+ * live stubs included, passes straight through.
+ */
+export async function nativeCall<T>(
+  socket: CapnWebSocket,
+  method: string,
+  args: unknown[],
+  options: CallOptions | StreamOptions | undefined,
+  defaultTimeout: number
+): Promise<T> {
+  const { stream, timeout } = splitCallOptions(options);
+  const effectiveTimeout =
+    timeout !== undefined ? timeout : stream ? undefined : defaultTimeout;
+  let reader: ReadableStreamDefaultReader<unknown> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const work = (async () => {
+    const result = await socket.invoke(method, args);
+    if (stream && result instanceof ReadableStream) {
+      reader = (result as ReadableStream<unknown>).getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        stream.onChunk?.(value);
+      }
+      stream.onDone?.(undefined);
+      return undefined as T;
+    }
+    return result as T;
+  })();
+
+  const expiry = effectiveTimeout
+    ? new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          void reader?.cancel().catch(() => {});
+          reject(
+            new Error(
+              `RPC call to ${method} timed out after ${effectiveTimeout}ms`
+            )
+          );
+        }, effectiveTimeout);
+      })
+    : undefined;
+
+  try {
+    return await (expiry ? Promise.race([work, expiry]) : work);
+  } catch (error) {
+    // Keep the rejection observed on the losing side of the race.
+    void work.catch(() => {});
+    stream?.onError?.(error instanceof Error ? error.message : String(error));
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Native calls issued while the Cap'n Web socket is still connecting or
+ * between reconnects. They must not fall back to JSON frames — that would
+ * change which methods are reachable and lose return-by-reference — so
+ * they wait here and run on the next open socket, or reject when the
+ * connection ends for good. Their timeout starts when they are issued.
+ */
+export class NativeCallQueue {
+  #pending: Array<{
+    run: (socket: CapnWebSocket) => void;
+    reject: (error: Error) => void;
+  }> = [];
+
+  enqueue<T>(
+    method: string,
+    args: unknown[],
+    options: CallOptions | StreamOptions | undefined,
+    defaultTimeout: number
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const { stream, timeout } = splitCallOptions(options);
+      const effectiveTimeout =
+        timeout !== undefined ? timeout : stream ? undefined : defaultTimeout;
+      const startedAt = Date.now();
+      const entry = {
+        run: (socket: CapnWebSocket) => {
+          // Spend the remaining budget, not a fresh one.
+          const remaining =
+            effectiveTimeout === undefined
+              ? undefined
+              : Math.max(1, effectiveTimeout - (Date.now() - startedAt));
+          const opts =
+            remaining === undefined ? options : { stream, timeout: remaining };
+          nativeCall<T>(socket, method, args, opts, defaultTimeout).then(
+            resolve,
+            reject
+          );
+        },
+        reject: (error: Error) => {
+          stream?.onError?.(error.message);
+          reject(error);
+        }
+      };
+      this.#pending.push(entry);
+      if (effectiveTimeout) {
+        setTimeout(() => {
+          const index = this.#pending.indexOf(entry);
+          if (index === -1) return;
+          this.#pending.splice(index, 1);
+          entry.reject(
+            new Error(
+              `RPC call to ${method} timed out after ${effectiveTimeout}ms`
+            )
+          );
+        }, effectiveTimeout);
+      }
+    });
+  }
+
+  /** Run everything queued on a socket that just opened. */
+  flush(socket: CapnWebSocket): void {
+    const pending = this.#pending;
+    this.#pending = [];
+    for (const entry of pending) entry.run(socket);
+  }
+
+  /** Reject everything queued; the connection will not come back. */
+  rejectAll(reason: string): void {
+    const pending = this.#pending;
+    this.#pending = [];
+    const error = new Error(reason);
+    for (const entry of pending) entry.reject(error);
+  }
+}
+
+/**
  * Options for the agentFetch function
  */
 export type AgentClientFetchOptions = Omit<
@@ -266,7 +441,7 @@ type OptionalArgsAgentClientCall<AgentT> = <
 >(
   method: K,
   args?: ClientParameters<OptionalAgentMethods<AgentT>[K]>,
-  options?: CallOptions
+  options?: CallOptions | StreamOptions
 ) => AgentPromiseReturnType<AgentT, K>;
 
 type RequiredArgsAgentClientCall<AgentT> = <
@@ -274,28 +449,28 @@ type RequiredArgsAgentClientCall<AgentT> = <
 >(
   method: K,
   args: ClientParameters<RequiredAgentMethods<AgentT>[K]>,
-  options?: CallOptions
+  options?: CallOptions | StreamOptions
 ) => AgentPromiseReturnType<AgentT, K>;
 
-export type AgentMethodCall<AgentT> = OptionalArgsAgentClientCall<AgentT> &
+type TypedAgentClientCall<AgentT> = OptionalArgsAgentClientCall<AgentT> &
   RequiredArgsAgentClientCall<AgentT>;
 
 type UntypedAgentClientCall = {
   <T extends SerializableReturnValue>(
     method: string,
     args?: SerializableValue[],
-    options?: CallOptions
+    options?: CallOptions | StreamOptions
   ): Promise<T>;
   <T = unknown>(
     method: string,
     args?: unknown[],
-    options?: CallOptions
+    options?: CallOptions | StreamOptions
   ): Promise<T>;
 };
 
 type AgentClientCall<AgentT> = keyof AgentMethods<AgentT> extends never
   ? UntypedAgentClientCall
-  : AgentMethodCall<AgentT>;
+  : TypedAgentClientCall<AgentT>;
 
 /**
  * Creates a proxy that wraps RPC method calls.
@@ -326,6 +501,14 @@ export class AgentClient<
   AgentT = unknown,
   State = AgentT extends { get state(): infer S } ? S : AgentT
 > extends PartySocket {
+  /**
+   * @deprecated Use agentFetch instead
+   */
+  static fetch(_opts: PartyFetchOptions): Promise<Response> {
+    throw new Error(
+      "AgentClient.fetch is not implemented, use agentFetch instead"
+    );
+  }
   agent: string;
   name: string;
   call: AgentClientCall<AgentT>;
@@ -360,22 +543,44 @@ export class AgentClient<
    * Resets on connection close so it can be awaited again after reconnect.
    */
   get ready(): Promise<void> {
-    return this.#readiness.at(this.connectionKey).promise;
+    return this._readyPromise;
   }
 
   private options: AgentClientOptions<State>;
-  readonly #rpc = new JsonRpcClient();
-  readonly #readiness = new ClientReadiness();
+  private _pendingCalls = new Map<
+    string,
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      stream?: StreamOptions;
+      /** Serialized request, used to unbuffer it if it rejects unsent. */
+      payload?: string;
+      /**
+       * Whether the request was actually transmitted to the server.
+       * Requests issued while disconnected sit in PartySocket's internal
+       * buffer (transmitted: false) and are flushed on the next open —
+       * they survive a transient close instead of being rejected, since
+       * the server never saw them and re-delivery can't double-execute.
+       */
+      transmitted: boolean;
+    }
+  >();
+  private _readyPromise!: Promise<void>;
+  private _resolveReady!: () => void;
   private _previousName: string | null = null;
   private _previousAgent: string | null = null;
 
-  /** Canonical destination and transport; refreshed credentials do not change it. */
-  get connectionKey(): string {
-    return JSON.stringify([
-      socketDestinationKey(this.partySocketOptions),
-      this.options.transport ?? "cf-websocket"
-    ]);
+  private _resetReady() {
+    this._readyPromise = new Promise((resolve) => {
+      this._resolveReady = resolve;
+    });
   }
+
+  /** Connect-sequence progress for the current socket. */
+  #connect: {
+    stateSeen: boolean;
+    pendingIdentity: { name: string; agent: string } | null;
+  } = { stateSeen: false, pendingIdentity: null };
 
   #applyIdentity(newName: string, newAgent: string): void {
     const oldName = this._previousName;
@@ -383,7 +588,7 @@ export class AgentClient<
 
     // Resolve ready/identified
     this.identified = true;
-    this.#readiness.at(this.connectionKey).resolve();
+    this._resolveReady();
 
     // Detect identity change on reconnect
     if (
@@ -454,11 +659,13 @@ export class AgentClient<
     const classifyReconnect = closeClassifier.shouldReconnectOnClose;
 
     // If basePath is provided, use it directly; otherwise construct from agent/name
+    const timingDefaults = reconnectDefaults();
     const socketOptions = options.basePath
       ? {
-          basePath: options.basePath,
           path: options.path,
           ...options,
+          basePath: normalizeBasePath(options.basePath),
+          ...reconnectTimingFor(options, timingDefaults),
           ...socketClass,
           shouldReconnectOnClose: classifyReconnect
         }
@@ -468,6 +675,10 @@ export class AgentClient<
           room: options.name || "default",
           path: options.path,
           ...options,
+          ...(typeof options.prefix === "string"
+            ? { prefix: normalizePrefix(options.prefix) }
+            : {}),
+          ...reconnectTimingFor(options, timingDefaults),
           ...socketClass,
           shouldReconnectOnClose: classifyReconnect
         };
@@ -479,22 +690,31 @@ export class AgentClient<
     this.name = options.name || "default";
     this.options = options;
 
+    // Initialize ready promise
+    this._resetReady();
+
     this.addEventListener("message", (event) => {
       if (typeof event.data === "string") {
-        const parsedMessage = parseClientFrame(event.data);
-        if (!parsedMessage) return;
+        let parsedMessage: Record<string, unknown>;
+        try {
+          parsedMessage = JSON.parse(event.data);
+        } catch (_error) {
+          // silently ignore invalid messages for now
+          // TODO: log errors with log levels
+          return;
+        }
         if (parsedMessage.type === MessageType.CF_AGENT_IDENTITY) {
-          if (
-            typeof parsedMessage.name !== "string" ||
-            typeof parsedMessage.agent !== "string"
-          )
+          const identity = {
+            name: parsedMessage.name as string,
+            agent: parsedMessage.agent as string
+          };
+          // The server flags an identity whose state frame is next, so
+          // `ready` never resolves with the stored state still missing.
+          if (parsedMessage.stateFollows === true && !this.#connect.stateSeen) {
+            this.#connect.pendingIdentity = identity;
             return;
-          this.#readiness.identity(
-            this,
-            { name: parsedMessage.name, agent: parsedMessage.agent },
-            parsedMessage.stateFollows === true,
-            ({ name, agent }) => this.#applyIdentity(name, agent)
-          );
+          }
+          this.#applyIdentity(identity.name, identity.agent);
           return;
         }
         if (parsedMessage.type === MessageType.CF_AGENT_STATE) {
@@ -505,9 +725,12 @@ export class AgentClient<
               "server"
             );
           } finally {
-            this.#readiness.state(this, ({ name, agent }) =>
-              this.#applyIdentity(name, agent)
-            );
+            this.#connect.stateSeen = true;
+            const pending = this.#connect.pendingIdentity;
+            if (pending) {
+              this.#connect.pendingIdentity = null;
+              this.#applyIdentity(pending.name, pending.agent);
+            }
           }
           return;
         }
@@ -516,14 +739,48 @@ export class AgentClient<
           return;
         }
         if (parsedMessage.type === MessageType.RPC) {
-          this.#rpc.receive(this, parsedMessage);
+          const response = parsedMessage as RPCResponse;
+          const pending = this._pendingCalls.get(response.id);
+          if (!pending) {
+            console.warn(
+              `[AgentClient] Discarded an RPC response with no matching pending call (id "${response.id}"). ` +
+                "The call likely timed out or was rejected when its connection closed before the response arrived."
+            );
+            return;
+          }
+
+          if (!response.success) {
+            pending.reject(new Error(response.error));
+            this._pendingCalls.delete(response.id);
+            pending.stream?.onError?.(response.error);
+            return;
+          }
+
+          // Handle streaming responses
+          if ("done" in response) {
+            if (response.done) {
+              pending.resolve(response.result);
+              this._pendingCalls.delete(response.id);
+              pending.stream?.onDone?.(response.result);
+            } else {
+              pending.stream?.onChunk?.(response.result);
+            }
+          } else {
+            // Non-streaming response
+            pending.resolve(response.result);
+            this._pendingCalls.delete(response.id);
+          }
         }
       }
     });
 
+    // PartySocket flushes its internal message buffer right before
+    // dispatching "open" — anything queued has now been transmitted.
     this.addEventListener("open", () => {
       this.connectionError = null;
-      this.#rpc.flush(this);
+      for (const pending of this._pendingCalls.values()) {
+        pending.transmitted = true;
+      }
       const native = this.#capnWeb.current;
       if (native) this.#nativeQueue.flush(native);
     });
@@ -533,18 +790,21 @@ export class AgentClient<
       const finalClose = closeClassifier.takeFinalClose();
       // Reset ready state for next connection
       this.identified = false;
-      this.#readiness.reset(this.connectionKey, this);
+      this._resetReady();
+      this.#connect = { stateSeen: false, pendingIdentity: null };
 
       if (this.shouldReconnect && !finalClose) {
         // Transient disconnect: reject calls whose request was already
-        // transmitted — their response can never arrive. Unsent calls stay
-        // pending for the next open, unless their own deadline expires.
-        this.#rpc.close(this);
+        // transmitted — their response can never arrive. Buffered calls
+        // stay pending; PartySocket re-sends them on reconnect.
+        this._rejectPendingCalls("Connection closed", {
+          onlyTransmitted: true
+        });
       } else {
         // Permanent close (close() called or reconnection ended): nothing
         // will ever flush the buffer, so reject everything.
-        this.#rpc.dispose();
-        this.#nativeQueue.rejectAll(new AgentConnectionClosedError());
+        this._rejectPendingCalls("Connection closed");
+        this.#nativeQueue.rejectAll("Connection closed");
         if (finalClose) {
           const error = new AgentConnectionError(event);
           this.connectionError = error;
@@ -557,6 +817,37 @@ export class AgentClient<
     this.stub = createStubProxy((method, args) =>
       this._callImpl(method, args)
     ) as AgentClientStub<AgentT>;
+  }
+
+  /**
+   * Reject pending RPC calls with the given reason.
+   * With `onlyTransmitted`, calls still sitting in the send buffer are
+   * kept pending (they'll be flushed on reconnect).
+   */
+  private _rejectPendingCalls(
+    reason: string,
+    { onlyTransmitted = false }: { onlyTransmitted?: boolean } = {}
+  ) {
+    const error = new Error(reason);
+    for (const [id, pending] of this._pendingCalls) {
+      if (onlyTransmitted && !pending.transmitted) continue;
+      this._pendingCalls.delete(id);
+      if (!pending.transmitted) this.#unbuffer(pending.payload);
+      pending.reject(error);
+      pending.stream?.onError?.(reason);
+    }
+  }
+
+  /**
+   * Remove a rejected, never-sent request from PartySocket's send buffer
+   * so it can't be flushed on a later connection and run twice.
+   */
+  #unbuffer(payload: string | undefined) {
+    if (payload === undefined) return;
+    const socket = this as unknown as { _messageQueue?: unknown[] };
+    const queue = socket._messageQueue;
+    const index = queue ? queue.indexOf(payload) : -1;
+    if (index !== -1) queue!.splice(index, 1);
   }
 
   setState(state: State) {
@@ -575,8 +866,7 @@ export class AgentClient<
    */
   close(code?: number, reason?: string) {
     // Immediately reject all pending calls on intentional close
-    this.#rpc.dispose();
-    this.#nativeQueue.rejectAll(new AgentConnectionClosedError());
+    this._rejectPendingCalls("Connection closed");
 
     // Then close the underlying socket
     super.close(code, reason);
@@ -590,7 +880,7 @@ export class AgentClient<
   private async _callImpl(
     method: string,
     args: unknown[] = [],
-    options?: CallOptions
+    options?: CallOptions | StreamOptions
   ): Promise<unknown> {
     // On the Cap'n Web transport, callables are native methods on the
     // session root: invoke them directly so an RpcTarget result arrives as
@@ -603,23 +893,68 @@ export class AgentClient<
         return nativeCall(native, method, args, options, timeout);
       }
       if (this.connectionError && this.readyState === this.CLOSED) {
-        throw new AgentConnectionClosedError();
+        throw new Error("Connection closed");
       }
       // Connecting or between reconnects: hold the call as a native call
       // rather than queueing a JSON frame that would change its meaning.
       return this.#nativeQueue.enqueue(method, args, options, timeout);
     }
     if (this.connectionError && this.readyState === this.CLOSED) {
-      throw new AgentConnectionClosedError();
+      throw new Error("Connection closed");
     }
 
-    return this.#rpc.call(
-      this,
-      method,
-      args,
-      options,
-      this.options.defaultCallTimeout ?? DEFAULT_CALL_TIMEOUT_MS
-    );
+    return new Promise((resolve, reject) => {
+      const id = crypto.randomUUID();
+      const payload = JSON.stringify({
+        args,
+        id,
+        method,
+        type: MessageType.RPC
+      } satisfies RPCRequest);
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+      const { stream: streamOptions, timeout } = splitCallOptions(options);
+
+      // Apply the default timeout as a backstop for non-streaming calls
+      // so a lost response rejects instead of hanging forever. An
+      // explicit `timeout` (including 0 = disabled) always wins.
+      const effectiveTimeout =
+        timeout !== undefined
+          ? timeout
+          : streamOptions
+            ? undefined
+            : (this.options.defaultCallTimeout ?? DEFAULT_CALL_TIMEOUT_MS);
+
+      if (effectiveTimeout) {
+        timeoutId = setTimeout(() => {
+          const pending = this._pendingCalls.get(id);
+          this._pendingCalls.delete(id);
+          if (pending && !pending.transmitted) this.#unbuffer(pending.payload);
+          const errorMessage = `RPC call to ${method} timed out after ${effectiveTimeout}ms`;
+          pending?.stream?.onError?.(errorMessage);
+          reject(new Error(errorMessage));
+        }, effectiveTimeout);
+      }
+
+      this._pendingCalls.set(id, {
+        reject: (e: Error) => {
+          if (timeoutId) clearTimeout(timeoutId);
+          reject(e);
+        },
+        resolve: (value: unknown) => {
+          if (timeoutId) clearTimeout(timeoutId);
+          resolve(value);
+        },
+        payload,
+        stream: streamOptions,
+        // If the socket is open, send() below transmits synchronously;
+        // otherwise the request is buffered until the next open event
+        // (the "open" listener then marks it transmitted).
+        transmitted: this.readyState === this.OPEN
+      });
+
+      this.send(payload);
+    });
   }
 }
 
@@ -636,7 +971,10 @@ export function agentFetch(opts: AgentClientFetchOptions, init?: RequestInit) {
   // When basePath is set, room/party aren't used by PartySocket (basePath replaces the URL)
   if (opts.basePath) {
     return PartySocket.fetch(
-      { basePath: opts.basePath, ...opts } as unknown as PartyFetchOptions,
+      {
+        ...opts,
+        basePath: normalizeBasePath(opts.basePath)
+      } as unknown as PartyFetchOptions,
       init
     );
   }
@@ -646,7 +984,10 @@ export function agentFetch(opts: AgentClientFetchOptions, init?: RequestInit) {
       party: agentNamespace,
       prefix: "agents",
       room: opts.name || "default",
-      ...opts
+      ...opts,
+      ...(typeof opts.prefix === "string"
+        ? { prefix: normalizePrefix(opts.prefix) }
+        : {})
     },
     init
   );

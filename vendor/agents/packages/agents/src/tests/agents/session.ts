@@ -1,7 +1,8 @@
 import { Agent } from "../../index";
-import { ResumableStream, createChatStreams } from "../../chat";
+import { createChatStreams } from "../../chat";
+import { openChatLog } from "../shared/chat-log";
 
-/** Test Agent retained for ResumableStream legacy migration coverage. */
+/** Test Agent retained for ReplyStreams legacy migration coverage. */
 export class TestSessionAgent extends Agent {
   readonly streams = createChatStreams();
 
@@ -10,12 +11,12 @@ export class TestSessionAgent extends Agent {
     this.lifecycle.use(this.streams);
   }
 
-  // ── ResumableStream legacy migration helpers ────────────────────
+  // ── ReplyStreams legacy migration helpers ────────────────────
 
   /**
    * Recreate `cf_ai_chat_stream_metadata` with the pre-#1691/#1733 schema
    * (no `message_id` / `is_continuation`) and seed one in-flight row, so a
-   * fresh `ResumableStream` exercises the legacy lazy-migration path on a
+   * fresh `ReplyStreams` exercises the legacy lazy-migration path on a
    * real workerd SQLite (validates the runtime's actual error strings).
    */
   async setupLegacyStreamTableForTest(): Promise<void> {
@@ -81,7 +82,7 @@ export class TestSessionAgent extends Agent {
     appDone.append({ x: 2 });
     appDone.close();
 
-    const stream = new ResumableStream(
+    const stream = openChatLog(
       this.streams,
       <T = Record<string, unknown>>(
         strings: TemplateStringsArray,
@@ -102,7 +103,7 @@ export class TestSessionAgent extends Agent {
   }
 
   /**
-   * Drive a `ResumableStream` over seeded legacy `cf_ai_chat_stream_*` tables
+   * Drive a `ReplyStreams` over seeded legacy `cf_ai_chat_stream_*` tables
    * and report what happened, so the test can assert construction migrated
    * the rows into the Streams capability's tables (preserving both stored
    * chunk formats and the in-flight active stream) and dropped the legacy
@@ -122,7 +123,7 @@ export class TestSessionAgent extends Agent {
   }> {
     const columnsBefore = this.streamMetadataColumnsForTest();
 
-    const stream = new ResumableStream(
+    const stream = openChatLog(
       this.streams,
       <T = Record<string, unknown>>(
         strings: TemplateStringsArray,
@@ -177,54 +178,6 @@ export class TestSessionAgent extends Agent {
       restoredActiveStreamId,
       startThrew,
       newStreamMessageId
-    };
-  }
-
-  /**
-   * Vendor divergence coverage: the request-level retention `ResumableStream`
-   * exposes to chat admission, so a re-delivered request replays instead of
-   * running inference twice. A turn that settled without ever streaming keeps
-   * an empty completed receipt in the same stream owner as streamed turns.
-   */
-  async resumableRequestRetentionForTest(): Promise<{
-    unknownRequest: boolean;
-    streamedRequest: boolean;
-    erroredRequest: boolean;
-    recordedRequest: boolean;
-    recordedRequestRows: number;
-    recordedRequestIsErrored: boolean;
-  }> {
-    const stream = new ResumableStream(
-      this.streams,
-      <T = Record<string, unknown>>(
-        strings: TemplateStringsArray,
-        ...values: (string | number | boolean | null)[]
-      ): T[] => this.sql<T>(strings, ...values)
-    );
-
-    const unknownRequest = stream.hasRequest("req-unknown");
-
-    const streamId = stream.start("req-streamed");
-    stream.storeChunk(streamId, '{"type":"text-delta","delta":"a"}');
-    stream.markError(streamId);
-    const streamedRequest = stream.hasRequest("req-streamed");
-    const erroredRequest = stream.hasErroredRequest("req-streamed");
-
-    // A receipt is recorded once; a repeat call must not add a second row.
-    stream.recordCompletedRequest("req-empty");
-    stream.recordCompletedRequest("req-empty");
-    const recordedRequest = stream.hasRequest("req-empty");
-    const recordedRequestRows = this.sql<{ count: number }>`
-      SELECT COUNT(*) AS count FROM cf_agents_streams WHERE tag = 'req-empty'
-    `[0].count;
-
-    return {
-      unknownRequest,
-      streamedRequest,
-      erroredRequest,
-      recordedRequest,
-      recordedRequestRows,
-      recordedRequestIsErrored: stream.hasErroredRequest("req-empty")
     };
   }
 }

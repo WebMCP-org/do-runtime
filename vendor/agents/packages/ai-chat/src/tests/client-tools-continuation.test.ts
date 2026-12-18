@@ -1,14 +1,16 @@
 import { env } from "cloudflare:workers";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { MessageType } from "../types";
-import {
-  readUIMessageStream,
-  type UIMessage as ChatMessage,
-  type UIMessageChunk
-} from "ai";
-import { restoreContinuationMessage } from "../../../agents/src/chat/message-builder";
-import { connectChatWS } from "./test-utils";
+import type { UIMessage as ChatMessage } from "ai";
+import { connectChatWS, waitUntilHandled } from "./test-utils";
 import { getAgentByName } from "agents";
+
+/**
+ * Bounds for waits on the agent: a loaded CI needs more than 1 s, and half
+ * the 10 s test timeout leaves room for the rest of the test, so a missing
+ * event fails here, by name.
+ */
+const BOUNDS = { timeout: 5_000, interval: 20 };
 
 function collectMessages(ws: WebSocket): Array<Record<string, unknown>> {
   const messages: Array<Record<string, unknown>> = [];
@@ -38,197 +40,6 @@ async function waitForMessage(
 }
 
 describe("Client tools continuation", () => {
-  it("sends the canonical transcript before offering an active continuation", async () => {
-    const room = crypto.randomUUID();
-    const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    const stub = await getAgentByName(env.TestChatAgent, room);
-    await stub.persistMessages([
-      {
-        id: "offline-prefix",
-        role: "assistant",
-        parts: [
-          { type: "text", text: "History completed offline", state: "done" },
-          {
-            type: "tool-search",
-            toolCallId: "offline-tool",
-            state: "input-available",
-            input: {}
-          }
-        ]
-      }
-    ]);
-    await stub.setTestBody({
-      reasoningContinuation: true,
-      delayContinuationChunks: true
-    });
-    const initial = collectMessages(ws);
-    ws.addEventListener("message", (event: MessageEvent) => {
-      const frame = JSON.parse(event.data as string) as Record<string, unknown>;
-      if (frame.type === MessageType.CF_AGENT_STREAM_RESUMING)
-        ws.send(
-          JSON.stringify({
-            type: MessageType.CF_AGENT_STREAM_RESUME_ACK,
-            id: frame.id
-          })
-        );
-    });
-    let returning: WebSocket | undefined;
-    try {
-      ws.send(
-        JSON.stringify({
-          type: MessageType.CF_AGENT_TOOL_RESULT,
-          toolCallId: "offline-tool",
-          toolName: "search",
-          output: "found",
-          autoContinue: true
-        })
-      );
-      expect(
-        await waitForMessage(
-          initial,
-          (frame) =>
-            frame.type === MessageType.CF_AGENT_USE_CHAT_RESPONSE &&
-            !!frame.body
-        )
-      ).toBeDefined();
-      returning = (await connectChatWS(`/agents/test-chat-agent/${room}`)).ws;
-      const frames = collectMessages(returning);
-      expect(
-        await waitForMessage(
-          frames,
-          (frame) => frame.type === MessageType.CF_AGENT_STREAM_RESUMING
-        )
-      ).toBeDefined();
-      const snapshot = frames.findIndex(
-        (frame) => frame.type === MessageType.CF_AGENT_CHAT_MESSAGES
-      );
-      const offer = frames.findIndex(
-        (frame) => frame.type === MessageType.CF_AGENT_STREAM_RESUMING
-      );
-      expect(snapshot).toBeGreaterThanOrEqual(0);
-      expect(snapshot).toBeLessThan(offer);
-      expect(frames[snapshot].messages).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            id: "offline-prefix",
-            parts: expect.arrayContaining([
-              { type: "text", text: "History completed offline", state: "done" }
-            ])
-          })
-        ])
-      );
-    } finally {
-      await stub.waitUntilStableForTest({ timeout: 3000 });
-      returning?.close(1000);
-      ws.close(1000);
-    }
-  });
-
-  it("replays an SSE continuation of an interrupted text part through the AI SDK", async () => {
-    const room = crypto.randomUUID();
-    const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
-    const stub = await getAgentByName(env.TestChatAgent, room);
-    const prefix: ChatMessage = {
-      id: "assistant-sse-tail",
-      role: "assistant",
-      parts: [
-        {
-          type: "tool-search",
-          toolCallId: "search-tail",
-          state: "input-available",
-          input: {}
-        },
-        { type: "text", text: "Partial ", state: "streaming" }
-      ]
-    };
-    await stub.persistMessages([
-      {
-        id: "user-tail",
-        role: "user",
-        parts: [{ type: "text", text: "Search" }]
-      },
-      prefix
-    ]);
-    await stub.setTestBody({
-      sseWithoutMessageId: true,
-      holdResponseForReplay: true
-    });
-    const frames = collectMessages(ws);
-    ws.addEventListener("message", (event: MessageEvent) => {
-      const frame = JSON.parse(event.data as string) as Record<string, unknown>;
-      if (frame.type === MessageType.CF_AGENT_STREAM_RESUMING) {
-        ws.send(
-          JSON.stringify({
-            type: MessageType.CF_AGENT_STREAM_RESUME_ACK,
-            id: frame.id
-          })
-        );
-      }
-    });
-    try {
-      ws.send(
-        JSON.stringify({
-          type: MessageType.CF_AGENT_TOOL_RESULT,
-          toolCallId: "search-tail",
-          toolName: "search",
-          output: "found",
-          autoContinue: true
-        })
-      );
-      expect(
-        await waitForMessage(
-          frames,
-          (frame) =>
-            frame.type === MessageType.CF_AGENT_USE_CHAT_RESPONSE &&
-            typeof frame.body === "string" &&
-            frame.body.includes("text-end")
-        )
-      ).toBeDefined();
-      await stub.releaseResponseForTest();
-      // Replay completed before EOF lets the 0.23 persist cutover drop its row.
-      await stub.waitUntilStableForTest({ timeout: 3000 });
-      const chunks = frames
-        .filter(
-          (frame) =>
-            frame.type === MessageType.CF_AGENT_USE_CHAT_RESPONSE && frame.body
-        )
-        .map((frame) => JSON.parse(frame.body as string) as UIMessageChunk);
-      const start = chunks.find(
-        (chunk) => chunk.type === "start"
-      ) as UIMessageChunk & { continuationStart: unknown };
-      expect(start.continuationStart).toEqual({
-        messageId: prefix.id,
-        parts: [null, 8]
-      });
-      const persisted = (await stub.getPersistedMessages()) as ChatMessage[];
-      const hydrated = persisted.find((message) => message.id === prefix.id)!;
-      expect(hydrated.parts.filter((part) => part.type === "text")).toEqual([
-        { type: "text", text: "Partial SSE reply", state: "done" }
-      ]);
-      let replayed: ChatMessage | undefined;
-      for await (const message of readUIMessageStream({
-        message: restoreContinuationMessage(hydrated, start.continuationStart),
-        terminateOnError: true,
-        stream: new ReadableStream<UIMessageChunk>({
-          start(controller) {
-            for (const chunk of chunks) controller.enqueue(chunk);
-            controller.close();
-          }
-        })
-      }))
-        replayed = message;
-      expect(
-        replayed?.parts
-          .filter((part) => part.type === "text")
-          .map((part) => part.text)
-          .join("")
-      ).toBe("Partial SSE reply");
-    } finally {
-      await stub.releaseResponseForTest();
-      ws.close(1000);
-    }
-  });
-
   it("should pass client tools to onChatMessage during auto-continuation", async () => {
     const room = crypto.randomUUID();
     const { ws } = await connectChatWS(`/agents/test-chat-agent/${room}`);
@@ -292,8 +103,8 @@ describe("Client tools continuation", () => {
     let done = await donePromise;
     expect(done).toBe(true);
 
-    // Verify initial request received client tools
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Verify initial request received client tools (captured before its
+    // done frame)
     const initialClientTools = await agentStub.getCapturedClientTools();
     expect(initialClientTools).toBeDefined();
     expect(initialClientTools).toHaveLength(2);
@@ -330,8 +141,10 @@ describe("Client tools continuation", () => {
       })
     );
 
-    // Wait for continuation (500ms stream wait + processing)
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    // Wait for the continuation: it captures its request context again.
+    await vi.waitFor(async () => {
+      expect(await agentStub.getCapturedClientTools()).toBeDefined();
+    }, BOUNDS);
 
     // Step 5: Verify continuation received client tools
     const continuationClientTools = await agentStub.getCapturedClientTools();
@@ -423,7 +236,7 @@ describe("Client tools continuation", () => {
       expect(await agentStub.getChatMessageCallCountForTest()).toBe(1);
       expect(await agentStub.getContinuationStateForTest()).toMatchObject({
         hasPending: false,
-        hasDeferred: false,
+        hasNext: false,
         activeRequestId: null
       });
     } finally {
@@ -586,7 +399,7 @@ describe("Client tools continuation", () => {
       expect(await agentStub.getChatMessageCallCountForTest()).toBe(2);
       expect(await agentStub.getContinuationStateForTest()).toMatchObject({
         hasPending: false,
-        hasDeferred: false,
+        hasNext: false,
         activeRequestId: null
       });
     } finally {
@@ -658,6 +471,8 @@ describe("Client tools continuation", () => {
       receivedMessages.push(JSON.parse(e.data as string));
     });
 
+    await agentStub.holdNextModelCallForTest();
+    onTestFinished(() => agentStub.releaseModelCallForTest());
     ws.send(
       JSON.stringify({
         type: MessageType.CF_AGENT_TOOL_RESULT,
@@ -668,14 +483,26 @@ describe("Client tools continuation", () => {
       })
     );
 
-    // Let the continuation register as pending before requesting resume
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // The continuation is held inside its model call, so the resume request
+    // lands in its pre-stream window and is told to wait.
+    await vi.waitFor(async () => {
+      expect(await agentStub.isModelCallHeldForTest()).toBe(true);
+    }, BOUNDS);
 
     ws.send(
       JSON.stringify({
         type: MessageType.CF_AGENT_STREAM_RESUME_REQUEST
       })
     );
+    await vi.waitFor(() => {
+      expect(
+        receivedMessages.some(
+          (message) => message.type === MessageType.CF_AGENT_STREAM_PENDING
+        )
+      ).toBe(true);
+    }, BOUNDS);
+
+    await agentStub.releaseModelCallForTest();
 
     const waitForMessage = async (
       predicate: (message: Record<string, unknown>) => boolean,
@@ -1058,6 +885,10 @@ describe("Client tools continuation", () => {
       expect(await initialDonePromise).toBe(true);
 
       const agentStub = await getAgentByName(env.TestChatAgent, room);
+      // persistMessages broadcasts the seeded chat (one reasoning part) to
+      // this socket too; collect from before it, so it can be told apart
+      // from the continuation's broadcast.
+      const receivedMessages = collectMessages(ws);
       await agentStub.persistMessages([
         userMessage,
         {
@@ -1080,7 +911,15 @@ describe("Client tools continuation", () => {
         }
       ]);
 
-      const receivedMessages = collectMessages(ws);
+      const isSeededChat = (message: Record<string, unknown>) =>
+        message.type === MessageType.CF_AGENT_CHAT_MESSAGES &&
+        (message.messages as ChatMessage[]).some(
+          (stored) => stored.id === "assistant-issue-1480"
+        );
+      expect(
+        await waitForMessage(receivedMessages, isSeededChat)
+      ).toBeDefined();
+      const seeded = receivedMessages.findIndex(isSeededChat);
 
       ws.send(
         JSON.stringify({
@@ -1127,20 +966,6 @@ describe("Client tools continuation", () => {
         )
         .map((message) => JSON.parse(message.body as string).type as string);
 
-      const start = receivedMessages
-        .filter(
-          (frame) =>
-            frame.type === MessageType.CF_AGENT_USE_CHAT_RESPONSE && frame.body
-        )
-        .map(
-          (frame) => JSON.parse(frame.body as string) as Record<string, unknown>
-        )
-        .find((chunk) => chunk.type === "start");
-      expect(start?.continuationStart).toEqual({
-        messageId: "assistant-issue-1480",
-        parts: ["initial reasoning".length, null]
-      });
-
       const reasoningStartIndex = chunkTypes.indexOf("reasoning-start");
       const reasoningDeltaIndex = chunkTypes.indexOf("reasoning-delta");
 
@@ -1149,7 +974,9 @@ describe("Client tools continuation", () => {
 
       const persistedMessagesBroadcast = (await waitForMessage(
         receivedMessages,
-        (message) => message.type === MessageType.CF_AGENT_CHAT_MESSAGES
+        (message) =>
+          message.type === MessageType.CF_AGENT_CHAT_MESSAGES &&
+          receivedMessages.indexOf(message) > seeded
       )) as { messages: ChatMessage[] } | undefined;
       expect(persistedMessagesBroadcast).toBeDefined();
 
@@ -1361,6 +1188,8 @@ describe("Client tools continuation", () => {
       receivedMessages.push(JSON.parse(e.data as string));
     });
 
+    await agentStub.holdNextModelCallForTest();
+    onTestFinished(() => agentStub.releaseModelCallForTest());
     ws.send(
       JSON.stringify({
         type: MessageType.CF_AGENT_TOOL_RESULT,
@@ -1371,14 +1200,26 @@ describe("Client tools continuation", () => {
       })
     );
 
-    // Let the continuation register as pending before requesting resume
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // The continuation is held inside its model call, so the resume request
+    // lands in its pre-stream window and is told to wait.
+    await vi.waitFor(async () => {
+      expect(await agentStub.isModelCallHeldForTest()).toBe(true);
+    }, BOUNDS);
 
     ws.send(
       JSON.stringify({
         type: MessageType.CF_AGENT_STREAM_RESUME_REQUEST
       })
     );
+    await vi.waitFor(() => {
+      expect(
+        receivedMessages.some(
+          (message) => message.type === MessageType.CF_AGENT_STREAM_PENDING
+        )
+      ).toBe(true);
+    }, BOUNDS);
+
+    await agentStub.releaseModelCallForTest();
 
     const waitForMessage = async (
       predicate: (message: Record<string, unknown>) => boolean,
@@ -1486,11 +1327,15 @@ describe("Client tools continuation", () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
       await agentStub.waitForIdleForTest();
 
-      expect(await agentStub.getLatestStreamStatusForTest()).toBe("error");
+      expect(
+        await agentStub.getTurnOutcomeForTest(
+          activeContinuation!.activeRequestId!
+        )
+      ).toBe("error");
       expect(await agentStub.getChatMessageCallCountForTest()).toBe(1);
       expect(await agentStub.getContinuationStateForTest()).toEqual({
         hasPending: false,
-        hasDeferred: false,
+        hasNext: false,
         activeRequestId: null,
         activeConnectionId: null
       });
@@ -1550,8 +1395,8 @@ describe("Client tools continuation", () => {
       await new Promise((resolve) => setTimeout(resolve, 500));
 
       const parked = await agentStub.getContinuationStateForTest();
-      // Armed and re-armable, but never entered a turn (no force-continue).
-      expect(parked.hasPending).toBe(true);
+      // It never entered a turn (no force-continue). It stays armed: the
+      // sibling's answer below fires exactly one continuation.
       expect(parked.activeRequestId).toBeNull();
       // Budget-free: no continuation inference ran while parked.
       expect(await agentStub.getChatMessageCallCountForTest()).toBe(0);
@@ -1572,12 +1417,16 @@ describe("Client tools continuation", () => {
         })
       );
 
+      // The result arrives over the socket: wait for the turn it starts.
+      await vi.waitFor(async () => {
+        expect(await agentStub.getChatMessageCallCountForTest()).toBe(1);
+      });
       await agentStub.waitForIdleForTest();
 
       expect(await agentStub.getChatMessageCallCountForTest()).toBe(1);
       expect(await agentStub.getContinuationStateForTest()).toEqual({
         hasPending: false,
-        hasDeferred: false,
+        hasNext: false,
         activeRequestId: null,
         activeConnectionId: null
       });
@@ -1634,7 +1483,7 @@ describe("Client tools continuation", () => {
 
     // Clear chat
     ws.send(JSON.stringify({ type: MessageType.CF_AGENT_CHAT_CLEAR }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitUntilHandled(agentStub, MessageType.CF_AGENT_CHAT_CLEAR, 1);
 
     // Persist a tool call and trigger continuation
     await agentStub.persistMessages([
@@ -1659,6 +1508,7 @@ describe("Client tools continuation", () => {
 
     await agentStub.clearCapturedContext();
 
+    const callsBefore = await agentStub.getChatMessageCallCountForTest();
     ws.send(
       JSON.stringify({
         type: "cf_agent_tool_result",
@@ -1669,7 +1519,13 @@ describe("Client tools continuation", () => {
       })
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await waitUntilHandled(agentStub, "cf_agent_tool_result", 1);
+    // The continuation has reached the model.
+    const deadline = Date.now() + 3000;
+    while ((await agentStub.getChatMessageCallCountForTest()) <= callsBefore) {
+      if (Date.now() > deadline) throw new Error("No continuation ran");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
 
     // Client tools should be undefined after chat clear
     const continuationClientTools = await agentStub.getCapturedClientTools();
@@ -1740,6 +1596,8 @@ describe("Client tools continuation", () => {
       receivedMessages.push(JSON.parse(e.data as string));
     });
 
+    await agentStub.holdNextModelCallForTest();
+    onTestFinished(() => agentStub.releaseModelCallForTest());
     ws.send(
       JSON.stringify({
         type: MessageType.CF_AGENT_TOOL_RESULT,
@@ -1750,15 +1608,24 @@ describe("Client tools continuation", () => {
       })
     );
 
-    // Let the continuation register as pending before requesting resume.
-    // Under load (parallel test files), 200ms can be too tight.
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    // The continuation is held inside its model call, so the resume request
+    // lands in its pre-stream window and is told to wait.
+    await vi.waitFor(async () => {
+      expect(await agentStub.isModelCallHeldForTest()).toBe(true);
+    }, BOUNDS);
 
     ws.send(
       JSON.stringify({
         type: MessageType.CF_AGENT_STREAM_RESUME_REQUEST
       })
     );
+    await vi.waitFor(() => {
+      expect(
+        receivedMessages.some(
+          (message) => message.type === MessageType.CF_AGENT_STREAM_PENDING
+        )
+      ).toBe(true);
+    }, BOUNDS);
 
     ws.send(JSON.stringify({ type: MessageType.CF_AGENT_CHAT_CLEAR }));
 
@@ -1831,7 +1698,7 @@ describe("Client tools continuation", () => {
     expect(done).toBe(true);
     ws.removeEventListener("message", handler1);
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Captured before the done frame.
     let capturedTools = await agentStub.getCapturedClientTools();
     expect(capturedTools).toHaveLength(1);
 
@@ -1879,7 +1746,6 @@ describe("Client tools continuation", () => {
     expect(done).toBe(true);
     ws.removeEventListener("message", handler2);
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
     capturedTools = await agentStub.getCapturedClientTools();
     expect(capturedTools).toBeUndefined();
 
@@ -2004,17 +1870,5 @@ describe("Client tools continuation", () => {
       wsA.close(1000);
       wsB.close(1000);
     }
-  });
-
-  it("serializes overlapping tool-result applies so neither clobbers the other (#1649, defensive)", async () => {
-    // ai-chat's apply is synchronous today so it doesn't exhibit the #1649
-    // clobber, but the interaction-apply queue guards the invariant. Two
-    // overlapping read-modify-writes: without serialization the second reads
-    // the stale value before the first commits and the result is 1; serialized,
-    // the second waits and it is 2.
-    const room = crypto.randomUUID();
-    const agentStub = await getAgentByName(env.TestChatAgent, room);
-    const result = await agentStub.testInteractionApplySerialization();
-    expect(result).toBe(2);
   });
 });

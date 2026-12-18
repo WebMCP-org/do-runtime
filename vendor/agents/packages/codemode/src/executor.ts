@@ -42,7 +42,7 @@ const PAUSE_SENTINEL_LITERAL = "__CODEMODE_PAUSE__";
  * Dynamically-loaded Workers and the RPC `Fetcher` stubs returned by
  * `getEntrypoint()` own native handles. Left to GC, they can be finalized
  * after the isolate's destruction queue has closed — under the
- * `@cloudflare/vitest-pool-workers` teardown matrix this trips a fatal
+ * `@cloudflare/vitest-plugin` teardown matrix this trips a fatal
  * workerd assertion ("tried to defer destruction during isolate shutdown")
  * that kills the worker. Disposing them eagerly releases the handle while the
  * isolate is still alive. Disposal must never mask the execution result, so
@@ -371,7 +371,16 @@ export class DynamicWorkerExecutor implements Executor {
       "Promise",
       "setTimeout",
       "Error",
-      "console"
+      "String",
+      "console",
+      "Object",
+      "Proxy",
+      "JSON",
+      "Math",
+      "Uint8Array",
+      "ArrayBuffer",
+      "btoa",
+      "atob"
     ]);
     const VALID_IDENT = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
     const seenNames = new Set<string>();
@@ -496,7 +505,8 @@ export class DynamicWorkerExecutor implements Executor {
       ...preludeInits,
       "",
       "    try {",
-      "      const result = await Promise.race([",
+      "      return {",
+      "        result: await Promise.race([",
       "        ("
     ]
       .concat([normalized])
@@ -505,10 +515,11 @@ export class DynamicWorkerExecutor implements Executor {
         '        new Promise((_, reject) => setTimeout(() => reject(new Error("Execution timed out")), ' +
           timeoutMs +
           "))",
-        "      ]);",
-        "      return { result, logs: __logs };",
+        "        ]),",
+        "        logs: __logs",
+        "      };",
         "    } catch (err) {",
-        "      return { result: undefined, error: err.message, logs: __logs };",
+        "      return { result: undefined, error: err instanceof Error ? err.message : String(err), logs: __logs };",
         "    }",
         "  }",
         "}"
@@ -585,7 +596,7 @@ export class DynamicWorkerExecutor implements Executor {
     // `worker` (the loaded child Worker) and `entrypoint` (its RPC stub) own
     // native handles. Dispose both once `evaluate` settles so they are not left
     // for GC — a finalize during isolate shutdown trips a fatal workerd
-    // assertion under vitest-pool-workers (see `disposeQuietly`).
+    // assertion under the Vitest plugin (see `disposeQuietly`).
     try {
       const entrypoint = worker.getEntrypoint() as unknown as {
         evaluate(

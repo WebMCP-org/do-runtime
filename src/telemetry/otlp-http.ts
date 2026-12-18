@@ -2,6 +2,7 @@ import {
   ROOT_CONTEXT,
   SpanStatusCode,
   TraceFlags,
+  isSpanContextValid,
   trace,
   type Span,
 } from "@opentelemetry/api";
@@ -139,6 +140,12 @@ class OtelWorkerSpan implements WorkerSpanRecorder {
 
   spanContext() {
     return this.span.spanContext();
+  }
+
+  addLink({ context }: TracingSpanLink): void {
+    // The host policy admits attributes on spans only. Link attributes would
+    // bypass its finalization step, so only export the validated identity.
+    if (isSpanContextValid(context)) this.span.addLink({ context });
   }
 
   setAttribute(key: string, value: Parameters<WorkerSpanRecorder["setAttribute"]>[1]): void {
