@@ -2251,6 +2251,7 @@ export class Think<
         set: (messages) => this.#transcript.replace(messages),
         transform: (message) => message as unknown as UIMessage,
         intercept: async (event) => {
+          this.#transcript.noteSessionChange();
           switch (event.type) {
             case "append":
               // An append under the view's tail extends it in place; a

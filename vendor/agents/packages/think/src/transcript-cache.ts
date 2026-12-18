@@ -123,6 +123,13 @@ export class ThinkTranscriptCache {
     this.#host = host;
   }
 
+  // A session write can patch the mirror while a snapshot is in flight.
+  // Read again rather than overwriting that change with the older view.
+  #revision = 0;
+  noteSessionChange(): void {
+    this.#revision++;
+  }
+
   /** Replace the cache with a durable storage snapshot. */
   replace(messages: UIMessage[]): UIMessage[] {
     this.messages = messages;
@@ -193,6 +200,7 @@ export class ThinkTranscriptCache {
    * `getHistory()` still reads the full path.
    */
   async sync(): Promise<UIMessage[]> {
+    const revision = this.#revision;
     // A refresh that throws leaves the cache unreliable until the next one.
     this.coversActivePath = false;
     this.#windowCurrent = false;
@@ -201,13 +209,16 @@ export class ThinkTranscriptCache {
     if (!Number.isFinite(budget) || budget <= 0) {
       this.lastHydration = null;
       this.#lastWindowedEmit = null;
-      const full = this.replace(await this.#host.readAll());
+      const full = await this.#host.readAll();
+      if (revision !== this.#revision) return this.sync();
+      this.replace(full);
       this.coversActivePath = true;
       this.#host.refreshed();
       return full;
     }
 
     const recent = await this.#host.readRecent(budget);
+    if (revision !== this.#revision) return this.sync();
     this.lastHydration = {
       truncated: recent.truncated,
       totalContentBytes: recent.totalContentBytes,

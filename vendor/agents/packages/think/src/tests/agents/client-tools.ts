@@ -1238,6 +1238,30 @@ export class ThinkClientToolsAgent extends Think {
     await this._responseHookGate;
   }
 
+  private _resumeRead = new LatchForTest();
+  private _refresh?: Promise<UIMessage[]>;
+
+  /** Hold a transcript snapshot across a later session write. */
+  async holdTranscriptReadForTest(): Promise<void> {
+    const read = this.session.getRecentHistory.bind(this.session);
+    const captured = new LatchForTest();
+    this.session.getRecentHistory = async (...args) => {
+      this.session.getRecentHistory = read;
+      const snapshot = await read(...args);
+      captured.open();
+      await this._resumeRead.wait();
+      return snapshot;
+    };
+    this._refresh = this.syncMessagesFromStorage();
+    await captured.wait();
+  }
+
+  async finishTranscriptReadForTest(): Promise<string[]> {
+    this._resumeRead.open();
+    await this._refresh;
+    return this.messages.map((message) => message.id);
+  }
+
   async getResponseLog(): Promise<ChatResponseResult[]> {
     return this._responseLog;
   }

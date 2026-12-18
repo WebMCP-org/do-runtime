@@ -6835,7 +6835,8 @@ describe("Think — messageConcurrency", () => {
     await waitForActiveTurn(agent);
 
     // The second request queues behind the first; the user stops it there.
-    const request2 = sendChatRequest(ws, [makeUserMessage("Second")]);
+    const question = makeUserMessage("Second");
+    const request2 = sendChatRequest(ws, [question]);
     const done2 = waitForDoneId(ws, request2, 10000);
     await waitUntil(
       async () =>
@@ -6849,6 +6850,8 @@ describe("Think — messageConcurrency", () => {
       JSON.stringify({ type: "cf_agent_chat_request_cancel", id: request2 })
     );
     await handled(agent, "cf_agent_chat_request_cancel");
+    // A read begun now can finish after the queued question is stored.
+    await agent.holdTranscriptReadForTest();
     await agent.releaseSlowStreamForTest();
 
     expect((await done1).at(-1)?.outcome).toBe("completed");
@@ -6861,6 +6864,10 @@ describe("Think — messageConcurrency", () => {
     const messages = (await agent.getMessages()) as UIMessage[];
     expect(messages.filter((m) => m.role === "assistant")).toHaveLength(1);
 
+    expect(messages.at(-1)?.id).toBe(question.id);
+    expect(await agent.finishTranscriptReadForTest()).toEqual(
+      messages.map((message) => message.id)
+    );
     await closeWS(ws);
   });
 
