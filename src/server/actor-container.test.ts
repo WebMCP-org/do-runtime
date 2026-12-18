@@ -994,6 +994,34 @@ describe("the composition", () => {
     },
   );
 
+  test.each(["before", "during"])(
+    "a callback rejected %s admission leaves the actor's abort reason untouched",
+    async (phase) => {
+      const retained = Promise.withResolvers<Pick<Counter, "armThenThrow">>();
+      const facets = new RecordingFacetHost();
+      facets.start = () => ({
+        stub: Promise.resolve({ reenter: retained.resolve }),
+        broken: new Promise<never>(() => {}),
+      });
+      const { container, stub } = await counterContainer({ ports: { ...options().ports, facets } });
+      const time = Date.now() + 60_000;
+      await stub.reenterThroughFacet("callback", time, "sync");
+      const target = await retained.promise;
+      const call = () => target.armThenThrow(time, "sync");
+      await expect(call()).rejects.toMatchObject({
+        message: "thrown sync",
+        durableObjectId: container.state.id.toString(),
+      });
+
+      // run() checks for shutdown both before and after waiting for the input gate.
+      const pending = phase === "during" ? call() : undefined;
+      container.abort("actor discarded");
+      const reason = await container.onBroken.catch((error: unknown) => error);
+      await expect(pending ?? call()).rejects.toBe(reason);
+      expect(reason).not.toHaveProperty("durableObjectId");
+    },
+  );
+
   test("ctx.id is derived from the name under the host's unique key", async () => {
     const a = await createActorContainer(options({ id: "alice" }));
     const b = await createActorContainer(options({ id: "alice" }));

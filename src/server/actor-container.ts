@@ -1512,19 +1512,22 @@ class ActorContainerImpl implements ActorContainer {
    * discovery lazy for Cap'n Web's property-path dispatch.
    */
   bindReentryTarget<T extends object>(target: T): T {
-    const invoke = this.#ctx.makeReentryCallback(
-      async (_lock, property: string | symbol, args: unknown[]): Promise<unknown> => {
-        const value: unknown = Reflect.get(target, property, target);
-        if (typeof value !== "function") {
-          throw new TypeError(`This RPC callback has no method ${String(property)}.`);
-        }
-        // ← workerd 0b348c30b: an exception waits for the output gate as a result does.
-        try {
-          return await Reflect.apply(value as (...rest: unknown[]) => unknown, target, args);
-        } finally {
-          await this.#ctx.waitForOutputLocks();
-        }
-      },
+    const dispatch = async (property: string | symbol, args: unknown[]): Promise<unknown> => {
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value !== "function") {
+        throw new TypeError(`This RPC callback has no method ${String(property)}.`);
+      }
+      // ← workerd 0b348c30b: an exception waits for the output gate as a result does.
+      try {
+        return await Reflect.apply(value as (...rest: unknown[]) => unknown, target, args);
+      } finally {
+        await this.#ctx.waitForOutputLocks();
+      }
+    };
+    // ← workerd 05423555c. Only failures after admission belong to this target.
+    // A refused re-entry may carry the actor's shared onBroken reason.
+    const invoke = this.#ctx.makeReentryCallback((_lock, ...args: Parameters<typeof dispatch>) =>
+      dispatch(...args).catch(this.#throwRpcException),
     );
     const bound = new Map<string | symbol, unknown>();
     return new Proxy(target, {
@@ -1533,8 +1536,7 @@ class ActorContainerImpl implements ActorContainer {
         if (typeof value !== "function") return value;
         const cached = bound.get(property);
         if (cached !== undefined) return cached;
-        const callback = (...args: unknown[]): Promise<unknown> =>
-          invoke(property, args).catch(this.#throwRpcException);
+        const callback = (...args: unknown[]): Promise<unknown> => invoke(property, args);
         bound.set(property, callback);
         return callback;
       },
