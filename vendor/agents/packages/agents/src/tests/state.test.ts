@@ -465,6 +465,30 @@ describe("state management", () => {
       );
     });
 
+    it("reports an oversized migration without caching it or losing the old row", async () => {
+      await withCapabilityHarness(async ({ install }) => {
+        const seeded = install(new State<string>());
+        await seeded.lifecycle.start();
+        seeded.capability.set("old");
+
+        let corrected = false;
+        const { capability } = install(
+          new State<string>({
+            migratePersistedState: (stored) =>
+              corrected ? `recovered ${stored}` : "x".repeat(9_000_000)
+          })
+        );
+        expect(() => capability.get()).toThrow(
+          /SQLITE_TOOBIG.*8 MiB in production/
+        );
+        corrected = true;
+        expect(capability.get()).toBe("recovered old");
+        expect(install(new State<string>()).capability.get()).toBe(
+          "recovered old"
+        );
+      });
+    });
+
     // Vendor divergence: the hook runs on State's own load path, so direct
     // capability readers (WebSockets.sendState/broadcastState) see it too.
     it("migrates losslessly inside the State capability's get()", async () => {

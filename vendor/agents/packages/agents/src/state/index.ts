@@ -156,13 +156,7 @@ export class State<T = unknown> extends LifecycleCapability {
       if (migrate) {
         const parsed: unknown = JSON.parse(result[0].state ?? "null");
         const migrated = migrate(parsed);
-        if (migrated !== parsed) {
-          this.lifecycle.storage.sql.exec(
-            "INSERT OR REPLACE INTO cf_agents_state (id, state) VALUES (?, ?)",
-            STATE_ROW_ID,
-            JSON.stringify(migrated)
-          );
-        }
+        if (migrated !== parsed) this.#persist(migrated);
         this.#state = migrated;
         return migrated;
       }
@@ -223,20 +217,7 @@ export class State<T = unknown> extends LifecycleCapability {
     // Persist first, cache second: a value that fails to serialize or to
     // write must not be served by later get() calls. Row existence in
     // cf_agents_state is the signal that state was set.
-    const serialized = JSON.stringify(nextState);
-    const write =
-      "INSERT OR REPLACE INTO cf_agents_state (id, state) VALUES (?, ?)";
-    try {
-      this.lifecycle.storage.sql.exec(write, STATE_ROW_ID, serialized);
-    } catch (error) {
-      // A state larger than one row fails with SQLITE_TOOBIG: SqlError says
-      // which limit that is. Anything else is rethrown as it is, so flags
-      // such as `retryable` and `overloaded` stay on the error.
-      if (error instanceof Error && error.message.includes("SQLITE_TOOBIG")) {
-        throw new SqlError(write, error);
-      }
-      throw error;
-    }
+    this.#persist(nextState);
     this.#state = nextState;
 
     let pending: void | Promise<void>;
@@ -254,6 +235,24 @@ export class State<T = unknown> extends LifecycleCapability {
       void Promise.resolve(pending).catch((error) => {
         console.error("State onChanged hook failed:", error);
       });
+    }
+  }
+
+  // Hydration shares the write and error handling, without firing change hooks.
+  #persist(nextState: T): void {
+    const serialized = JSON.stringify(nextState);
+    const write =
+      "INSERT OR REPLACE INTO cf_agents_state (id, state) VALUES (?, ?)";
+    try {
+      this.lifecycle.storage.sql.exec(write, STATE_ROW_ID, serialized);
+    } catch (error) {
+      // A state larger than one row fails with SQLITE_TOOBIG: SqlError says
+      // which limit that is. Anything else is rethrown as it is, so flags
+      // such as `retryable` and `overloaded` stay on the error.
+      if (error instanceof Error && error.message.includes("SQLITE_TOOBIG")) {
+        throw new SqlError(write, error);
+      }
+      throw error;
     }
   }
 }
