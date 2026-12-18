@@ -42,6 +42,48 @@ async function waitForNoAlarm(stub: DurableObjectStub<ThinkHarnessTestObject>) {
 }
 
 describe("ThinkHarness turns", () => {
+  it.each([
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    undefined
+  ])(
+    "runs a durable submission under its own native parent %s, ignoring input metadata",
+    async (parent) => {
+      const stub = fresh();
+      const turns: Array<string | undefined> = [];
+      const savedParents: Array<string | undefined> = [];
+      const receipt = await runInDurableObject(
+        stub,
+        async (instance: ThinkHarnessTestObject, state) => {
+          let active: string | undefined;
+          instance.harness.chatDeps("", {
+            kv: state.storage.kv,
+            captureTraceparent: () => parent,
+            runSubmission: (saved, run) => {
+              savedParents.push(saved);
+              active = saved;
+              return run();
+            },
+            span(name, _phase, _attributes, run) {
+              if (name === "chat_turn") turns.push(active);
+              return run();
+            }
+          });
+          return instance.harness.submit("hello", {
+            submission: true,
+            metadata: {
+              traceparent:
+                "00-7c369c69e4d9441c957731aa4fe542e1-632d5c281b8591ab-01"
+            }
+          });
+        }
+      );
+      await runDurableObjectAlarm(stub);
+      expect((await stub.wait(receipt.operationId)).status).toBe("done");
+      expect(savedParents).toEqual([parent]);
+      expect(turns).toEqual([parent]);
+    }
+  );
+
   // As the AI SDK gives a call the request of the step that made it: the
   // history, then the turn's earlier steps (step one's call and result).
   it("gives a tool the earlier steps of the turn in its messages", async () => {

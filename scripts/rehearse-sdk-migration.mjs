@@ -678,6 +678,9 @@ async function exercise(Think, Agent, label, facet, dump, Next = Future) {
           submissionIds,
         );
         assert.equal(ambientParents.length, 2);
+        // The released fork wrote its native carrier separately from user
+        // metadata. Both paths must survive a cold wake without trusting it.
+        if (!upstream) assert.deepEqual(ambientParents, [parent, parent]);
         assert.deepEqual(modelParents, [migratedParent, freshParent]);
         for (const [index, sub] of settled.submissions.entries()) {
           assert.equal(sub.status, "completed");

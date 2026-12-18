@@ -674,6 +674,8 @@ class ModelCallError extends Error {
 
 /** An operation's input, as its run keeps it. */
 type OperationRunInput = {
+  /** Captured by the host at admission, never read from the client's messages. */
+  readonly submissionTraceparent?: string;
   readonly input: OperationInput;
   readonly source: "client" | "server";
   /**
@@ -1093,6 +1095,9 @@ type ChatHostDeps = Pick<
   ChatDeps,
   "kv" | "emit" | "transcript" | "heldMessages" | "heldIsWhole" | "span"
 > & {
+  /** A submission starts from an alarm, outside its caller's trace. */
+  readonly captureTraceparent?: () => string | undefined;
+  readonly runSubmission?: <T>(parent: string | undefined, work: () => T) => T;
   readonly webSockets?: NonNullable<ChatDeps["webSockets"]> & {
     observed?(): boolean;
   };
@@ -2024,8 +2029,12 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
         JSON.stringify(options.clientTools)
       );
     }
+    const parent = options.submission
+      ? this.#chatHosts.get(session)?.captureTraceparent?.()
+      : undefined;
     const stored: OperationRunInput = {
       input,
+      ...(parent && { submissionTraceparent: parent }),
       source: options.source ?? "server",
       ...(options.body !== undefined && { body: options.body })
     };
@@ -2100,6 +2109,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
       readonly startedAt?: number;
       /** The turn is a submission's: its key and metadata. */
       readonly submission?: {
+        readonly traceparent?: string;
         readonly idempotencyKey?: string;
         readonly metadata?: Record<string, TaskJson>;
       };
@@ -2128,6 +2138,9 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
       : undefined;
     const stored: OperationRunInput = {
       input: { kind: "continue" },
+      ...(turn.submission?.traceparent && {
+        submissionTraceparent: turn.submission.traceparent
+      }),
       source: "server",
       ...(carriedAt !== undefined && { carriedAt })
     };
@@ -2195,6 +2208,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
       readonly operationId: string;
       readonly state: "queued" | "done" | "failed" | "aborted";
       readonly messages: readonly UIMessage[];
+      readonly traceparent?: string;
       readonly idempotencyKey?: string;
       readonly metadata?: Record<string, TaskJson>;
       readonly createdAt: number;
@@ -2211,6 +2225,9 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
     const { state, messageId } = submission;
     const stored: OperationRunInput = {
       input: { kind: "messages", messages: [...submission.messages] },
+      ...(submission.traceparent && {
+        submissionTraceparent: submission.traceparent
+      }),
       source: "server"
     };
     const outcome: OperationOutcome | undefined =
@@ -3729,6 +3746,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
               return { getConnections: () => sockets.getConnections() };
             },
             ...(host?.emit && { emit: host.emit }),
+            ...(host?.span && { span: host.span }),
             // The list a turn sends with its end is the host's view of the
             // chat too, when it keeps one (its window).
             ...(host?.transcript && { transcript: host.transcript }),
@@ -3784,7 +3802,11 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
         let result: Awaited<ReturnType<typeof turn>>;
         try {
           turned = true;
-          result = await turn(input, run);
+          result = await (submission && host?.runSubmission
+            ? host.runSubmission(stored.submissionTraceparent, () =>
+                turn(input, run)
+              )
+            : turn(input, run));
         } finally {
           if (pinned) {
             await this.#handle(session).internal_setConfig(

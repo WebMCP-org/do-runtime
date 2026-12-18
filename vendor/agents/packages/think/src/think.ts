@@ -13,6 +13,7 @@ export {
   type WorkspacePdfText,
   type WorkspaceReadMediaOptions
 } from "./workspace-read";
+import * as workerRuntime from "cloudflare:workers";
 import { defaultAttachmentText, deliverReplyAttachments } from "./attachments";
 import type {
   ActionApprovalDescriptor,
@@ -775,6 +776,13 @@ function submissionStatus(
         : "error";
   }
 }
+
+// Browser hosts can hand a native trace across a submission's alarm.
+// Standard Workers omit these optional host functions.
+const submissionTracing = workerRuntime as typeof workerRuntime & {
+  captureWorkerTraceparent?: () => string | undefined;
+  withWorkerTraceparent?: <T>(parent: string | undefined, work: () => T) => T;
+};
 
 /** The Tasks definition think@0.24.0 ran a chat turn under. */
 const RELEASED_CHAT_TURN_DEFINITION = "__cf_internal_chat_turn";
@@ -3045,6 +3053,7 @@ export class Think<
         // field by field, as 0.24's own move of these rows did.
         const metadata = legacySubmissionAppMetadata(row);
         const submission = {
+          ...(row.traceparent && { traceparent: row.traceparent }),
           ...(row.idempotency_key !== null && {
             idempotencyKey: row.idempotency_key
           }),
@@ -6397,19 +6406,20 @@ export class Think<
         );
       }
     }
-    const receipt = await this.harness
-      .session()
-      .submit(stampTurnContext(messages, options?.channel), {
-        ...(options?.submissionId !== undefined && {
-          operationId: options.submissionId
-        }),
-        submission: true,
-        // An empty key is no key, as in 0.24.
-        ...(options?.idempotencyKey && {
-          idempotencyKey: options.idempotencyKey
-        }),
-        ...(metadata !== undefined && { metadata })
-      });
+    const receipt = await this._withAgentSpan(
+      "accept_chat_submission",
+      "submission",
+      {},
+      () =>
+        this.harness
+          .session()
+          .submit(stampTurnContext(messages, options?.channel), {
+            ...(submissionId !== undefined && { operationId: submissionId }),
+            submission: true,
+            ...(idempotencyKey && { idempotencyKey }),
+            ...(metadata !== undefined && { metadata })
+          })
+    );
     const inspection = await this.inspectSubmission(receipt.operationId);
     return {
       ...(inspection ?? {
@@ -8426,6 +8436,35 @@ export class Think<
   #chatHostDeps() {
     return {
       kv: this.ctx.storage.kv,
+      captureTraceparent: submissionTracing.captureWorkerTraceparent,
+      runSubmission: <T>(parent: string | undefined, work: () => T) => {
+        const run = () =>
+          this._withAgentSpan(
+            "execute_chat_submission",
+            "submission",
+            {},
+            work
+          );
+        return parent && submissionTracing.withWorkerTraceparent
+          ? submissionTracing.withWorkerTraceparent(parent, run)
+          : run();
+      },
+      span: <T>(
+        name: string,
+        phase: string,
+        attributes: Readonly<
+          Record<string, string | number | boolean | undefined>
+        >,
+        run: () => T
+      ) => {
+        const given: Record<string, string | number | boolean> = {
+          "cloudflare.agents.component": "think"
+        };
+        for (const [key, value] of Object.entries(attributes)) {
+          if (value !== undefined) given[key] = value;
+        }
+        return this._withAgentSpan(name, phase, given, run);
+      },
       // The list a tab is sent by the shared dispatch (a request that
       // ended while its tab was away) is this agent's view of the chat
       // too, bounded by `hydrationByteBudget`, never the whole transcript.

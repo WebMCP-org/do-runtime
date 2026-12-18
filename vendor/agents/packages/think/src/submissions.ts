@@ -117,6 +117,8 @@ export type SubmissionProgress = {
 /** A row of the retired `cf_think_submissions` table. */
 export type LegacySubmissionRow = {
   submission_id: string;
+  /** Native carrier in the browser fork, separate from metadata_json. */
+  traceparent?: string | null;
   idempotency_key: string | null;
   request_id: string | null;
   stream_id: string | null;
