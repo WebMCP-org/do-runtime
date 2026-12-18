@@ -1,6 +1,6 @@
 # Agents 0.32 to 0.37 review, December 16, 2026
 
-**This review led to the Agents 0.34.1 checkpoint.** See the [0.37 integration](../../../../docs/cloudflare-sync-2026-12-17.md) for the current status.
+**This review led to the Agents 0.34.1 checkpoint.** See the [0.37.1 comparison](../../../../docs/cloudflare-sync-2026-12-18.md#reproduce-the-upstream-comparison) for the current status.
 The [integration report](../../../../docs/cloudflare-sync-2026-12-16.md)
 records the changes, tests against Rook, and migration results for 0.35.1
 and 0.37.0. The comparisons and original review plan below describe the
@@ -9,7 +9,7 @@ Recompute overlap against the new pin before the next integration.
 
 The [upstream range](https://github.com/cloudflare/agents/compare/be1749221ab3efc8be4e976d8e7d8344d1446032...c0b41c0c2c0b839eb3232860bf87afc0134960d6)
 ends at the commit behind the annotated `agents@0.37.0` tag.
-The [triage ledger](agents-0.37-triage.csv) covers 990 unique commits, including
+The first 990 rows of the [triage ledger](agents-0.37-triage.csv) cover this range, including
 three merges. Of these, 814 touch at least one of the six upstream package
 paths and 592 touch a path where our fork differs from 0.32. The ledger
 assigns each SHA to the first release containing it. Paths are relative to
@@ -17,6 +17,7 @@ the first parent, with renames counted as delete/add. Fork overlap includes
 deliberate omissions. Most recommendations come from the paths. The 40
 review notes identify specific comparisons or tests to make. The ledger records
 initial triage. The implementation and test results supersede those plans.
+The last five rows cover 0.37.1 and are excluded from the counts here.
 
 ## How much will need reconciling?
 

@@ -23,8 +23,9 @@ obsolete entries. Check the built exports as well as the TypeScript source.
 ## Storage and execution
 
 - **Application state.** Agent calls `migratePersistedState` before caching
-  parsed state. A changed value is written silently. A failed parse or
-  migration leaves the original row untouched and permits a retry. A host
+  parsed state. A changed value uses the normal write path without firing
+  change hooks. An oversized result raises the same `SQLITE_TOOBIG` diagnostic.
+  A failed parse, migration or write leaves the old row available for retry. A host
   hook after hydration would be too late. Keep until upstream offers lossless
   hydration. See `state.test.ts`, `schema-and-state-optimization.test.ts`
   and the independent State capability suite.
@@ -145,7 +146,8 @@ obsolete entries. Check the built exports as well as the TypeScript source.
   and completion signals. See `voice-input.test.ts`.
 - **Tool schemas.** Codemode exposes a framework-independent printer and
   shares it with the tool adapters. Rook needs compact, valid types for open
-  objects, intersections, malformed branches and cyclic inputs. Retire when
+  objects, intersections, malformed branches and cyclic inputs. The MCP test
+  snapshot includes `[key: string]: unknown` on both open objects. Retire when
   upstream satisfies the schema and output budget cases in `test:codemode`.
   Recheck the browser and Codemode adapters against TanStack AI 0.54 and
   the channel adapter against Chat 4.38 as upstream dependencies converge.
@@ -158,7 +160,9 @@ obsolete entries. Check the built exports as well as the TypeScript source.
 
 The browser host has no Worker Loader. Omit the public skill script runner,
 its types, Think hook and tool. Keep the unreachable runner sources aligned
-with upstream. The skill omission tests protect the package surface.
+with upstream, including `skill-runner.test.ts`. The skill omission tests
+protect the package surface. The upstream `scripts/optional-peers.ts` check
+bundles a minimal Think Worker with optional peers unavailable.
 
 ThinkHarness includes upstream opt-in Codemode and approval handling,
 including migration coverage. This does not enable another executor in

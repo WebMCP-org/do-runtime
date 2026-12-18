@@ -37,6 +37,8 @@ experimental `udpEgress` at ordinal 219. Neither changes the July test settings.
 - The JSG error helper changes in `94517c7ac` require no change to SQLite,
   alarm delivery or input gates.
 
+See the [upstream comparison](cloudflare-sync-2026-12-18.md#reproduce-the-upstream-comparison) to check both ledgers against a full Git clone.
+
 ## December 16, 2026 audit
 
 The [release](https://github.com/cloudflare/workerd/releases/tag/v1.20261216.1)

@@ -7,11 +7,104 @@ the local branches and reproduces the install. The
 [fork inventory](../vendor/agents/docs/fork-diff.md) tracks the remaining
 patches and their removal conditions.
 
+## Current candidate
+
+Pair do-runtime `0b6b96a1` with Rook `4b22a064a` and the 0.84 component port
+`2e7e5178`. The [workerd review](workerd-sync.md#december-17-2026-audit)
+advances the oracle to December 17. The compatibility date stays at July 1.
+Rook's application code is unchanged since `f698b0030`. The follow-up
+commits change two tests and the flake log. The earlier
+[verification results](#local-verification) apply to the revisions named there.
+
+### Reproduce the upstream comparison
+
+Cloudflare's [Agents release](https://github.com/cloudflare/agents/tree/4a34d575f859d6e65d786e386749d4a510c411d6)
+is the SDK baseline. We reconciled release trees in stages. An entry in the
+[triage ledger](../vendor/agents/docs/audit/agents-0.37-triage.csv) records
+upstream ancestry, including changes outside the shipped packages. Local
+commits group the selected changes and the tests that explain them.
+
+All 995 Agents SHAs match the range, including three merges. Of those, 818
+touch one of the six package directories and 594 touch a path changed in
+the original fork. We checked subjects, first release and paths against
+each commit's first parent, including merges. The workerd ledgers cover
+1,953 commits. We checked subjects and parents for all of them, plus paths
+for the 1,514 single-parent commits. The 439 merges record ancestry only.
+
+Run this in Bash at the runtime root with full upstream clones and release
+tags. Both comparisons should produce no output. The last command lists
+the current differences by file, including tests and manifests.
+
+```bash
+agents=/path/to/cloudflare/agents
+workerd=/path/to/cloudflare/workerd
+diff <(git -C "$agents" rev-list agents@0.32.0..agents@0.37.1 | sort) \
+     <(sed 1d vendor/agents/docs/audit/agents-0.37-triage.csv | cut -d, -f1 | sort)
+diff <(git -C "$workerd" rev-list v1.20261031.1..v1.20261217.1 | sort) \
+     <(awk -F, 'FNR > 1 {print $1}' docs/workerd-sync-2026-12-16.csv docs/workerd-sync-2026-12-17.csv | sort)
+upstream=$(git -C "$agents" rev-parse 'agents@0.37.1^{}')
+GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git -C "$agents" rev-parse --path-format=absolute --git-path objects) \
+  git diff --no-renames --name-status "$upstream:packages" HEAD:vendor/agents/packages -- \
+    agents think ai-chat voice codemode
+```
+
+Across those five packages, 1,561 of 1,657 upstream files match byte for
+byte with the same file mode. Of the rest, 92 differ and four are omitted
+(the three Evalite files and a test importing an excluded payment example).
+The fork adds 45 files. The narrower [production count](cloudflare-sync-2026-12-17.md#how-much-fork-code-remains)
+is 50 TypeScript files, 2,710 added lines and 669 removed. The shared State
+write helper moves existing code, increasing the line diff while removing
+the second SQL write implementation. Shell stays at its previous pin.
+Browser Workspace is local.
+
+### Changes since the first rehearsal
+
+- State hydration and normal writes use the same SQL error handling.
+  An oversized upgrade leaves the old row readable and the cache empty.
+  The regression retries hydration without issuing change notifications.
+- The SDK checks now run the upstream optional-peer bundle check, all
+  Code Mode Worker and Agents observability tests, and AI Chat turn spans.
+  The MCP snapshot includes the open object signatures produced by the
+  fork's schema printer. The restored skill runner suite needs Pyodide and
+  remains a separate check.
+- A queued alarm cannot rearm the old actor's wake over its replacement.
+  Shutdown releases stalled callers. A callback refused before dispatch
+  leaves the shared shutdown error unchanged.
+- Classic WebSockets and hibernatable sockets have independent limits.
+  Close delivery respects the input gate and permits a final reply where
+  workerd does. The pair and MessagePort tests distinguish an empty close
+  frame from an explicit reserved status.
+- The three Worker base classes respect inherited context and environment
+  accessors. CI checks the installed workerd and Workers types, the
+  Miniflare binary path and the executable's reported date before SDK tests.
+  A deliberate override to the December 16 binary failed that check.
+
+### Upgrade diagnostics
+
+One Chrome 145 Store upgrade at `6b67fb41` timed out after 20 seconds.
+The panel was still connecting to the directory. It had no transcript or
+model failure notice. Six independent repetitions there and six at
+`0b6b96a1` recovered the interrupted reply exactly once. Some successful
+runs also replaced the initial service worker. The cause of the timeout
+remains open in Rook's `docs/flaky-tests.md`. The original deadline and
+request counts remain in force.
+
+The 0.32 staging panel could mark a completed first answer read before
+the rehearsal observed its notification. Wait for the actual answer and
+for streaming to stop before scheduling both follow-ups. A separate Node
+22 CLI check exhausted its 50 ms lease between two real HTTP requests.
+The test relay now uses Effect's TestClock to assert the conflict at
+49 ms and a successful grant at 50 ms.
+
+Keep the tested tarballs together. Comparing two clean builds found a
+different order of generated imports and aliases in three Agents harness
+files. The other 587 files in that package matched. Recheck release assets
+by digest before changing the catalog.
+
 ## Five commits after 0.37.0
 
-The [previous checkpoint](cloudflare-sync-2026-12-17.md) and
-[triage ledger](../vendor/agents/docs/audit/agents-0.37-triage.csv)
-cover the first 990 commits. The [patch release](https://github.com/cloudflare/agents/compare/agents@0.37.0...agents@0.37.1)
+The [previous checkpoint](cloudflare-sync-2026-12-17.md) covered the first
+990 commits. The [patch release](https://github.com/cloudflare/agents/compare/agents@0.37.0...agents@0.37.1)
 adds five more.
 
 | Cloudflare change | Decision |
@@ -26,7 +119,7 @@ adds five more.
 follows the release. It widens the MCP client and server peer ranges
 to `^2.4.0`. Keep the release's exact `2.4.0` peers until the next sync.
 
-The workerd oracle and compatibility date stay unchanged. To
+The initial 0.37.1 build kept the December 16 oracle and July compatibility date. To
 measure the production delta, use the [same counting function](cloudflare-sync-2026-12-17.md#how-much-fork-code-remains)
 with `sdk_delta 4a34d575f859d6e65d786e386749d4a510c411d6 0a083fe2`.
 
@@ -56,7 +149,7 @@ above unchanged.
   when the transport exposes it.
 
 The [remaining differences](workerd-sync.md#reviewed-differences-and-next-probes)
-include classic socket limits, experimental hibernation hooks, stub retries
+include experimental hibernation hooks, RPC target lifetimes, stub retries
 and SQLite versions.
 
 ## What the browser caught
@@ -142,6 +235,11 @@ separate. That change requires a new settings host and removes
 `EmployeePasskeyVault`. Moving Rook to that interface is independent of
 the runtime upgrade.
 
+The follow-up at `2e7e5178` changes only the Workspace Explorer tests.
+Chrome could reject the example image before the late resolver assertion.
+The test now uses separate object URLs backed by a real one-pixel PNG, so
+the browser can display the second file even after the first request resolves.
+
 ## Local verification
 
 These checks pair do-runtime `0a083fe2`, Rook `f698b0030` and the
@@ -190,7 +288,7 @@ and exactly one reply per prompt.
 Longer runs of this scenario used 20 disposable profiles across
 successive builds. All 20 had one reply per prompt and no pending
 follow-ups after the second restart. The longest run lasted four and
-a half hours. Three used the final runtime at `0a083fe2` with Rook
+a half hours. Three used the earlier runtime at `0a083fe2` with Rook
 `2b82b8653`, one per Chrome version. Those ran for 41, 45 and 47
 minutes, respectively, with real deadlines and no clock overrides.
 

@@ -1,7 +1,7 @@
 # Rook consumer migration to Agents 0.37
 
-Use local Rook branch `alex/rook-agents-037-current` at `f698b0030` with
-do-runtime branch `alex/agents-037-integration` at `0a083fe2`.
+Use local Rook branch `alex/rook-agents-037-current` at `4b22a064a` with
+do-runtime branch `alex/agents-037-integration` at `0b6b96a1`.
 The Rook port started at `0e398ee0c` after
 [PR #293](https://github.com/WebMCP-org/rook/pull/293) and includes the
 [coverage cleanup in #294](https://github.com/WebMCP-org/rook/pull/294)
@@ -86,7 +86,7 @@ PY
 ```
 
 For the coordinated build, change to a clean design-system checkout
-of local branch `alex/agents-037-components-084` at `2c16861e`. This
+of local branch `alex/agents-037-components-084` at `2e7e5178`. This
 builds the component sources against the new SDK. Skip this block to
 exercise the published UI with its older peer declarations as a control.
 
@@ -97,7 +97,7 @@ pnpm exec vp run @mcp-b/react-components#build
 pnpm -C packages/react-components pack --pack-destination "$ROOK_TARBALLS"
 ```
 
-Change to a clean Rook checkout of `f698b0030`. The installer picks up the
+Change to a clean Rook checkout of `4b22a064a`. The installer picks up the
 component tarball if present. For a subsequent control build, first
 recreate the SDK directory with the runtime commands above.
 

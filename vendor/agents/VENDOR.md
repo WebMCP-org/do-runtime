@@ -17,7 +17,7 @@ The package versions in this integration are
 `packages/browser-workspace` (`@mcp-b/browser-workspace`) is fork-owned and
 has no upstream counterpart, so syncs leave it alone.
 
-See the [upgrade report](../../docs/cloudflare-sync-2026-12-18.md) and
+See the [upstream comparison](../../docs/cloudflare-sync-2026-12-18.md#reproduce-the-upstream-comparison) and
 [Rook migration guide](docs/rook-0.37-migration.md) before changing any consumer pin. Compare future
 upstream releases against the commit above, reconcile
 [current divergences](docs/fork-diff.md), update each affected row in place
