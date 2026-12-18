@@ -214,6 +214,24 @@ async function wakeJournal(key) {
   return (await chrome.storage.local.get(key))[key] ?? null;
 }
 
+/** Interrupt just the next nonempty alarm projection before it is durable. */
+async function interruptWake(worker, refusal) {
+  await worker.evaluate(
+    ({ key, refusal }) => {
+      const save = chrome.storage.local.set.bind(chrome.storage.local);
+      chrome.storage.local.set = async (items, ...args) => {
+        const projection = items[key]?.projection;
+        if (projection?.when == null) return save(items, ...args);
+        chrome.storage.local.set = save;
+        if (refusal) throw new Error(refusal);
+        globalThis.__heldProjection = projection;
+        return new Promise(() => {});
+      };
+    },
+    { key: WAKE_JOURNAL, refusal },
+  );
+}
+
 /**
  * Stop the extension service worker the way Chrome's idle timeout does. Chrome
  * keeps the worker's target across the restart, so Playwright's existing handle
@@ -485,12 +503,35 @@ async function main() {
     //    in Agent storage, then the whole host is removed, and no host
     //    operation is sent until well past its time: the physical alarm must
     //    recreate the host, and the new Worker's scheduler must deliver it.
-    const childArmedFor = await op(popup, "armSubAgentWake", [5000]);
+    // Stop the service worker before the first wake reaches the journal.
+    // The offscreen document has to send it again or closing that document
+    // leaves no physical alarm capable of bringing it back.
+    await interruptWake(worker);
+    const [childArmedFor, interrupted] = await Promise.all([
+      op(popup, "armSubAgentWake", [5000]),
+      pollEvaluate(worker, () => globalThis.__heldProjection, Boolean, ALARM_TIMEOUT_MS).then(
+        async (projection) => {
+          await stopServiceWorker(context, extensionId);
+          return projection;
+        },
+      ),
+    ]);
     if (typeof childArmedFor !== "number") {
       fail("a sub-agent answers its scheduled time", String(childArmedFor));
     } else {
       pass(`a sub-agent answers its scheduled time (${childArmedFor - Date.now()}ms out)`);
     }
+
+    check(
+      "Chrome interrupted the sub-agent wake",
+      interrupted.when,
+      Math.floor(childArmedFor / 1000) * 1000,
+    );
+    check(
+      "the replacement service worker journaled the same generation",
+      (await popup.evaluate(wakeJournal, WAKE_JOURNAL)).projection.generation,
+      interrupted.generation,
+    );
 
     const armedFor = await op(popup, "armWake", [5000]);
     if (typeof armedFor !== "number") fail("armWake answers a scheduled time", String(armedFor));
@@ -892,6 +933,25 @@ async function main() {
       afterHeld.events.filter((event) => event.kind === "sdk-schedule" && event.at >= heldFor)
         .length,
       1,
+    );
+
+    // A refused journal write breaks the root. A replacement must still
+    // be able to open the files of the children that were live at the time.
+    const children = await op(popup, "subAgents");
+    const refusal = "refused wake journal write";
+    await interruptWake(worker, refusal);
+    try {
+      await op(popup, "armWake", [5000]);
+      fail("the failed wake write reached the caller");
+    } catch (error) {
+      check("the failed wake write reached the caller", String(error).includes(refusal), true);
+    }
+    check("the failed wake broke the actor", (await op(popup, "status")).placed, false);
+    const reopened = await op(popup, "subAgents");
+    check(
+      "the replacement root reopened the same children",
+      JSON.stringify(reopened),
+      JSON.stringify(children.map((child) => ({ ...child, value: child.value + 1 }))),
     );
   } catch (error) {
     fail("the run threw", error?.stack ?? String(error));

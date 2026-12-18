@@ -13,6 +13,7 @@ import {
   createBrowserAlarmProjector,
   parseBrowserAlarmProjection,
   parseBrowserAlarmTransportJournal,
+  projectChromeAlarm,
   type BrowserAlarmProjection,
   type BrowserPhysicalAlarm,
   type BrowserAlarmTransportJournal,
@@ -168,6 +169,51 @@ async function startWorker(
       scheduler.hooks(actorId).scheduleRun(when, Promise.resolve()),
   };
 }
+
+describe("projectChromeAlarm", () => {
+  const closed = new Error(
+    "A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received",
+  );
+  const projection = { generation: 1, when: 1000 };
+
+  it("resends the same generation after a lost reply without replacing a newer wake", async () => {
+    const store = new MemoryTransportStore();
+    const physical = new MemoryPhysicalAlarm();
+    const coordinator = new BrowserAlarmCoordinator({ deliver: vi.fn(), physical, store });
+    const newer = { generation: 2, when: 2000 };
+    const send = vi.fn(async (next: BrowserAlarmProjection) => {
+      await coordinator.project(next);
+      if (send.mock.calls.length === 1) {
+        await coordinator.project(newer);
+        throw closed;
+      }
+    });
+    await projectChromeAlarm(projection, send);
+    expect(send.mock.calls).toEqual([[projection], [projection]]);
+    expect(store.journal?.projection).toEqual(newer);
+    expect(physical.creates).toEqual([1000, 2000]);
+  });
+
+  it("returns the replacement worker's reply when clearing a wake", async () => {
+    const clear = { generation: 2, when: null };
+    const send = vi.fn()
+      .mockRejectedValueOnce(new Error("The message port closed before a response was received."))
+      .mockResolvedValueOnce({ ok: true });
+    await expect(projectChromeAlarm(clear, send)).resolves.toEqual({ ok: true });
+    expect(send.mock.calls).toEqual([[clear], [clear]]);
+  });
+
+  it("surfaces the second transport failure and does not retry coordinator errors", async () => {
+    const failed = vi.fn().mockRejectedValue(closed);
+    await expect(projectChromeAlarm(projection, failed)).rejects.toBe(closed);
+    expect(failed).toHaveBeenCalledTimes(2);
+
+    const refused = new Error("journal save failed");
+    const rejected = vi.fn().mockRejectedValue(refused);
+    await expect(projectChromeAlarm(projection, rejected)).rejects.toBe(refused);
+    expect(rejected).toHaveBeenCalledOnce();
+  });
+});
 
 describe("BrowserAlarmCoordinator", () => {
   it("parses a loose durable journal and rejects invalid storage", () => {

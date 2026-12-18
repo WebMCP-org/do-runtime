@@ -22,6 +22,7 @@
  */
 
 import { RpcTarget } from "capnweb";
+import { projectChromeAlarm } from "@mcp-b/do-runtime/browser/alarm-coordinator";
 import { BrowserWorkerSupervisor } from "@mcp-b/do-runtime/browser/worker-supervisor";
 import { AgentClient } from "agents/client";
 import {
@@ -59,10 +60,9 @@ if (releaseHost !== null) window.addEventListener("pagehide", releaseHost, { onc
 
 class SupervisorTarget extends RpcTarget implements SupervisorRpc {
   async projectWake(projection: WakeProjection): Promise<void> {
-    const response: unknown = await chrome.runtime.sendMessage({
-      type: "project-wake",
-      projection,
-    } satisfies ExtensionMessage);
+    const response: unknown = await projectChromeAlarm(projection, (wake) =>
+      chrome.runtime.sendMessage({ type: "project-wake", projection: wake } satisfies ExtensionMessage),
+    );
     const result = parseExtensionResponse(response);
     if (!result.ok) throw new Error(result.error);
   }

@@ -459,7 +459,12 @@ async function place(): Promise<Live> {
     brokeWhileStarting = true;
     brokenReason = String(reason);
     console.error("[do-runtime example] the actor container broke:", reason);
-    if (live?.container === container) live = undefined;
+    if (live?.container === container) {
+      // The replacement root owns a new facet tree, just as on eviction.
+      live = undefined;
+      restoringFacets = facets.snapshot();
+      facets.closeAll();
+    }
     storage.close();
   });
 

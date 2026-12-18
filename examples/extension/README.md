@@ -63,10 +63,12 @@ popup.html ──sendMessage──▶ service worker ──chrome.offscreen.crea
   journals each hop in `chrome.storage.local`. The projection generation lives in
   a host table beside `_cf_ALARM`, because the coordinator ignores any generation
   older than the last it journaled and a restarted worker must count on from
-  there. The worker boots its scheduler with no client attached. The e2e
-  destroys the offscreen document and sends no host operation until the
-  coordinator has acknowledged the wake: Chrome recreates the host, and the new
-  scheduler delivers the stored event on its own. The e2e also stops the service
+  there. The e2e stops the service worker before its first wake journal write.
+  The supervisor's `projectChromeAlarm()` resends the same generation once when
+  the reply channel closes. The worker boots its scheduler with no client
+  attached. The e2e destroys the offscreen document and sends no host operation
+  until the coordinator has acknowledged the wake. Chrome recreates the host,
+  and the new scheduler delivers the stored event on its own. The e2e also stops the service
   worker in the middle of a held delivery; the coordinator's journaled watchdog
   brings it back, and the delivery completes exactly once.
 - **The Agents SDK queue.** The e2e enqueues an increment and polls `snapshot()`

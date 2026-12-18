@@ -69,6 +69,7 @@ if (
 if (
   typeof alarmCoordinator.BrowserAlarmCoordinator !== "function" ||
   typeof alarmCoordinator.parseBrowserAlarmTransportJournal !== "function" ||
+  typeof alarmCoordinator.projectChromeAlarm !== "function" ||
   typeof alarmCoordinator.createBrowserAlarmProjector !== "function" ||
   typeof alarmCoordinator.parseBrowserAlarmProjection !== "function"
 ) {

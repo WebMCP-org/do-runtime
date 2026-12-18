@@ -161,6 +161,32 @@ export class BrowserAlarmCoordinator {
 }
 
 /**
+ * A Chrome service worker can stop before journaling a projection or after
+ * saving it but before replying. Resend once on that transport failure only.
+ * Reusing the generation lets the coordinator ignore a superseded projection
+ * and preserves any in-flight delivery. Never retry actor delivery here.
+ */
+export async function projectChromeAlarm<T>(
+  projection: BrowserAlarmProjection,
+  send: (projection: BrowserAlarmProjection) => Promise<T>,
+): Promise<T> {
+  try {
+    return await send(projection);
+  } catch (error) {
+    // Chrome exposes these runtime.lastError cases only as strings.
+    if (
+      !(error instanceof Error) ||
+      (error.message !==
+        "A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received" &&
+        error.message !== "The message port closed before a response was received.")
+    ) {
+      throw error;
+    }
+    return send(projection);
+  }
+}
+
+/**
  * The Worker half of the browser alarm protocol. Pass `projectWake` to the
  * `AlarmScheduler` and return `acknowledge()` from the coordinator's
  * `deliver()`.
