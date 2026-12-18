@@ -691,11 +691,13 @@ export class AcceptedWebSocket extends EventTarget implements RawWebSocket, WebS
    * A dropped connection leaves nobody to answer.
    */
   #answerPeerClose(event: CloseEvent): void {
-    if (this.#pairState === undefined) {
-      this.#releaseClassic();
-      return;
-    }
-    if (!event.wasClean || event.code === 1005 || event.code === 1006 || event.code === 1015) {
+    if (
+      this.#pairState === undefined ||
+      !event.wasClean ||
+      event.code === 1005 ||
+      event.code === 1006 ||
+      event.code === 1015
+    ) {
       this.#readyState = AcceptedWebSocket.CLOSED;
       this.#releaseClassic();
     } else if (!this.#allowHalfOpen) {

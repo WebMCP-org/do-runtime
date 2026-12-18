@@ -207,6 +207,27 @@ describe("incoming frames", () => {
     expect((ctx.waitUntilStatus() as Error).message).toBe("listener exploded");
   });
 
+  test("a raw disconnect with no error event leaves the accepted socket closed", async () => {
+    // ← workerd 61445c901. The host owns both directions of this transport.
+    const { ctx, socket } = newFixture();
+    const accepted = await ctx.run(() => acceptWebSocket(ctx, socket));
+    const events: string[] = [];
+    accepted.onclose = (event) => events.push(`close:${event.code}`);
+    accepted.onerror = () => events.push("error");
+
+    await ctx.run(() => accepted.send("last"));
+    await ctx.drainWaitUntil();
+    expect(socket.sent).toEqual(["last"]);
+    socket.dispatchEvent(new CloseEvent("close", { code: 1006, wasClean: false }));
+    await ctx.drainWaitUntil();
+
+    expect(events).toEqual(["close:1006"]);
+    expect(accepted.readyState).toBe(AcceptedWebSocket.CLOSED);
+    await ctx.run(() => accepted.close());
+    await ctx.drainWaitUntil();
+    expect(socket.closed).toEqual([]);
+  });
+
   test("close and error events are delivered gated too", async () => {
     const { ctx, socket } = newFixture();
     const seen: string[] = [];
