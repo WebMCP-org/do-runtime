@@ -272,6 +272,15 @@ function isThenable(value: unknown): boolean {
  */
 export class RpcTarget {}
 
+// ← workerd 6bc4cfbd9, src/per_isolate/entrypoints.ts. Declare the fields
+// without emitting own properties that would shadow a subclass's accessors.
+// Set invokes setters and ignores getter-only properties even in strict mode.
+const setEntrypointField = Reflect.set;
+function initializeEntrypoint(self: RpcTarget, ctx: unknown, env: unknown): void {
+  setEntrypointField(self, "ctx", ctx);
+  setEntrypointField(self, "env", env);
+}
+
 /**
  * ← `DurableObject` (`cloudflare/internal/workers.d.ts`; public shape in
  * `@cloudflare/workers-types`).
@@ -287,25 +296,23 @@ export class RpcTarget {}
  * over RPC." The extension shim had them public.
  */
 export class DurableObject<Env = unknown, Props = unknown> extends RpcTarget {
-  protected ctx: DurableObjectState<Props>;
-  protected env: Env;
+  declare protected ctx: DurableObjectState<Props>;
+  declare protected env: Env;
 
   constructor(ctx: DurableObjectState<Props>, env: Env) {
     super();
-    this.ctx = ctx;
-    this.env = env;
+    initializeEntrypoint(this, ctx, env);
   }
 }
 
 /** ← `WorkerEntrypoint`. */
 export class WorkerEntrypoint<Env = unknown, Props = unknown> extends RpcTarget {
-  protected ctx: ExecutionContext<Props>;
-  protected env: Env;
+  declare protected ctx: ExecutionContext<Props>;
+  declare protected env: Env;
 
   constructor(ctx: ExecutionContext<Props>, env: Env) {
     super();
-    this.ctx = ctx;
-    this.env = env;
+    initializeEntrypoint(this, ctx, env);
   }
 }
 
@@ -321,13 +328,12 @@ export class WorkerEntrypoint<Env = unknown, Props = unknown> extends RpcTarget 
  * subclass.
  */
 export class WorkflowEntrypoint<Env = unknown, T = unknown> extends RpcTarget {
-  protected ctx: ExecutionContext;
-  protected env: Env;
+  declare protected ctx: ExecutionContext;
+  declare protected env: Env;
 
   constructor(ctx: ExecutionContext, env: Env) {
     super();
-    this.ctx = ctx;
-    this.env = env;
+    initializeEntrypoint(this, ctx, env);
   }
 
   run(_event: Readonly<WorkflowEvent<T>>, _step: WorkflowStep): Promise<unknown> {
