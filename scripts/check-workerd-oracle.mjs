@@ -9,10 +9,9 @@ if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) {
   throw new Error("package.json must pin workerd to an exact release");
 }
 const typesVersion = `5.${version.split(".").slice(1).join(".")}`;
-const require = createRequire(import.meta.url);
-const workerd = require("workerd");
-if (workerd.version !== version || require("@cloudflare/workers-types/package.json").version !== typesVersion) {
-  throw new Error(`Install workerd ${version} and @cloudflare/workers-types ${typesVersion} before conformance`);
+const workerd = createRequire(import.meta.url)("workerd");
+if (workerd.version !== version) {
+  throw new Error(`Installed workerd ${workerd.version}, expected ${version}`);
 }
 
 // Both the SDK and conformance runners honour Miniflare's binary override.
@@ -31,10 +30,21 @@ for (const path of [
   "examples/extension/package.json",
   "examples/vibe-platform/package.json",
 ]) {
-  const manifest = JSON.parse(await readFile(new URL(path, root), "utf8"));
+  const location = new URL(path, root);
+  const manifest = JSON.parse(await readFile(location, "utf8"));
   if (manifest.devDependencies?.["@cloudflare/workers-types"] !== typesVersion) {
     throw new Error(`${path} must pin @cloudflare/workers-types to ${typesVersion}`);
   }
+  // The vendor tree has a separate install and the examples resolve their own peers.
+  const types = createRequire(location)("@cloudflare/workers-types/package.json");
+  if (types.version !== typesVersion) {
+    throw new Error(`${path} resolves Workers types ${types.version}, expected ${typesVersion}`);
+  }
+}
+
+const vendor = await readFile(new URL("vendor/agents/pnpm-workspace.yaml", root), "utf8");
+if (!vendor.includes(`"@cloudflare/workers-types": "${typesVersion}"`)) {
+  throw new Error(`Update the Workers peer rule in vendor/agents/pnpm-workspace.yaml to ${typesVersion}`);
 }
 
 const workspace = await readFile(new URL("pnpm-workspace.yaml", root), "utf8");

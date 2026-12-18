@@ -639,7 +639,8 @@ The workerd lane is what makes the others mean something: every row it passes is
 git clone https://github.com/WebMCP-org/do-runtime
 cd do-runtime
 pnpm sdk:setup
-pnpm install
+pnpm install --frozen-lockfile
+pnpm check:oracle                       # binary, installed Workers types and pins
 pnpm exec playwright install chromium   # browser lane only
 pnpm typecheck && pnpm test
 pnpm sdk:check && pnpm sdk:test          # Rook's Agents SDK fork
