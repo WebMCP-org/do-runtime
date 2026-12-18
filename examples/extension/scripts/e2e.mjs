@@ -824,15 +824,31 @@ async function main() {
     //    the delivery is acknowledged the test only reads extension storage
     //    from the popup, which wakes nothing, so only the watchdog alarm can
     //    restart the coordinator's `fire()`, the one path that clears it.
+
+    // The last Think status can resolve before its wake is acknowledged.
+    // Let that delivery finish before stopping the worker on the counter's.
+    await pollEvaluate(
+      popup,
+      wakeJournal,
+      (journal) => journal?.delivery === null,
+      BOOT_TIMEOUT_MS,
+      WAKE_JOURNAL,
+    );
     const beforeHeld = await op(popup, "snapshot");
     await worker.evaluate(() => {
       globalThis.__stoppedServiceWorker = true;
     });
     const heldFor = await op(popup, "armWake", [2000, HELD_DELIVERY_MS]);
+    // The SDK stores whole seconds. Match the counter wake itself and its
+    // generation before stopping the coordinator.
+    const heldAt = Math.floor(heldFor / 1000) * 1000;
     const delivering = await pollEvaluate(
       popup,
       wakeJournal,
-      (journal) => journal?.delivery != null,
+      (journal) =>
+        journal?.delivery != null &&
+        journal.projection.when === heldAt &&
+        journal.delivery.generation === journal.projection.generation,
       ALARM_TIMEOUT_MS,
       WAKE_JOURNAL,
     );
@@ -845,18 +861,18 @@ async function main() {
       delivering.delivery.wake,
     );
     await stopServiceWorker(context, extensionId);
-    // The running delivery stays projected at its alarm's own time, which the
-    // SDK rounds down to the second, so it bounds the hold better than heldFor.
     check(
       "the service worker stopped while the delivery was held",
-      Date.now() < delivering.projection.when + HELD_DELIVERY_MS,
+      Date.now() < heldAt + HELD_DELIVERY_MS,
       true,
     );
     try {
       await pollEvaluate(
         popup,
         wakeJournal,
-        (journal) => journal?.delivery === null,
+        (journal) =>
+          journal?.delivery === null &&
+          (journal.projection.when === null || journal.projection.when > heldAt),
         BOOT_TIMEOUT_MS,
         WAKE_JOURNAL,
       );
