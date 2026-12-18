@@ -1,5 +1,8 @@
 # Agents 0.37 integration, December 17, 2026
 
+The [December 18 follow-up](cloudflare-sync-2026-12-18.md) covers release
+upgrades, rollback and client fixes after this checkpoint.
+
 **Keep Rook on its existing pin.** This branch adopts
 [Agents 0.37 and Think 0.26](https://github.com/cloudflare/agents/tree/c0b41c0c2c0b839eb3232860bf87afc0134960d6)
 over the [0.34.1 checkpoint](cloudflare-sync-2026-12-16.md) at `e8300bc3`.
@@ -36,7 +39,8 @@ sdk_delta() {
          END { print files, adds, dels }'
 }
 sdk_delta 9802cee151094fce642ec1a91c968b74929f1393 e8300bc3
-sdk_delta c0b41c0c2c0b839eb3232860bf87afc0134960d6 HEAD
+sdk_delta c0b41c0c2c0b839eb3232860bf87afc0134960d6 e90f85ba
+sdk_delta c0b41c0c2c0b839eb3232860bf87afc0134960d6 769107cf
 ```
 
 The largest remaining additions are the native Slack and Discord clients and

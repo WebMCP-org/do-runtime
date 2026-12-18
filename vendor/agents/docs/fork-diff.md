@@ -2,7 +2,8 @@
 
 Compare this tree with the [release pin](../VENDOR.md). The
 [December 17 report](../../../docs/cloudflare-sync-2026-12-17.md) measures the
-changes and records the upgrade checks. For the former inventory, run
+initial changes. The [December 18 report](../../../docs/cloudflare-sync-2026-12-18.md)
+records the Chrome upgrade and reconnect checks. For the former inventory, run
 `git show e8300bc3:vendor/agents/docs/fork-diff.md` from the runtime root.
 
 ## Local maintenance policy
@@ -49,7 +50,12 @@ obsolete entries. Check the built exports as well as the TypeScript source.
   uses the upstream factory or the helpers become public. Exercise
   `agent-tools-failure.test.ts`, RPC bridge tests and delegated runs in Rook.
 - **Retained runs.** Rook reads parent task snapshots to return browser
-  loans, enforce prepared input identity and restore its roster. A child
+  loans, enforce prepared input identity and restore its roster. An abort
+  can arrive before the child exits. `confirmAgentToolStopped` stores the
+  later acknowledgement on the task and sends it to connected tabs.
+  A late replay cannot undo it. Retire this method when upstream can
+  distinguish a cancellation request from confirmed shutdown in live and
+  replayed events. See the reducer and Rook's `agent-tool-stop` tests. A child
   supplies a schema to Think's existing workflow final-answer tool. The
   harness exposes the active operation during tool assembly, before the
   chat turn's async context exists. Retire these hooks when upstream
@@ -64,11 +70,19 @@ obsolete entries. Check the built exports as well as the TypeScript source.
   and a stop of all turns sends each waiting client a terminal receipt.
   See `submissions.test.ts`, `client-tools.test.ts` and Rook's
   `turn-context-replay` and `agent-tool-stop` browser tests.
+- **Transcript cache.** A session write during a history read can leave a
+  stopped question in SQLite but absent from the live conversation. The
+  Think mirror detects that write and refreshes stale reads. Remove when
+  the upstream cache preserves intervening writes. The queued cancellation
+  in `client-tools.test.ts` holds the old read until the question is saved.
 - **Submission traces.** An alarm starts outside the submitting RPC.
   Forward the host's chat span hook and capture the optional native
   trace parent in the operation input. The release importer reads the
   browser fork's dedicated column. Client metadata never supplies this
-  parent. Retire when an upstream host hook spans admission, cold dispatch
+  parent. [Upstream #4108](https://github.com/cloudflare/agents/pull/4108)
+  keeps the OTLP span across retries once a turn starts. It does not carry
+  this native parent into the first attempt.
+  Retire when an upstream host hook spans admission, cold dispatch
   and the model call, and the released rows have migrated. Check
   `harness.test.ts`, the [storage rehearsal](../../../scripts/rehearse-sdk-migration.mjs)
   and Rook's queued submission, CLI and Chrome telemetry tests.
@@ -88,10 +102,31 @@ obsolete entries. Check the built exports as well as the TypeScript source.
 - **React clients.** The published Rook UI loads history before mounting
   chat and expects a stable connection key and a delegated-run collection.
   Retain the latest transcript during hydration and signal the end of
-  roster replay, including an empty or failed enumeration. Remove when
-  the UI consumes upstream React directly and still passes the address
-  change, initial messages, `useAgentToolEvents` and companion browser tests.
-- **Workspace reads.** Think exports the optional Computer read wrapper
+  roster replay, including an empty or failed enumeration. A child can
+  finish while the parent is reading an older child's transcript. Hold
+  that finish until the matching start supplies the identity, and let the
+  stored chunks rebuild the text. Discard unmatched finishes when the
+  replay ends. A panel can observe a whole turn without owning the
+  request. Show its failure on the live panel and keep local client
+  errors separate across reconnects. Remove these patches once the UI
+  consumes upstream React directly and passes the address change, initial
+  messages, `useAgentToolEvents`, observer error and companion browser tests.
+- **Reconnect.** Rook's Chrome port can report a successful send after
+  its renderer has gone away. The optional `retryUnacknowledgedKey` lets
+  a mounted panel recover one user submit across navigation. The transport
+  owns the wire ID, buffered-send result and correlated idle handshake.
+  History from before mount can prove delivery after receipt eviction.
+  Remove when upstream handles this loss without duplicating accepted
+  work. See `recovered-reply-no-error.test.tsx` and the two directions
+  of port loss in Rook's `application.spec.ts`.
+- **Interrupted stream.** A single replay can include several attempts
+  at the same reply. A duplicate start clears text the tab just rebuilt.
+  Keep the upstream offer while recovery is pending. In `replayTurn`,
+  pass through any new metadata on the duplicate start without restarting
+  the reply. Retire this change when upstream passes the replay case in
+  `chat-functions.test.ts`, Think's `one-reply.test.ts` and
+  `chat-recovery-public.test.ts`, and Rook's ten-interruption test.
+- **Early model preparation and media.** Think exports the optional Computer read wrapper
   for model-specific image and PDF rendering and bounded reads. The host
   must supply model capabilities and install the wrapper. Replace it when
   Computer handles these cases directly or the host owns the adapter.

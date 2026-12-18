@@ -1,8 +1,11 @@
 # Rook consumer migration to Agents 0.37
 
-Use local Rook branch `alex/rook-agents-037-current` at `5e2ac96f7` with
-do-runtime `769107cf`. Rook's branch starts at `0e398ee0c` after
-[PR #293](https://github.com/WebMCP-org/rook/pull/293). Its catalog and lockfile
+Use local Rook branch `alex/rook-agents-037-current` at `f698b0030` with
+do-runtime branch `alex/agents-037-integration` at `0a083fe2`.
+The Rook port started at `0e398ee0c` after
+[PR #293](https://github.com/WebMCP-org/rook/pull/293) and includes the
+[coverage cleanup in #294](https://github.com/WebMCP-org/rook/pull/294)
+at `2b0d7e3fd`. Its catalog and lockfile
 still name [the published SDK](https://github.com/WebMCP-org/do-runtime/releases/tag/rook-sdk-c28192dcb392).
 The source needs the packages below before it can build.
 
@@ -10,33 +13,40 @@ The first comparison against untouched Rook found six failing contracts
 and a WXT failure on the removed `UnfinishedToolInputError` export. The
 extension, Think app and CLI reported 83, 16 and 7 overlapping type
 diagnostics. See the [integration report](../../../docs/cloudflare-sync-2026-12-17.md)
-for results after the port and the [fork inventory](fork-diff.md) for
-the remaining SDK changes.
+for the first port, the [upgrade report](../../../docs/cloudflare-sync-2026-12-18.md)
+for release and reconnect checks, and the [fork inventory](fork-diff.md)
+for the remaining SDK changes.
+
+The [0.37.1 patch](https://github.com/cloudflare/agents/pull/4094) updates
+Agents and Code Mode. It keeps Think 0.26.0, AI Chat 0.13.0 and the same
+Computer 0.10.0 requirement as the first 0.37 build.
 
 ## Reproduce the paired build
 
-Use Node 24 and pnpm 11.9.0. From the do-runtime checkout, build the
-runtime and the SDK. The runtime tarball belongs in the same directory
-after `sdk:pack` recreates it.
+Use Node 24.11.0 and pnpm 11.9.0. Start in a clean do-runtime checkout.
+The SDK build supplies the package entry points for the examples. Run
+`sdk:pack` before packing the runtime because it replaces `.sdk-pack`.
 
 ```sh
-pnpm install --frozen-lockfile --ignore-scripts
-pnpm build
 pnpm sdk:setup
+pnpm install --frozen-lockfile
+pnpm sdk:sync
+pnpm check:package
 pnpm sdk:pack
 pnpm pack --pack-destination "$PWD/.sdk-pack"
 export ROOK_TARBALLS="$PWD/.sdk-pack"
 ```
 
-In the same shell, change to a disposable, clean Rook checkout of
-`5e2ac96f7`. This replaces six release URLs with local tarballs and
-selects Computer 0.10.0. pnpm 11.9 rejects `file:` entries in the catalog,
-so the installer serves the packages on a temporary loopback port. The
-server closes after installation. Keep these local catalog and lockfile
-changes out of commits. To repeat the install, start with the original
-two files and a fresh port.
+Define this installer in the same shell. Run it only in disposable
+checkouts. It replaces four SDK URLs in the design system or six in
+Rook plus the two standalone CLI URLs. Both use Computer 0.10.0.
+pnpm 11.9 rejects `file:` entries in the catalog, so the installer serves
+the packages over loopback until installation completes. Keep changes to
+`pnpm-workspace.yaml`, `packages/cli/package.json` and `pnpm-lock.yaml` out
+of commits. Start each install from the original files.
 
 ```sh
+install_rook_candidate() {
 python3 - "$ROOK_TARBALLS" <<'PY'
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -45,42 +55,72 @@ import re, subprocess, sys, threading
 
 packages = Path(sys.argv[1]).resolve()
 catalog = Path("pnpm-workspace.yaml")
+cli = Path("packages/cli/package.json")
 handler = partial(SimpleHTTPRequestHandler, directory=str(packages))
 with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-    def local(match):
-        (tarball,) = packages.glob(match[1] + "-*.tgz")
+    def local(name):
+        (tarball,) = packages.glob(name + "-*.tgz")
         return f"http://127.0.0.1:{server.server_port}/{tarball.name}"
-    updated, count = re.subn(
-        r"https://github.com/WebMCP-org/do-runtime/releases/download/rook-sdk-c28192dcb392/(.+?)-[.0-9]+\.tgz",
-        local, catalog.read_text())
-    assert count == 6 and '"@cloudflare/computer": 0.8.0' in updated
-    catalog.write_text(updated.replace('"@cloudflare/computer": 0.8.0','"@cloudflare/computer": 0.10.0'))
+    def rewrite(path, expected):
+        updated, count = re.subn(
+            r"https://github.com/WebMCP-org/do-runtime/releases/download/rook-sdk-c28192dcb392/(.+?)-[.0-9]+\.tgz",
+            lambda match: local(match[1]), path.read_text())
+        assert count == expected, (path, count)
+        return updated
+    workspace = rewrite(catalog, 6 if cli.exists() else 4)
+    if cli.exists() and list(packages.glob("mcp-b-react-components-*.tgz")):
+        old = '"@mcp-b/react-components": 0.84.0'
+        assert old in workspace
+        workspace = workspace.replace(old, '"@mcp-b/react-components": ' + local("mcp-b-react-components"))
+    assert '"@cloudflare/computer": 0.8.0' in workspace
+    if cli.exists():
+        cli.write_text(rewrite(cli, 2))
+    catalog.write_text(workspace.replace('"@cloudflare/computer": 0.8.0', '"@cloudflare/computer": 0.10.0'))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         subprocess.run(["pnpm", "install", "--no-frozen-lockfile", "--ignore-scripts"], check=True)
     finally:
         server.shutdown()
 PY
+}
+```
+
+For the coordinated build, change to a clean design-system checkout
+of local branch `alex/agents-037-components-084` at `2c16861e`. This
+builds the component sources against the new SDK. Skip this block to
+exercise the published UI with its older peer declarations as a control.
+
+```sh
+install_rook_candidate
+pnpm exec vp check
+pnpm exec vp run @mcp-b/react-components#build
+pnpm -C packages/react-components pack --pack-destination "$ROOK_TARBALLS"
+```
+
+Change to a clean Rook checkout of `f698b0030`. The installer picks up the
+component tarball if present. For a subsequent control build, first
+recreate the SDK directory with the runtime commands above.
+
+```sh
+install_rook_candidate
 pnpm exec vp run @rook/extension-tools#build
 pnpm exec vp run @mcp-b/rook#build
 pnpm exec vp exec --filter @rook/extension -- wxt prepare
-pnpm exec vp run typecheck
-pnpm -C packages/think-app test
-pnpm -C packages/companion test
-pnpm -C packages/cli test
-pnpm exec vp run @rook/extension#test:integration-contract
-pnpm exec vp run @rook/extension#test:integration-offscreen
-pnpm exec vp run @rook/extension#test:integration-host
-pnpm exec vp run @rook/extension#test:integration-browser
+pnpm exec vp exec --filter @rook/extension -- playwright install chromium
+pnpm exec vp run ci:validate-workflows
+pnpm exec vp run ci:verify
 cd packages/extension
 pnpm exec playwright test --project=application --workers=1 --retries=0 \
   cli.application agent-telemetry.application agent-telemetry-signals.application \
   thread-admission.application thread-switch.application offscreen-host.application
 ```
 
-The browser command builds the staging extension with the test Agent
-graph. Use that build for Playwright. Finish SDK builds before starting
-source tests so the package entry points stay available.
+`ci:verify` runs lint, type checks, the integration suites and package
+tests. The browser suite builds the staging extension with the test Agent
+graph. Use that build for Playwright. To cover both full suites, replace
+the last command with `pnpm exec playwright test --project=application
+--project=browser --workers=1 --retries=0`. Finish SDK builds before
+starting source tests so the package entry points stay available.
 
 ## What changed in Rook
 
@@ -92,15 +132,39 @@ source tests so the package entry points stay available.
   notice. The next request has a stable prefix again.
 - **Stop and tab loans.** A queued tab gets a terminal receipt even when
   the user stops the entire thread. Resume uses the original request ID.
-  Rook persists child shutdown confirmation on the parent task, retains the
-  loan and concurrency slot until confirmed and checks again after startup.
-  The child supplies a schema to Think's final-answer tool.
+  Rook checks that the child stopped before calling `confirmAgentToolStopped`.
+  The parent task retains that confirmation for connected and returning tabs.
+  Until then Rook keeps the loan and concurrency slot and checks again on
+  startup. The child supplies a schema to Think's final-answer tool.
+- **Opening a child.** A retained active run can precede its facet.
+  For up to one Rook call timeout from the run's start, the route sends
+  a 503 so the native socket retries. A missing or stale record still
+  gets a 404. Only a retained run with a registered facet grants access.
+- **Setup.** Think can take an unstarted first submission from pending
+  to aborted. Rook records the stop for the idle thread even when the
+  running callback never fired. A later queued cancellation cannot
+  change the outcome owned by another turn.
 - **Providers.** Rook detects truncated tool inputs at the stream boundary
   and distinguishes them from provider token limits. It authorizes the
   model before rendering media, including during replay. Its short,
   expensive histories still need the two optional compaction bounds.
   Stateless OpenAI replay requires both the encrypted reasoning and its
-  grouping ID.
+  grouping ID. A provider can report quota exhaustion with a 429. Rook
+  surfaces a confirmed allowance limit and its reset time. Temporary
+  throttling still follows Think's retry policy. The provider SDK can
+  spend about a minute retrying before classification.
+- **Overdue follow-ups.** After a cold start, the alarm can reach model
+  selection before Chrome reports the current profile and managed policy.
+  The root waits for the first report for up to fifteen seconds, covering
+  the ten-second background connection and the five-second profile read.
+  A missing report or mismatched identity still blocks the turn. Direct
+  tool calls keep their immediate identity check.
+- **Chrome alarm delivery.** Rook uses `projectChromeAlarm` at the
+  offscreen hop to the service worker. A closed Chrome reply channel
+  permits one resend of the same projection. The coordinator compares
+  the generation to its journal before touching the physical alarm.
+  A rejected journal write still fails. Never apply this resend to
+  the actor's alarm handler or a model request.
 - **Messengers and tools.** Browser workers route Slack and Discord to
   the owning conversation after a credential change. The provider posts
   binary attachments once at reply completion. Rook owns MCP cancellation
@@ -112,8 +176,22 @@ source tests so the package entry points stay available.
   resends that call. Recheck the error strings on the next bump. A running
   submission can greet a joining CLI with `STREAM_RESUME_NONE`. The CLI
   asks for the transcript immediately and keeps the later error query
-  separate. The UI adopts history received during hydration, including
-  an empty replay.
+  separate. The CLI also skips the numbered prefix it already printed when
+  a stream resumes. The UI adopts history received during hydration,
+  including an empty replay. A first turn can finish during that read.
+  The trace checks the retained submission for its final outcome.
+- **Lost sends.** Rook opts in with the conversation's `connectionKey`.
+  A socket may still look open after the offscreen renderer has gone away.
+  The panel holds one unacknowledged user request in memory for up to a
+  minute. Only a matching idle probe can trigger one resend with the same
+  ID and bytes. A server receipt, a conflicting transcript, Stop or clear
+  cancels the resend. The panel also checks the loaded history for the
+  user message ID, since newer replies can evict the last 16 receipts.
+  Closing the entire panel loses this in-memory record. If a host drops
+  both the receipt and the message it must still deduplicate by request ID.
+- **Activity.** Rook records when a prompt entered the queue and how long
+  its answer took. A stopped operation can report a synthetic message ID,
+  so Rook uses the submission's retained message to find the saved partial.
   For existing chats it records acknowledgement at the first observed
   assistant response or terminal receipt. This timing differs from the
   old admission callback.
@@ -129,14 +207,22 @@ The earlier local branch `alex/rook-agents-037` at `43c222b99` preserves
 the first port against `ff8c2a5d5`. It predates the CLI greeting fix.
 Use the current branch for release testing.
 
-Rehearse the one-way upgrade against a copy of representative released
-storage with open delegations and
-pending decisions. Preserve an untouched copy for rollback. The synthetic
+Run Rook's `docs/release-upgrade.md` checks with the previous release
+artifact. For scheduled work, also run the staging upgrade test described
+there against an earlier staging build with the mock model.
+The release tests use disposable profiles, a loopback provider and
+synthetic credentials. They check completed chats, a live failure
+and rollback through the backup UI. Interrupting the old host during a
+reply should cause one recovery request. Losing the connection while
+the host is still running should leave an error until the user retries.
+Preserve an untouched copy of any canary before the candidate wakes.
+Include representative open work and pending decisions in the canary check. The synthetic
 [rehearsal](../../../scripts/rehearse-sdk-migration.mjs) does not cover
-every application state. The legacy AI Chat 0.12 in-memory queue gap is
-separate from the Think submissions Rook uses.
+every application state. The [AI Chat 0.12.3 drain procedure](../../../docs/migrations.md#drain-in-memory-ai-chat-turns-before-an-upgrade)
+is separate from the Think submissions Rook uses.
 
-When a release exists, replace the six URLs with its immutable assets and
-regenerate the integrity entries together with the Computer bump. Repeat
-the checks from a frozen install. No production catalog changes are part
-of this local rehearsal.
+When a release exists, use its immutable assets in the component
+workspace and verify that package before publishing a compatible version.
+Update Rook's six SDK URLs, both CLI URLs, Computer and the component
+version together. Regenerate integrity entries and repeat the checks
+from a frozen install. The local rehearsal leaves published pins alone.
