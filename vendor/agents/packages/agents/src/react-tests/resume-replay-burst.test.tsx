@@ -326,6 +326,53 @@ describe("#1913 — resume replay burst", () => {
     });
   });
 
+  it("shows a live observed reply's failure until another reply starts", async () => {
+    const h = await mount("observed-error");
+    await vi.waitFor(() =>
+      expect(countType(h.sentMessages, RESUME_REQUEST)).toBe(1)
+    );
+    dispatch(h.target, { type: "cf_agent_stream_resume_none" });
+
+    // The server starts the reply. No transport request owns it here.
+    for (const frame of replayFrames("observed", 1)) {
+      dispatch(h.target, { ...frame, replay: false });
+    }
+    const failed = {
+      type: CHAT_RESPONSE,
+      id: "observed",
+      body: "model failed",
+      error: true,
+      done: true,
+      outcome: "error"
+    };
+    await vi.waitFor(() =>
+      expect(h.read("chars")).toBe(String(expectedChars(1)))
+    );
+    dispatch(h.target, failed);
+    await vi.waitFor(() => expect(h.read("status")).toBe("error"));
+    expect(h.read("error")).toBe("model failed");
+    expect(h.read("chars")).toBe(String(expectedChars(1)));
+
+    dispatch(h.target, {
+      type: CHAT_RESPONSE,
+      id: "later",
+      body: JSON.stringify({ type: "start", messageId: "asst-2" }),
+      done: false
+    });
+    await vi.waitFor(() => expect(h.read("error")).toBe(""));
+    dispatch(h.target, { ...failed, replay: true });
+    dispatch(h.target, {
+      type: CHAT_RESPONSE,
+      id: "later",
+      body: "",
+      done: true
+    });
+    await sleep(20);
+    expect(h.read("status")).toBe("ready");
+    expect(h.read("error")).toBe("");
+    expect(countType(h.sentMessages, "cf_agent_use_chat_request")).toBe(0);
+  });
+
   it("keeps replayed content when the resumed turn ends in an error", async () => {
     const h = await mount("replay-error");
     await vi.waitFor(() =>

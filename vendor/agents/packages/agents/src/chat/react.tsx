@@ -3068,6 +3068,21 @@ export function useAgentChat<
             break;
           }
           if (data.error) {
+            // A server-started reply can be observed entirely outside the
+            // transport. The AI SDK stays ready, so keep its terminal error
+            // here just as we keep a failed local reply across an idle resume.
+            const observed = streamStateRef.current;
+            if (
+              data.done &&
+              observed.status === "observing" &&
+              observed.streamId === data.id
+            ) {
+              keptErrorRef.current = {
+                chatId: stableChatIdRef.current,
+                error: new Error(data.body || "Stream error")
+              };
+              setSendPendingTick((tick) => tick + 1);
+            }
             pendingReplayResumeRequestIdsRef.current.delete(data.id);
             customTransport.appliedChunks.forget(data.id);
             customTransport.handleServerTurnCompleted(data.id);
@@ -3188,7 +3203,10 @@ export function useAgentChat<
           // A server-started turn can stream here without a resume handshake
           // (e.g. `continueLastTurn()`). Register it so `stop()` cancels it,
           // like the resume-fallback path does (#2803).
-          if (result.isStreaming) customTransport.observeServerTurn(data.id);
+          if (result.isStreaming) {
+            keptErrorRef.current = null;
+            customTransport.observeServerTurn(data.id);
+          }
           if (result.messagesUpdate) {
             setMessages(
               result.messagesUpdate as unknown as (
