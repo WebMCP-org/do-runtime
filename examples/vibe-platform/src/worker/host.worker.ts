@@ -173,7 +173,7 @@ async function place(): Promise<Live> {
   const host = await pool();
   installScope();
   const storage = new SqliteWasmActorStorage(host, STORAGE_PREFIX);
-  const env: WorkspaceEnv = {};
+  const env: WorkspaceEnv = { project: (self as DedicatedWorkerGlobalScope).name };
 
   const container = await createActorContainer({
     id: ACTOR_ID,

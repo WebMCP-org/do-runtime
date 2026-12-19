@@ -1,0 +1,99 @@
+<header>
+    <a class="home-link" href="/" aria-label="Back to your apps"><img src="/canopy.svg" alt="" width="26" height="30">Fern</a>
+    <span class="slash">/</span><button id="project" title="Rename in gallery"><span>My app</span><i data-lucide="pencil"></i></button>
+    <span class="spacer"></span>
+    <button id="advanced" disabled aria-pressed="false"><i data-lucide="code-xml"></i>Advanced</button>
+    <button id="connect" aria-label="Ask an assistant" disabled><i data-lucide="message-circle"></i><span>Ask an assistant</span></button>
+    <button id="export" aria-label="Export" title="Download Wrangler project"><i data-lucide="download"></i><span>Export</span></button>
+    <button id="publish" class="primary"><i data-lucide="cloud-upload"></i>Deploy</button>
+  </header>
+  <p id="banner" role="alert" hidden></p>
+  <div class="switch">
+    <button data-view="code">Code</button><button data-view="preview">Preview</button>
+    <button data-view="terminal">Terminal</button>
+  </div>
+  <main>
+    <aside>
+      <div class="bar">Explorer</div>
+      <nav id="files" aria-label="Project files"></nav>
+      <div class="spacer"></div>
+      <div class="storage"><i data-lucide="database"></i> Local · OPFS</div>
+    </aside>
+    <section id="source">
+      <div class="bar">
+        <i data-lucide="file-code"></i><span id="path"></span><span id="unsaved" hidden>●</span>
+        <span class="spacer"></span>
+        <button id="save" title="Save and rebuild (⌘/Ctrl + S)"><i data-lucide="save"></i>Save</button>
+      </div>
+      <div id="editor"></div>
+    </section>
+    <section id="result">
+      <div class="bar">
+        <span class="live"></span><span id="local">Saved in this browser</span><span class="spacer"></span>
+        <button id="inspect" title="Select a preview element for feedback"><i data-lucide="scan"></i>Inspect</button>
+        <button id="build" aria-label="Rebuild preview" title="Rebuild preview"><i data-lucide="rotate-cw"></i></button>
+      </div>
+      <div id="target" hidden><span></span><button id="annotate">Comment</button><button id="dismiss" aria-label="Dismiss">×</button></div>
+      <div id="loading" role="status">Opening your app…</div>
+      <iframe id="preview" title="preview" sandbox="allow-scripts allow-forms"></iframe>
+    </section>
+    <section id="dock">
+      <div class="bar">
+        <button id="terminalTab" aria-pressed="true"><i data-lucide="terminal"></i>Terminal</button>
+        <button id="logsTab" aria-pressed="false">Logs</button>
+        <span class="spacer"></span><button id="clear" title="Clear visible output" aria-label="Clear visible output"><i data-lucide="trash-2"></i></button>
+      </div>
+      <form id="terminal">
+        <pre id="output" aria-live="polite">Type <b>help</b> for commands. Shift + Enter inserts a line.&#10;</pre>
+        <label><b>~/project $</b><textarea id="command" aria-label="Bash command" rows="1" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="rg --files"></textarea>
+        <button type="submit" title="Run command" aria-label="Run command"><i data-lucide="corner-down-left"></i></button></label>
+      </form>
+      <pre id="log" hidden></pre>
+    </section>
+  </main>
+  <footer><span id="status" role="status">Starting local runtime…</span><span class="spacer"></span><span id="agentStatus">Connecting tools…</span></footer>
+  <dialog id="projects">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2>Rename in your gallery</h2>
+    <form id="rename">
+      <input name="title" aria-label="App name" required maxlength="56" autocomplete="off">
+      <button class="primary">Rename</button>
+    </form>
+  </dialog>
+  <dialog id="agents" aria-labelledby="ask-title">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2 id="ask-title">Ask an assistant</h2>
+    <p>Copy this request into an assistant that can use this page. Keep the app open while it works.</p>
+    <label for="request">Your request</label>
+    <textarea id="request" rows="3" maxlength="3000" placeholder="What would you like to change?"></textarea>
+    <button class="primary" id="copyRequest">Copy request</button>
+    <p id="handoff" role="status"></p>
+    <details open><summary>ChatGPT or Codex</summary>
+      <p>Use the desktop app’s built-in browser. If this is already open there, paste the request in chat. Apps stay in the browser where you create them. Check <a href="https://learn.chatgpt.com/docs/webmcp" target="_blank" rel="noreferrer">Site tools</a> in the address bar if it can’t see the app.</p>
+    </details>
+    <details><summary>Rook or a browser assistant</summary>
+      <p>Open <a href="https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi" target="_blank" rel="noreferrer">Rook in Chrome</a> or an assistant with WebMCP support on this tab. Paste the request in its chat and allow access to this page.</p>
+    </details>
+    <details id="desktop"><summary>Claude Desktop or a local MCP client</summary>
+      <p>Set up the local relay once. In Claude Desktop, go to Settings → Developer → Edit Config. Merge the <code>fern</code> entry into <code>mcpServers</code> and restart Claude. Then enable the relay below.</p>
+      <label>Port <input id="relayPort" type="number" min="1024" max="65535" value="9333" required></label>
+      <pre id="relayConfig"></pre>
+      <button id="copyConfig">Copy configuration</button>
+      <p>Other clients can run this command as a local MCP server.</p>
+      <pre id="relayCommand"></pre>
+      <button id="relay" class="primary">Enable local relay</button>
+      <p id="relayStatus" role="status">Off by default. Reload this tab to disconnect.</p>
+    </details>
+    <p class="notice">Only use a trusted assistant and local clients. Edits run code that can access this site’s data. Keep passwords and API keys out of your app.</p>
+  </dialog>
+  <dialog id="deployment">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2>Deploy to Cloudflare</h2>
+    <p>Publish your saved app to a new public Worker. The local database stays in this browser. The deployed app starts with fresh storage. Anyone with its address can use unprotected features, including edits.</p>
+
+    <p id="deployStatus" role="status"></p>
+    <form id="authorize" method="post" action="/publish/start" hidden>
+      <input type="hidden" name="digest">
+      <button class="primary">Authorize and deploy</button>
+    </form>
+  </dialog>

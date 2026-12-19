@@ -34,15 +34,34 @@ import entry from "../../starter/src/main.tsx?raw";
 import app from "../../starter/src/App.tsx?raw";
 import plant from "../../starter/src/plant.ts?raw";
 
-const STARTER = {
-  "/server/agent.ts": agent,
-  "/src/main.tsx": entry,
-  "/src/App.tsx": app,
-  "/src/plant.ts": plant,
-};
+import { templates, templateFor } from "../templates";
+import boardAgent from "../../starter/board/agent.ts?raw";
+import boardApp from "../../starter/board/App.tsx?raw";
+import ideaAgent from "../../starter/idea-agent.ts?raw";
+import idea from "../../starter/idea.tsx?raw";
+import style from "../../starter/style.css?raw";
 
-/** This actor takes no bindings. `env` is where they would arrive. */
-export type WorkspaceEnv = Record<string, never>;
+function starter(project: string): Record<string, string> {
+  const kind = templateFor(project);
+  if (kind === "fern") {
+    return {
+      "/server/agent.ts": agent,
+      "/src/main.tsx": entry,
+      "/src/App.tsx": app,
+      "/src/plant.ts": plant,
+    };
+  }
+  const common = { "/src/main.tsx": entry, "/src/style.css": style };
+  if (kind === "idea") return { ...common, "/src/App.tsx": idea, "/server/agent.ts": ideaAgent };
+  return {
+    ...common,
+    "/src/App.tsx": boardApp,
+    "/server/agent.ts": boardAgent,
+    "/server/config.ts": `export const board = ${JSON.stringify(templates[kind], null, 2)};\n`,
+  };
+}
+
+export type WorkspaceEnv = { project: string };
 
 type FileRow = { path: string; content: string };
 
@@ -61,7 +80,7 @@ export class Workspace extends DurableObject<WorkspaceEnv> {
     // the same OPFS files — the table already has rows and this does nothing.
     const [row] = this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM files").toArray();
     if (row?.n === 0) {
-      for (const [path, content] of Object.entries(STARTER)) this.#save(path, content);
+      for (const [path, content] of Object.entries(starter(env.project))) this.#save(path, content);
     }
   }
 

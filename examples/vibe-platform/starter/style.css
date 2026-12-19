@@ -1,0 +1,17 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #f6f7ef;
+  --color-ink: #183d32;
+  --color-leaf: #205b40;
+}
+@layer base {
+  body { @apply bg-paper text-ink antialiased; }
+  button { @apply cursor-pointer disabled:opacity-60 disabled:cursor-default; }
+  :focus-visible { outline: 3px solid #238659; outline-offset: 3px; }
+}
+@layer components {
+  .sheet { @apply mx-auto my-6 max-w-lg rounded-3xl bg-white p-5 shadow-sm sm:my-12 sm:p-8; }
+  .field { @apply min-w-0 flex-1 rounded-xl border border-ink/25 px-3 py-2 text-base; }
+  .action { @apply rounded-full bg-leaf px-5 py-3 text-sm font-semibold text-white hover:bg-ink; }
+}

@@ -3,96 +3,49 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#151618">
-  <title>DO Studio · Fern</title>
+  <meta name="theme-color" content="#f6f7ef">
+  <title>Fern · Your apps</title>
   <link rel="icon" href="/canopy.svg">
-  <link rel="stylesheet" href="/src/studio.css">
 </head>
-<body data-view="preview">
+<body hidden>
   <header>
-    <img src="/canopy.svg" alt="" width="29" height="29">
-    <strong>DO Studio</strong><span class="slash">/</span><button id="project" title="Open or create a project"><span>Fern</span>⌄</button>
-    <span class="spacer"></span>
-    <button id="connect" title="Connect an agent"><i data-lucide="cable"></i><span>Connect</span></button>
-    <button id="export" title="Download Wrangler project"><i data-lucide="download"></i><span>Export</span></button>
-    <button id="publish" class="primary"><i data-lucide="cloud-upload"></i>Deploy</button>
+    <span class="logo"><img src="/canopy.svg" alt="" width="33" height="36">Fern</span>
+    <button id="help">How it works</button>
   </header>
-  <p id="banner" role="alert" hidden></p>
-  <div class="switch">
-    <button data-view="code">Code</button><button data-view="preview">Preview</button>
-    <button data-view="terminal">Terminal</button>
-  </div>
   <main>
-    <aside>
-      <div class="bar">Explorer</div>
-      <nav id="files" aria-label="Project files"></nav>
-      <div class="spacer"></div>
-      <div class="storage"><i data-lucide="database"></i> Local · OPFS</div>
-    </aside>
-    <section id="source">
-      <div class="bar">
-        <i data-lucide="file-code"></i><span id="path"></span><span id="unsaved" hidden>●</span>
-        <span class="spacer"></span>
-        <button id="save" title="Save and rebuild (⌘/Ctrl + S)"><i data-lucide="save"></i>Save</button>
-      </div>
-      <div id="editor"></div>
-    </section>
-    <section id="result">
-      <div class="bar">
-        <span class="live"></span>Preview<span class="spacer"></span>
-        <button id="inspect" title="Select a preview element for feedback"><i data-lucide="scan"></i>Inspect</button>
-        <button id="build" aria-label="Rebuild preview" title="Rebuild preview"><i data-lucide="rotate-cw"></i></button>
-      </div>
-      <div id="target" hidden><span></span><button id="annotate">Comment</button><button id="dismiss" aria-label="Dismiss">×</button></div>
-      <iframe id="preview" title="preview" sandbox="allow-scripts"></iframe>
-    </section>
-    <section id="dock">
-      <div class="bar">
-        <button id="terminalTab" aria-pressed="true"><i data-lucide="terminal"></i>Terminal</button>
-        <button id="logsTab" aria-pressed="false">Logs</button>
-        <span class="spacer"></span><button id="clear" title="Clear visible output" aria-label="Clear visible output"><i data-lucide="trash-2"></i></button>
-      </div>
-      <form id="terminal">
-        <pre id="output" aria-live="polite">Type <b>help</b> for commands. Shift + Enter inserts a line.&#10;</pre>
-        <label><b>~/project $</b><textarea id="command" aria-label="Bash command" rows="1" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="rg --files"></textarea>
-        <button type="submit" title="Run command" aria-label="Run command"><i data-lucide="corner-down-left"></i></button></label>
+    <div class="welcome">
+      <h1>What would make your week easier?</h1>
+      <form id="idea">
+        <textarea id="prompt" rows="2" maxlength="3000" required aria-label="Describe your app" placeholder="I'd like a sign-up sheet for Saturday’s market. Let people pick a shift and show me where we need help."></textarea>
+        <div>
+          <span>Use your own assistant</span>
+          <button class="next">Continue <span aria-hidden="true">→</span></button>
+        </div>
       </form>
-      <pre id="log" hidden></pre>
+      <p id="problem" role="alert" hidden></p>
+    </div>
+    <section id="yours" hidden>
+      <h2>Your apps <small>Saved in this browser</small></h2>
+      <nav id="gallery" aria-label="Your apps"></nav>
+    </section>
+    <section>
+      <h2>Try an example <small>No account needed</small></h2>
+      <div id="examples"></div>
     </section>
   </main>
-  <footer><span id="status" role="status">Starting local runtime…</span><span class="spacer"></span><span id="agentStatus">Connecting tools…</span></footer>
-  <dialog id="projects">
+  <footer>Start with your assistant in this browser. Your apps are saved here. Export a copy before clearing site data.
+    <a href="/?project=fern&amp;advanced">Open Studio</a>
+  </footer>
+  <dialog aria-labelledby="about">
     <form method="dialog"><button aria-label="Close">×</button></form>
-    <h2>Local projects</h2>
-    <p>Each project keeps its own source files and Agent database in this browser. Open a project or start fresh with the Fern template.</p>
-    <nav aria-label="Saved projects"></nav>
-    <form action="/">
-      <input name="project" aria-label="Project name" required maxlength="32" placeholder="my-app" title="Start with a lowercase letter. Use lowercase letters, digits and hyphens.">
-      <button class="primary">Create or open</button>
-    </form>
+    <h2 id="about">Make an app with Fern</h2>
+    <h3>Try something</h3>
+    <p>Pick an example for a fresh copy you can use right away. Return here to find it in Your apps.</p>
+    <h3>Let your assistant build it</h3>
+    <p>Open Fern in <a href="https://learn.chatgpt.com/docs/webmcp" target="_blank" rel="noreferrer">ChatGPT or Codex</a> on desktop, or use <a href="https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi" target="_blank" rel="noreferrer">Rook in Chrome</a>. Claude Desktop can connect through a local relay. Use your device’s dictation or type an idea. Continue to copy it into your assistant.</p>
+    <h3>You decide what goes online</h3>
+    <p>Apps live in this browser. Clearing site data removes them. A link to this page won’t transfer your files. Use Advanced to download your app or publish on a host with Cloudflare connected. Assistant and hosting limits may apply.</p>
   </dialog>
-  <dialog id="agents">
-    <form method="dialog"><button aria-label="Close">×</button></form>
-    <h2>Connect an agent</h2>
-    <p>In Codex Browser, enable Site tools and ask Codex to run <code>rg --files</code> with the <code>bash</code> tool.</p>
-    <h3>Local MCP clients</h3>
-    <p>Start this command as a stdio MCP server in your client. Then enable the relay for this tab. Only connect a trusted client. Edits run code in this browser and can access this origin’s storage.</p>
-    <label>Loopback port <input id="relayPort" type="number" min="1024" max="65535" value="9333" required></label>
-    <pre id="relayCommand"></pre>
-    <button id="relay" class="primary">Enable local relay</button>
-    <p id="relayStatus" role="status">Off by default. Reload the tab to disconnect.</p>
-  </dialog>
-  <dialog id="deployment">
-    <form method="dialog"><button aria-label="Close">×</button></form>
-    <h2>Deploy to Cloudflare</h2>
-    <p>Publish your saved app to a new public Worker. The local database stays in this browser. The deployed app starts with its own storage.</p>
-
-    <p id="deployStatus" role="status"></p>
-    <form id="authorize" method="post" action="/publish/start" hidden>
-      <input type="hidden" name="digest">
-      <button class="primary">Authorize and deploy</button>
-    </form>
-  </dialog>
-  <script type="module" src="/src/main.ts"></script>
+  <script type="module" src="/src/start.ts"></script>
 </body>
 </html>

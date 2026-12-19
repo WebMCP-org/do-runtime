@@ -1,3 +1,4 @@
+import { devDependencies } from "../../package.json";
 import { installWebMCP } from "@w3c/webmcp-polyfill";
 import type { Script } from "../worker/terminal";
 import type { Report } from "../terminal";
@@ -28,11 +29,31 @@ export function setupRelay() {
   const button = document.querySelector<HTMLButtonElement>("#relay")!;
   const status = document.querySelector<HTMLElement>("#relayStatus")!;
   const port = document.querySelector<HTMLInputElement>("#relayPort")!;
+  const config = document.querySelector<HTMLElement>("#relayConfig")!;
+  const copy = document.querySelector<HTMLButtonElement>("#copyConfig")!;
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(config.textContent ?? "");
+      copy.textContent = "Copied";
+    } catch {
+      copy.textContent = "Select the configuration above to copy it";
+    }
+  };
   function updateCommand() {
-    button.disabled = !port.validity.valid;
-    document.querySelector("#relayCommand")!.textContent = button.disabled
+    const args = [
+      "-y",
+      "@mcp-b/webmcp-local-relay@" + devDependencies["@mcp-b/webmcp-local-relay"],
+      "--widget-origin",
+      location.origin,
+      "--port",
+      String(port.valueAsNumber),
+    ];
+    copy.disabled = button.disabled = !port.validity.valid;
+    copy.textContent = "Copy configuration";
+    config.textContent = button.disabled
       ? "Choose a port from 1024 to 65535."
-      : `npx -y @mcp-b/webmcp-local-relay@7.1.2 --widget-origin ${location.origin} --port ${port.valueAsNumber}`;
+      : JSON.stringify({ mcpServers: { fern: { command: "npx", args } } }, null, 2);
+    document.querySelector("#relayCommand")!.textContent = button.disabled ? "" : ["npx", ...args].join(" ");
   }
   port.oninput = updateCommand;
   updateCommand();
