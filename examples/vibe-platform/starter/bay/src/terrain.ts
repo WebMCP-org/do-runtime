@@ -50,7 +50,7 @@ function ribbon(from: number, to: number) {
 }
 const tracks = lanes.map(([a, b]) => ribbon(a, b));
 
-export function landscape() {
+function terrain() {
   let seed = 710;
   function random() {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
@@ -128,6 +128,11 @@ export function landscape() {
   ground.setAttribute("position", new T.Float32BufferAttribute(points, 3));
   ground.setAttribute("color", new T.Float32BufferAttribute(colors, 3));
   ground.setIndex(indices);
+  return ground;
+}
+
+export function landscape() {
+  const ground = terrain();
   ground.computeVertexNormals();
   const paths = tracks.map((points) => {
     const curve = new T.CatmullRomCurve3(points);
@@ -141,4 +146,40 @@ export function landscape() {
     return { road, marks };
   });
   return { ground, paths };
+}
+
+// A single overhead print of the same terrain keeps the chart playable without WebGL.
+export function drawChart(canvas: HTMLCanvasElement, elevation: number) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const ground = terrain();
+  const positions = ground.getAttribute("position"),
+    colors = ground.getAttribute("color");
+  const faces = ground.getIndex()!.array;
+  const tint = new T.Color();
+  ctx.reset();
+  ctx.setTransform(100, 0, 0, 100, canvas.width / 2, canvas.height / 2);
+  ctx.lineWidth = 0.009;
+  for (let i = 0; i < faces.length; i += 3) {
+    const a = faces[i]!;
+    if (positions.getY(a) < 0) continue;
+    ctx.beginPath();
+    for (let j = i; j < i + 3; j++) {
+      const v = faces[j]!;
+      ctx.lineTo(positions.getX(v), positions.getZ(v) * elevation - positions.getY(v) * 0.45);
+    }
+    ctx.closePath();
+    ctx.fillStyle = ctx.strokeStyle = tint.fromBufferAttribute(colors, a).getStyle();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "#964b1f";
+  ctx.lineWidth = 0.07;
+  ctx.setLineDash([0.13, 0.075]);
+  for (const track of tracks) {
+    ctx.beginPath();
+    for (const p of track) ctx.lineTo(p.x, p.z * elevation - p.y * 0.45);
+    ctx.stroke();
+  }
+  ground.dispose();
 }

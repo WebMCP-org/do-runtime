@@ -120,8 +120,8 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
 .island[aria-pressed=true] span{transform:translateY(-3px) scale(1.1);outline:2px solid white}
 .island small{position:absolute;top:8%;right:0;display:flex}
 .island small i{width:16px;height:16px;border:2px solid white;box-shadow:0 2px 4px #113a4d88}
-.paper{background:#25879b;border-radius:18px}
-.paper .island{background:#dabe78;border-radius:100%;height:18%}
+.paper>canvas{position:absolute;inset:0;width:100%;height:100%;filter:drop-shadow(0 0 3px #fffbdf) drop-shadow(0 4px 15px #32e1db)}
+.paper .island{align-items:center}
 .journal{position:absolute;bottom:13px;left:15px;width:min(20vw,240px);z-index:4;font-size:13px}
 .journal summary{padding:9px 14px;overflow-wrap:anywhere}
 .journal details[open]{background:#103b42;border-radius:18px;padding:5px 5px 12px;box-shadow:0 6px 14px #05192277}
@@ -217,6 +217,7 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
   .pennant{padding-bottom:23px}
 }
 
+.voyage:not(:has(.paper,canvas[data-ready]))::after{content:"Opening the chart…";position:absolute;inset:0;z-index:5;display:grid;place-items:center;background:linear-gradient(#142d3b66,#142d3b66),var(--harbor) 52% center/cover;font:700 28px var(--serif);text-shadow:0 2px 6px black}
 .loading{place-content:center;justify-items:center;color:#ffe8af;text-shadow:0 2px 6px black}
 .loading::before{background:#142d3b66}
 .loading button{margin:12px}

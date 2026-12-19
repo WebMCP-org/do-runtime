@@ -47,6 +47,7 @@ try {
     assert.equal(await post(c, 2, "join", { name: "Cy" }), 200);
     await button(host, "Start game").click();
     await guest.getByText("Ada’s turn").waitFor();
+    await guest.locator("canvas[data-ready]").waitFor();
     // A visible dock can still be covered by the turn controls on a short phone.
     for (const viewport of [
       { width: 667, height: 375 },

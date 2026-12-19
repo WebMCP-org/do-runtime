@@ -3,7 +3,7 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as T from "three";
 import { chart, lanes, cargo, colors, type Game } from "./rules";
 import { models } from "./models";
-import { landscape, quay } from "./terrain";
+import { landscape, quay, drawChart } from "./terrain";
 
 const width = 15.8,
   height = 10.1;
@@ -106,6 +106,12 @@ function Boat({ id, at, offset }: { id: number; at: number; offset: number }) {
   );
 }
 
+// Keep the painted harbor up through shader compilation, even in demand mode.
+function revealChart(this: T.Mesh, renderer: T.WebGLRenderer) {
+  renderer.domElement.dataset.ready = "true";
+  this.onAfterRender = T.Mesh.prototype.onAfterRender;
+}
+
 function MapScene({
   game,
   choices,
@@ -149,7 +155,7 @@ function MapScene({
       />
       <group scale-z={stretch}>
         <Sea />
-        <mesh geometry={ground} castShadow receiveShadow>
+        <mesh geometry={ground} castShadow receiveShadow onAfterRender={revealChart}>
           <meshStandardMaterial vertexColors roughness={0.9} flatShading />
         </mesh>
         {paths.map(({ road, marks }, i) => {
@@ -223,6 +229,12 @@ function MapScene({
   );
 }
 
+function Chart() {
+  const paper = useRef<HTMLCanvasElement>(null);
+  useLayoutEffect(() => drawChart(paper.current!, elevation), []);
+  return <canvas aria-hidden="true" ref={paper} width={width * 100} height={height * 100} />;
+}
+
 export function Board({
   game,
   choices,
@@ -247,6 +259,7 @@ export function Board({
   const webGL = useMemo(() => !!document.createElement("canvas").getContext("webgl2"), []);
   return (
     <div ref={board} className={"map" + (!webGL ? " paper" : "")} style={{ aspectRatio: width / height }}>
+      {!webGL && <Chart />}
       {webGL && pixels > 0 && (
         <div className="seascape">
           <Canvas
