@@ -1,5 +1,7 @@
 # Fern and DO Studio
 
+[Play Lantern Bay](https://do-runtime-lantern-bay.alexmnahas.workers.dev/) with friends or [customize the 3D multiplayer blueprint](bay/README.md).
+
 [Play Fern Arcade](https://do-runtime-arcade.alexmnahas.workers.dev/) or [run a blind 3D game comparison](arcade/README.md).
 
 [Make a restaurant schedule](https://do-runtime-fern.alexmnahas.workers.dev/?blueprint=restaurant).

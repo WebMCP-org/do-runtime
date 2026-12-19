@@ -31,6 +31,7 @@ export const templates = {
     capacity: 0,
     sample: ["Mira · Pick a time for lunch", "Eli · Send the photos", "Sam · Confirm Friday"],
   },
+  bay: { title: "Lantern Bay", description: "Sail and trade with friends." },
   arcade: { title: "Arcade", description: "Design a 3D race." },
   game: {
     title: "High ground",
