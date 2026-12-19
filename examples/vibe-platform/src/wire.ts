@@ -78,6 +78,7 @@ export interface PageRpc {
 /** The boot message. A `MessagePort` is not a value capnweb can serialise, so it */
 /** travels once by raw `postMessage` with a transfer list, and everything after is capnweb. */
 export type WorkspaceBoot = {
+  setup: string | null;
   port: MessagePort;
 };
 

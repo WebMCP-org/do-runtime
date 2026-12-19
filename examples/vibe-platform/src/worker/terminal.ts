@@ -4,6 +4,8 @@ import instructions from "../../guide/AGENTS.md?raw";
 import agent from "../../guide/agent.md?raw";
 import ui from "../../guide/ui.md?raw";
 import cloud from "../../guide/cloud.md?raw";
+import restaurant from "../../starter/restaurant/guide.md?raw";
+import game from "../../starter/game/guide.md?raw";
 import { dependencies, devDependencies } from "../../package.json";
 
 // Mount current advice for every project without changing its files or export.
@@ -19,7 +21,7 @@ const guides = {
 
 export type Script = { script: string; cwd?: string };
 export type Source = Record<string, string>;
-export type Invocation = Script & { files: Source };
+export type Invocation = Script & { files: Source; kind?: string };
 export type Result = {
   stdout: string;
   stderr: string;
@@ -33,8 +35,13 @@ const output = (text: string) =>
 
 // Fresh shell per command. No host paths, network, package installation or credentials.
 // Only successful text changes under /project can return to the workspace actor.
-export async function execute({ files, script, cwd = ROOT }: Invocation): Promise<Result> {
+export async function execute({ files, script, kind, cwd = ROOT }: Invocation): Promise<Result> {
   files = { ...files, ...guides };
+  if (kind === "restaurant") files["/guide/blueprint.md"] = restaurant;
+  if (kind === "game")
+    files["/guide/blueprint.md"] = game
+      .replace("{{three}}", devDependencies.three)
+      .replace("{{fiber}}", devDependencies["@react-three/fiber"]);
   const fs = new InMemoryFs(
     Object.fromEntries(Object.entries(files).map(([path, text]) => [ROOT + path, text])),
   );
@@ -65,7 +72,7 @@ export async function execute({ files, script, cwd = ROOT }: Invocation): Promis
       if (files[key] !== text) changes[key] = text;
     }
   }
-  if (Object.keys(changes).some((key) => Object.hasOwn(guides, key)))
+  if (Object.keys(changes).some((key) => key.startsWith("/guide/") || key === "/AGENTS.md"))
     throw new Error("AGENTS.md and guide/ are read-only.");
   return { stdout: output(stdout), stderr: output(stderr), exitCode, changes };
 }

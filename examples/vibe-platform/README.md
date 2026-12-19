@@ -1,11 +1,21 @@
 # Fern and DO Studio
 
-[Open Fern](https://do-runtime-fern.alexmnahas.workers.dev/) and choose **Saturday market**.
-Claim a shift, refresh, then go back to **Your apps**. Picking the example again creates an
-independent copy. **Friday doubles** promotes a waiting player when someone cancels.
-**Thursday replies** starts with sample subjects and takes manual entries. It has no inbox access.
+[Make a restaurant schedule](https://do-runtime-fern.alexmnahas.workers.dev/?blueprint=restaurant).
+Choose a week, service hours and staff. Try the sample names. Clear a shift to see the gap,
+refill it, then tick the two sign-offs to download the week. Sign-off is a manual checklist.
+The [calendar file](https://support.google.com/calendar/answer/37118) imports once in local time.
+Later changes clear sign-off and need a new download. No calendar account is connected.
 
-![Fern’s home screen with an idea box and three working examples](../../docs/assets/fern-home.png)
+![Fern’s illustrated restaurant schedule, market, tennis, reply list and game blueprints](../../docs/assets/fern-home.webp)
+
+[Try another blueprint](https://do-runtime-fern.alexmnahas.workers.dev/). Claim a market shift,
+manage a doubles waitlist or keep a manual reply list. **Saved** holds bookmarks. **Your apps**
+reopens working copies. **Share** can send the original blueprint without your answers or rows.
+**Download project** includes your source and setup answers, including names.
+
+In **High ground**, pass the device or [start a hosted table](https://do-runtime-high-ground.alexmnahas.workers.dev/)
+and copy its invite link. Each hosted table runs the original game with anonymous seats.
+Anyone with the link can make moves and reset the board. The hosted demo receives no project files.
 
 Click an app’s name to rename it in the gallery. **Advanced** opens Studio’s editor, terminal,
 inspector and export controls. [The original Studio](https://do-runtime-studio.alexmnahas.workers.dev/)
@@ -36,8 +46,8 @@ Project URLs select local data in this browser. Sharing a URL does not transfer 
 
 1. Open Fern in a [desktop browser with Site tools](https://learn.chatgpt.com/docs/webmcp)
    or in Chrome with [Rook](https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi).
-2. Type “Count my swimming laps. Give me a big plus button and remember my count.”
-   Choose **Continue**. In an existing app, use **Ask an assistant**.
+2. Choose **Start from scratch**, type “Count my swimming laps. Give me a big plus button
+   and remember my count.” Choose **Continue**. In an existing app, use **Customize**.
 3. Review and copy the request, then paste it into your assistant with the app open in the same tab.
    Fern holds the initial text in tab storage until copy or a successful edit. It has no built-in model
    or API key. Your assistant’s own usage limits apply.
@@ -94,7 +104,13 @@ over [Cap’n Web](src/wire.ts). Rolldown bundles relative TypeScript imports an
 modules locally. No CDN is needed. The preview forwards `/api/*` requests to the [Agent Worker](src/worker/agent.worker.ts).
 Saving a server file drains requests, releases the old OPFS pool and places the new class over the same data.
 
+The [schedule](starter/restaurant) and [game](starter/game) blueprints each carry their own
+`src/`, `server/` and `guide.md`. First boot writes the answers to `server/config.ts`. The
+shell mounts the matching guide as `guide/blueprint.md` on demand. The game loads
+[React Three Fiber](https://r3f.docs.pmnd.rs/getting-started/installation) and Three.js on demand.
 For styling, write plain CSS in `src/style.css` or start it with `@import "tailwindcss";`.
+To use [Rook design tokens](https://github.com/WebMCP-org/design-system/tree/main/packages/design-tokens),
+place `@import "@mcp-b/design-tokens";` above either. The component library stays separate.
 New apps include [theme colors and three common styles](starter/style.css). The in-tab compiler
 reads complete [Tailwind classes](https://tailwindcss.com/docs/detecting-classes-in-source-files)
 from JS and TS sources. Use `"text-red-700"`, avoiding dynamic fragments like `"text-" + color`.
@@ -107,6 +123,15 @@ Authored modules load outside Vite's await transform. Development builds can war
 lock after `await request.json()`. The guestbook tests check the resulting state across restarts.
 
 ## Publish
+
+The optional [hosted game](rooms/index.ts) has its own origin, per-table SQLite Agent and
+[request limit](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/).
+Its [WebSocket](https://developers.cloudflare.com/agents/agent-class/state/) is read-only.
+Only validated HTTP moves with the current revision advance the board. Table state persists
+until reset. Keep the room link private. To test a separate host locally, run `node rooms/build.mjs`,
+then `pnpm exec wrangler dev -c rooms/wrangler.jsonc --local --port 8792`. Run `node rooms/check.mjs`
+to verify two players and a separate table. Set
+`VITE_GAME_HOST=http://localhost:8792/` when starting or building Fern to show it under **Share**.
 
 **Export** downloads the original files plus a built frontend, Wrangler config and SQLite migration.
 Unzip, run `pnpm install` and `pnpm exec wrangler deploy --dry-run`. Check the generated Worker
@@ -135,6 +160,7 @@ pnpm exec wrangler deploy -c publish/wrangler.jsonc \
 
 `pnpm e2e` runs Chromium, a real stdio relay, a Wrangler dry run and workerd.
 The publisher test substitutes Cloudflare’s external APIs, then boots the captured upload and
-checks both guestbook persistence and two claims for one remaining shift. Set `STUDIO_URL` to exercise a hosted editor. The suite creates no cloud
+checks persistence, competing writes, approval rules and live moves between browser profiles.
+Set `STUDIO_URL` to exercise a hosted editor. The suite creates no cloud
 resources. For a live check, edit both files, deploy through consent, sign the public guestbook,
 reload, and compare `/api/visits` to `project test /api/visits` in the original tab.

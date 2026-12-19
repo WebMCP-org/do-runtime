@@ -11,7 +11,9 @@
  * sandboxed iframe and forward /api calls to the authored Agent.
  */
 
+import "@fontsource-variable/dm-sans/index.css";
 import "./studio.css";
+import { templateFor } from "./templates";
 import { dependencies } from "../package.json";
 import { configureProject } from "./projects";
 import { setupAssistant } from "./assistant";
@@ -118,6 +120,10 @@ if (requestedProject === null) {
   throw new Error("Invalid project name");
 }
 const project = requestedProject;
+const kind = templateFor(project);
+const setupKey = "fern:setup:" + project;
+const setup = sessionStorage.getItem(setupKey);
+if (setup) $("#loading").textContent = "Building your app…";
 window.addEventListener("beforeunload", (event) => {
   if (editor?.dirty) event.preventDefault();
 });
@@ -159,7 +165,7 @@ class PageTarget extends RpcTarget implements PageRpc {
 // One raw `postMessage` carries the port, because a `MessagePort` is not a value
 // capnweb can serialise. Everything after this is capnweb.
 const channel = new MessageChannel();
-workspaceWorker.postMessage({ port: channel.port2 } satisfies WorkspaceBoot, [channel.port2]);
+workspaceWorker.postMessage({ port: channel.port2, setup } satisfies WorkspaceBoot, [channel.port2]);
 const workspace = newMessagePortRpcSession<WorkspaceRpc>(channel.port1, new PageTarget());
 
 // ---------------------------------------------------------------------------
@@ -236,6 +242,10 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
   if (entry === ENTRY) {
     for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
       modules.set(`/deps/${name}.cjs`, text);
+    if (kind === "game") {
+      const extras = await import("virtual:fern-3d");
+      for (const [name, text] of Object.entries(extras.default)) modules.set(`/deps/${name}.cjs`, text);
+    }
   }
 
   const bundle = await rolldown({
@@ -263,7 +273,7 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
   try {
     const { output } = await bundle.generate(
       iifeName === undefined
-        ? { format: "esm" }
+        ? { format: "esm", minify: entry === ENTRY && kind === "game" }
         : {
             format: "iife",
             name: iifeName,
@@ -442,6 +452,18 @@ addEventListener("message", (event: MessageEvent) => {
   // validation is the authority check for the one sandboxed frame.
   if (event.source !== preview.contentWindow || event.origin !== "null") return;
   const data: unknown = event.data;
+  if (kind === "restaurant" && typeof data === "object" && data !== null &&
+      "calendar" in data && typeof data.calendar === "string" && data.calendar.length <= 64000 &&
+      data.calendar.startsWith("BEGIN:VCALENDAR\r\n")) {
+    const dialog = $<HTMLDialogElement>("#calendar");
+    if (dialog.open) return;
+    const link = $<HTMLAnchorElement>("#calendar a");
+    link.href = URL.createObjectURL(new Blob([data.calendar], { type: "text/calendar" }));
+    dialog.onclose = () => URL.revokeObjectURL(link.href);
+    link.onclick = () => setTimeout(() => dialog.close(), 0);
+    dialog.showModal();
+    return;
+  }
   if (typeof data === "object" && data !== null && "preview" in data) {
     log(`preview: ${String(data.preview)}`, true);
     return;
@@ -602,6 +624,8 @@ The files under \`server/\` and \`src/\` are the exact workspace sources. \`work
 It does not create Cloudflare resources, upload anything, or prove production credentials.
 
 Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec wrangler deploy\`.
+Setup answers, including any names in source files, may be visible to everyone who opens the app.
+Use sample data until you have added access controls. Local database rows are not part of this ZIP.
 `;
   const packageJson = `${JSON.stringify(
     {
@@ -640,6 +664,33 @@ const output = $<HTMLElement>("#output");
 const logsTab = $<HTMLButtonElement>("#logsTab");
 const terminalTab = $<HTMLButtonElement>("#terminalTab");
 const publish = $<HTMLButtonElement>("#publish");
+const share = $<HTMLButtonElement>("#share");
+const sharing = $<HTMLDialogElement>("#sharing");
+if (kind === "game" && import.meta.env.VITE_GAME_HOST) {
+  $<HTMLElement>("#table").hidden = false;
+  $<HTMLAnchorElement>("#table a").href = import.meta.env.VITE_GAME_HOST;
+}
+const link = $<HTMLInputElement>("#link");
+const copyLink = $<HTMLButtonElement>("#copyLink");
+$<HTMLElement>("#fresh").hidden = kind === "idea" || kind === "fern";
+link.value = location.origin + "/?blueprint=" + kind;
+share.onclick = () => {
+  copyLink.textContent = "Copy blueprint link";
+  sharing.showModal();
+};
+copyLink.onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(link.value);
+    copyLink.textContent = "Copied";
+  } catch {
+    link.select();
+    copyLink.textContent = "Copy the selected link";
+  }
+};
+$<HTMLButtonElement>("#zip").onclick = () => {
+  sharing.close();
+  exportButton.click();
+};
 
 function showLog(logs: boolean) {
   logPane.hidden = !logs;
@@ -702,7 +753,7 @@ function setBusy(value: boolean) {
   busy = value;
   editor?.setBusy(value);
   advanced.disabled = value;
-  for (const control of [saveButton, buildButton, exportButton, publish, terminal.querySelector("button")!])
+  for (const control of [saveButton, buildButton, exportButton, share, publish, terminal.querySelector("button")!])
     control.disabled = value;
 }
 
@@ -793,7 +844,7 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
       if (response.status >= 400) report.exitCode = 1;
     } else {
       const files = await readProject();
-      const { changes, ...result } = await runShell({ ...input, files }, signal);
+      const { changes, ...result } = await runShell({ ...input, files, kind }, signal);
       Object.assign(report, result);
       signal?.throwIfAborted();
       if (Object.keys(changes).length) await save(changes, report);
@@ -847,6 +898,7 @@ exportButton.onclick = () =>
 async function boot(): Promise<void> {
   setBusy(true);
   await workspace.ready();
+  sessionStorage.removeItem(setupKey);
   log(`actor placed; crossOriginIsolated=${String(crossOriginIsolated)}`);
   if (address.searchParams.has("advanced")) await openEditor();
   setBusy(false);

@@ -100,8 +100,7 @@ dialog p { color: #c1c3c8; }
 }
 #project { min-width: 0; border: 0; }
 #project span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.home-link { font: bold 23px Georgia,serif; letter-spacing: -1px; display: flex; align-items: center; gap: 5px; color: var(--ink); text-decoration: none; }
-.advanced .home-link img { filter: brightness(2.4); }
+.home-link { font: 1000 31px/1 "DM Sans Variable", sans-serif; transform: skew(-13deg); letter-spacing: -.078em; color: var(--ink); text-decoration: none; }
 #advanced[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
 #rename { display: flex; gap: 7px; margin-top: 16px; }
 dialog input, #request { color: var(--ink); background: var(--panel); border-radius: 8px; border: 1px solid var(--muted); font: inherit; padding: 9px; min-width: 0; }
@@ -119,7 +118,7 @@ dialog input, #request { color: var(--ink); background: var(--panel); border-rad
 #loading { position: absolute; inset: 42px 0 0; display: grid; place-items: center; background: var(--panel); }
 .ready #loading { display: none; }
 body:not(.advanced) {
-  color-scheme: light; --ink: #183d32; --panel: #fafbf7; --accent: #205b40; --rule: #d9e0d5; --muted: #546358;
+  color-scheme: light; --ink: #13130f; --panel: #fcf9f2; --accent: #043373; --rule: #dbd8cf; --muted: #53514b; font-family: "DM Sans Variable",sans-serif;
   color: var(--ink); background: var(--rule);
 }
 body:not(.advanced) :is(#export,#publish,aside,#source,#dock,.switch,footer,#inspect,#build) { display: none; }
@@ -130,11 +129,11 @@ body:not(.advanced) .bar { height: 32px; color: var(--muted); font-size: 12px; f
 body:not(.advanced) #banner { color: #842f1d; background: #ffe7da; }
 body:not(.advanced) dialog { background: var(--panel); color: var(--ink); border-color: var(--rule); }
 body:not(.advanced) dialog p { color: var(--muted); }
-body:not(.advanced) :is(#connect,button.primary) { color: white; background: var(--accent); padding: 9px 13px; border-radius: 24px; }
-body:not(.advanced) button:hover { color: var(--ink); background: #e1eed9; }
-body:not(.advanced) :is(#connect,button.primary):hover:not(:disabled) { background: var(--ink); color: white; }
+body:not(.advanced) button.primary { color: white; background: var(--accent); padding: 9px 13px; border-radius: 9px; }
+body:not(.advanced) button:hover { color: var(--ink); background: #eae6da; }
+body:not(.advanced) button.primary:hover:not(:disabled) { background: var(--ink); color: white; }
 body:not(.advanced) #connect span, #project span { display: inline; }
-body:not(.advanced) :is(pre,code) { color: var(--ink); background: #ebf1e6; }
+body:not(.advanced) :is(pre,code) { color: var(--ink); background: #f4efdf; }
 @media(max-width:700px) {
   header { flex-wrap: wrap; }
   .home-link { font-size: 20px; }
@@ -147,4 +146,16 @@ body:not(.advanced) :is(pre,code) { color: var(--ink); background: #ebf1e6; }
 @media(max-width: 510px) {
   body:not(.advanced) header .spacer { flex-basis: 100%; height: 0; }
   body:not(.advanced) #project { max-width: calc(100% - 105px); }
+}
+body:not(.advanced) .home-link,#calendar a,#table a { color: var(--accent); }
+#calendar a,#table a { font-weight: 750; }
+body:not(.advanced) header button { border: 0; font-size: 14px; font-weight: 680; }
+body:not(.advanced) .bar { background: var(--panel); }
+.advanced #share { display: none; }
+#sharing input { width: 100%; margin-bottom: 9px; }
+#sharing h3 { margin: 18px 0 0; }
+#sharing p { margin-top: 4px; }
+@media(max-width: 360px) {
+  body:not(.advanced) :is(#advanced,#connect) svg { display: none; }
+  body:not(.advanced) header { gap: 4px; }
 }

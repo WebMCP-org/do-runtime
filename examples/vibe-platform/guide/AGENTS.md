@@ -8,4 +8,4 @@ Edit with quoted heredocs or apply_patch. One successful command saves src/ and 
 - Imports support relative files, React, react-dom/client, agents and cloudflare:workers. No installs, secrets or external bindings.
 - Verify with project test /api/... (GET), project logs or project inspect, each alone. Check the preview.
 
-Read only as needed: guide/ui.md, guide/agent.md, guide/cloud.md.
+Read guide/blueprint.md if present. More: guide/ui.md, guide/agent.md, guide/cloud.md.

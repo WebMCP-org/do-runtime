@@ -1,9 +1,10 @@
 <header>
-    <a class="home-link" href="/" aria-label="Back to your apps"><img src="/canopy.svg" alt="" width="26" height="30">Fern</a>
+    <a class="home-link" href="/#apps" aria-label="Back to your apps">fern</a>
     <span class="slash">/</span><button id="project" title="Rename in gallery"><span>My app</span><i data-lucide="pencil"></i></button>
     <span class="spacer"></span>
     <button id="advanced" disabled aria-pressed="false"><i data-lucide="code-xml"></i>Advanced</button>
-    <button id="connect" aria-label="Ask an assistant" disabled><i data-lucide="message-circle"></i><span>Ask an assistant</span></button>
+    <button id="connect" title="Ask an assistant" disabled><i data-lucide="message-circle"></i><span>Customize</span></button>
+    <button id="share" class="primary" disabled>Share</button>
     <button id="export" aria-label="Export" title="Download Wrangler project"><i data-lucide="download"></i><span>Export</span></button>
     <button id="publish" class="primary"><i data-lucide="cloud-upload"></i>Deploy</button>
   </header>
@@ -86,10 +87,34 @@
     </details>
     <p class="notice">Only use a trusted assistant and local clients. Edits run code that can access this site’s data. Keep passwords and API keys out of your app.</p>
   </dialog>
+  <dialog id="sharing">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2>Share your app</h2>
+    <div id="table" hidden>
+      <h3>Play with a friend</h3>
+      <p>Start a shared table with Fern’s original game. Your edits and names stay here. Anyone with the invite link can play either side.</p>
+      <a target="_blank" rel="noreferrer">Open a new table ↗</a>
+    </div>
+    <div id="fresh">
+      <h3>Send a blueprint</h3>
+      <p>They get a fresh copy without your answers, edits or data.</p>
+      <input id="link" aria-label="Blueprint link" readonly>
+      <button id="copyLink" class="primary">Copy blueprint link</button>
+    </div>
+    <h3>Host it yourself</h3>
+    <p>Download a Cloudflare project with your code and setup answers, including names. It starts with an empty database. Anyone with the public address can make changes.</p>
+    <button id="zip" class="primary">Download project</button>
+  </dialog>
+  <dialog id="calendar">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2>Save this week’s shifts?</h2>
+    <p>The calendar includes team names. Import it into your calendar in the restaurant’s time zone. Changes won’t sync automatically.</p>
+    <a download="schedule.ics">Save schedule.ics</a>
+  </dialog>
   <dialog id="deployment">
     <form method="dialog"><button aria-label="Close">×</button></form>
     <h2>Deploy to Cloudflare</h2>
-    <p>Publish your saved app to a new public Worker. The local database stays in this browser. The deployed app starts with fresh storage. Anyone with its address can use unprotected features, including edits.</p>
+    <p>Publish your saved app, including setup answers and names, to a new public Worker. The local database stays in this browser. The deployed app starts with fresh storage. Anyone with its address can use unprotected features, including edits.</p>
 
     <p id="deployStatus" role="status"></p>
     <form id="authorize" method="post" action="/publish/start" hidden>

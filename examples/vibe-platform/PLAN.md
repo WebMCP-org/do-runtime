@@ -5,6 +5,8 @@ Keep the code, terminal and Cloudflare controls available under Advanced.
 
 ## Verified in this branch
 
+- [x] Pick a blueprint without a prompt. Save a favorite, customize a rota and export an approved week. A shared blueprint starts with fresh answers.
+- [x] Play High ground across two browsers, reload the winning position and confirm a third browser at a different table stays independent.
 - [x] Start a signup sheet, keep a reply list and run a waitlist with no account.
 - [x] Come back to the gallery, rename an app and open a second independent copy.
 - [x] Describe a new app, build a lap counter with Codex Site tools, edit both sides, and verify two laps after reload.
@@ -16,7 +18,10 @@ Keep the code, terminal and Cloudflare controls available under Advanced.
 
 ## Next experiments
 
-- [ ] Separate the permission to use an app from the permission to edit its source. Try private drafts, published versions, link revocation and copying a template without its rows.
+- [ ] Give a restaurant owner, shift lead and viewer different permissions. Separate draft source from published versions and shared data. Test invite revocation with an open socket.
+- [ ] Use [Google sign-in](https://developers.google.com/identity/openid-connect/openid-connect) for identity. Request calendar access separately. Test reschedules, cancellations, timezone changes and push opt-out.
+- [ ] Compare self-hosting within [Workers Free limits](https://developers.cloudflare.com/durable-objects/platform/pricing/) with a managed plan for private invites, versions and backups. Test [subscription webhooks](https://docs.stripe.com/billing/subscriptions/webhooks) in test mode. Confirm usage limits, deletion and backup recovery before charging.
+- [ ] Keep hosting limited to reviewed templates until generated code runs in separate tenants. Validate [Workers for Platforms](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/) isolation and [costs](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/platform/pricing/) before accepting uploads.
 - [ ] With two signed-in people, claim the same last spot. Verify one winner, a waitlist, revocation and a compatible rollback during a write. See Cloudflare’s [dynamic agents example](https://github.com/cloudflare/agents/tree/4a34d575f859d6e65d786e386749d4a510c411d6/examples/next/dynamic-agents).
 - [ ] Use [voice input](https://github.com/cloudflare/agents/tree/4a34d575f859d6e65d786e386749d4a510c411d6/examples/voice-input) for an editable transcript. Explain where audio goes before requesting the mic.
 - [ ] Ask a supported Chrome assistant to make an edit. Confirm tool discovery, cancellation and reload before advertising Gemini support. [Chrome WebMCP](https://developer.chrome.com/docs/ai/webmcp)

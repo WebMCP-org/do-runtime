@@ -3,48 +3,99 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f7ef">
-  <title>Fern · Your apps</title>
+  <meta name="theme-color" content="#fcf9f2">
+  <title>Fern · Blueprints</title>
   <link rel="icon" href="/canopy.svg">
 </head>
 <body hidden>
   <header>
-    <span class="logo"><img src="/canopy.svg" alt="" width="33" height="36">Fern</span>
-    <button id="help">How it works</button>
+    <a class="logo" href="/" aria-label="Fern home">fern</a>
+    <nav aria-label="Library">
+      <a href="#blueprints"><i data-lucide="layers"></i>Blueprints</a>
+      <a href="#apps"><i data-lucide="layout-grid"></i>Your apps</a>
+      <a href="#saved"><i data-lucide="bookmark"></i>Saved</a>
+    </nav>
+    <div class="extra">
+      <button id="help"><i data-lucide="circle-question-mark"></i>How it works</button>
+      <a href="/?project=fern&amp;advanced"><i data-lucide="code-xml"></i>Open Studio</a>
+    </div>
   </header>
   <main>
-    <div class="welcome">
-      <h1>What would make your week easier?</h1>
-      <form id="idea">
-        <textarea id="prompt" rows="2" maxlength="3000" required aria-label="Describe your app" placeholder="I'd like a sign-up sheet for Saturday’s market. Let people pick a shift and show me where we need help."></textarea>
-        <div>
-          <span>Use your own assistant</span>
-          <button class="next">Continue <span aria-hidden="true">→</span></button>
-        </div>
-      </form>
-      <p id="problem" role="alert" hidden></p>
-    </div>
-    <section id="yours" hidden>
-      <h2>Your apps <small>Saved in this browser</small></h2>
-      <nav id="gallery" aria-label="Your apps"></nav>
+    <h1>What do you want to make?</h1>
+    <p id="problem" role="alert" hidden></p>
+    <section data-view="blueprints">
+      <article class="hero">
+        <h2>Restaurant <br>schedule</h2>
+        <p>Plan shifts, spot gaps and get your team’s sign-off.</p>
+        <button class="primary" id="schedule">Make a schedule</button>
+      </article>
+      <h2>Explore blueprints</h2>
+      <div class="grid" id="examples"></div>
     </section>
-    <section>
-      <h2>Try an example <small>No account needed</small></h2>
-      <div id="examples"></div>
+    <section data-view="apps" hidden>
+      <p>Saved in this browser. Export your work before clearing site data.</p>
+      <div class="grid" id="gallery"></div>
+      <p class="empty">Your first app will live here. <a href="#blueprints">Pick a blueprint</a></p>
     </section>
+    <section data-view="saved" hidden>
+      <div class="grid" id="pinned"></div>
+      <p class="empty">Use the bookmark on a <a href="#blueprints">blueprint</a> to save it here.</p>
+    </section>
+    <button id="scratch"><i data-lucide="plus"></i>Start from scratch</button>
   </main>
-  <footer>Start with your assistant in this browser. Your apps are saved here. Export a copy before clearing site data.
-    <a href="/?project=fern&amp;advanced">Open Studio</a>
-  </footer>
-  <dialog aria-labelledby="about">
+  <dialog id="setup" aria-labelledby="step">
     <form method="dialog"><button aria-label="Close">×</button></form>
-    <h2 id="about">Make an app with Fern</h2>
-    <h3>Try something</h3>
-    <p>Pick an example for a fresh copy you can use right away. Return here to find it in Your apps.</p>
-    <h3>Let your assistant build it</h3>
-    <p>Open Fern in <a href="https://learn.chatgpt.com/docs/webmcp" target="_blank" rel="noreferrer">ChatGPT or Codex</a> on desktop, or use <a href="https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi" target="_blank" rel="noreferrer">Rook in Chrome</a>. Claude Desktop can connect through a local relay. Use your device’s dictation or type an idea. Continue to copy it into your assistant.</p>
-    <h3>You decide what goes online</h3>
-    <p>Apps live in this browser. Clearing site data removes them. A link to this page won’t transfer your files. Use Advanced to download your app or publish on a host with Cloudflare connected. Assistant and hosting limits may apply.</p>
+    <div class="cover"></div>
+    <form id="questions">
+      <small id="progress"></small>
+      <h2 id="step" tabindex="-1"></h2>
+      <fieldset>
+        <label><span id="name-label">App name</span><input name="title" maxlength="48" required></label>
+        <label data-for="restaurant">Week starting Monday<input type="date" name="monday" min="2000-01-03" max="2099-12-28" step="7" required></label>
+        <label data-for="game">Coral player<input name="coral" maxlength="24" value="Robin" required></label>
+        <label data-for="game">Gold player<input name="gold" maxlength="24" value="Jules" required></label>
+        <label data-for="board" class="check"><input name="sample" type="checkbox" checked>Include example entries</label>
+      </fieldset>
+      <fieldset>
+        <p>Choose your service days and hours. Each day gets one shift per role.</p>
+        <div id="days" role="group" aria-label="Service days"></div>
+        <div class="row">
+          <label>Starts<input type="time" name="start" required></label>
+          <label>Ends<input type="time" name="end" required></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <p>Try these names or enter your own, separated by commas. We’ll rotate the shifts for you.</p>
+        <label>Kitchen<input name="kitchen" maxlength="240" required></label>
+        <label>Front of house<input name="service" maxlength="240" required></label>
+        <label>Who needs to sign off? (optional)<input name="reviewers" maxlength="120"></label>
+        <p>Record sign-off by hand. Names stay in this browser unless you export or publish the app.</p>
+      </fieldset>
+      <p role="alert" id="invalid"></p>
+      <div class="row">
+        <button type="button" id="back">Back</button>
+        <button class="primary" id="next">Next</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="blank" aria-labelledby="from-scratch">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2 id="from-scratch">Start from scratch</h2>
+    <form id="idea">
+      <p>Describe what you need, then take the request to your assistant in this tab.</p>
+      <textarea id="prompt" rows="4" maxlength="3000" required aria-label="Describe your app" placeholder="I’d like a sign-up sheet for a community supper…"></textarea>
+      <button class="primary">Continue</button>
+    </form>
+  </dialog>
+  <dialog id="about" aria-labelledby="about-title">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2 id="about-title">Make an app with Fern</h2>
+    <h3>Pick a blueprint</h3>
+    <p>Answer a few questions to get a working copy. No account needed. Find it again in Your apps on this browser.</p>
+    <h3>Make it your own</h3>
+    <p>Use Customize with <a href="https://learn.chatgpt.com/docs/webmcp" target="_blank" rel="noreferrer">ChatGPT or Codex</a> on desktop, <a href="https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi" target="_blank" rel="noreferrer">Rook in Chrome</a>, or Claude Desktop with the local relay.</p>
+    <h3>Choose what to share</h3>
+    <p>A blueprint link starts a fresh copy. Export for your own hosting or publish from a connected Studio. Public apps allow anyone to make changes. Clearing site data removes local apps.</p>
   </dialog>
   <script type="module" src="/src/start.ts"></script>
 </body>

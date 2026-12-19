@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { testPublisher } from "./publisher.mjs";
 import { testGallery } from "./gallery.mjs";
+import { testSchedule, testGame } from "./blueprints.mjs";
 import { testRelay } from "./relay.mjs";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -508,6 +509,12 @@ PATCH`);
 
   await step("gallery starters persist independently and an assistant builds a custom app", () =>
     testGallery(page, home, bash),
+  );
+  await step("a restaurant builds, signs off and downloads its own rota", () =>
+    testSchedule(page, home, bash),
+  );
+  await step("a game rejects stale moves and syncs two players on workerd", () =>
+    testGame(page, home, bash),
   );
 
   await step("the page raised no errors beyond the ones the steps cause on purpose", async () => {

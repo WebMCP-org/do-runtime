@@ -4,7 +4,11 @@ import { testPublisher } from "./publisher.mjs";
 export async function testGallery(page, home, bash) {
   const app = page.frameLocator("#preview");
   const gallery = () => page.getByLabel("Back to your apps").click();
-  const example = (name) => page.locator("#examples").getByText(name).click();
+  const example = async (name) => {
+    await page.getByRole("link", { name: "Blueprints" }).click();
+    await page.locator("#examples").getByText(name).click();
+    await page.locator("#next").click();
+  };
   async function add(text) {
     await app.getByRole("textbox").fill(text);
     await app.locator("form button").click();
@@ -59,6 +63,7 @@ export async function testGallery(page, home, bash) {
   await gallery();
 
   const request = "Make me a list of errands";
+  await page.locator("#scratch").click();
   await page.getByLabel("Describe your app").fill(request);
   await page.getByRole("button", { name: "Continue" }).click();
   await page.locator("#agents[open]").waitFor();
@@ -72,11 +77,13 @@ export async function testGallery(page, home, bash) {
   const edit = await bash(`cat > src/App.tsx <<'APP'
 export function App() { return <h1 className="bg-[#abcdef] sm:text-2xl">Errands</h1> }
 APP
-sed -i 's|/api/items|/api/errands|' server/agent.ts`);
+sed -i 's|/api/items|/api/errands|' server/agent.ts
+sed -i '1i @import "@mcp-b/design-tokens";' src/style.css`);
   assert.equal(edit.exitCode, 0, edit.stderr);
   await page.locator("#agents").waitFor({ state: "hidden" });
   assert.match((await bash("project test /api/errands")).stdout, /^200 /);
   const heading = app.getByText("Errands", { exact: true });
   assert.equal(await heading.evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(171, 205, 239)");
   assert.equal(await heading.evaluate((el) => getComputedStyle(el).fontSize), "24px");
+  assert.ok(await heading.evaluate((el) => getComputedStyle(el).getPropertyValue("--sigvelo-color-text")));
 }

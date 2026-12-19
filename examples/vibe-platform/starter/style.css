@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --color-paper: #f6f7ef;
-  --color-ink: #183d32;
-  --color-leaf: #205b40;
+  --color-paper: #fcf9f2;
+  --color-ink: #13130f;
+  --color-leaf: #043373;
 }
 @layer base {
   body { @apply bg-paper text-ink antialiased; }

@@ -1,8 +1,12 @@
 // Metadata only. Opening the gallery never imports or runs an app.
 export const templates = {
+  restaurant: {
+    title: "Restaurant schedule",
+    description: "Plan shifts and collect sign-off.",
+  },
   market: {
     title: "Saturday market",
-    description: "Let volunteers pick a shift and see who’s still needed.",
+    description: "Let volunteers claim a shift.",
     action: "Claim a spot",
     placeholder: "Your first name",
     slots: ["8–10 am", "10 am–noon", "Noon–2 pm"],
@@ -11,7 +15,7 @@ export const templates = {
   },
   doubles: {
     title: "Friday doubles",
-    description: "Fill four spots and move the next player up if someone cancels.",
+    description: "Fill a court and manage a waitlist.",
     action: "Join",
     placeholder: "Player name",
     slots: [],
@@ -20,17 +24,21 @@ export const templates = {
   },
   brief: {
     title: "Thursday replies",
-    description: "Keep a shortlist of emails to answer before the weekend.",
+    description: "Keep track of who needs a reply.",
     action: "Add",
     placeholder: "Who needs a reply?",
     slots: [],
     capacity: 0,
     sample: ["Mira · Pick a time for lunch", "Eli · Send the photos", "Sam · Confirm Friday"],
   },
+  game: {
+    title: "High ground",
+    description: "Race a friend to the top in 3D.",
+  },
 };
 
-type Template = keyof typeof templates;
-function isTemplate(name: string): name is Template {
+export type Template = keyof typeof templates;
+export function isTemplate(name: string): name is Template {
   return Object.hasOwn(templates, name);
 }
 

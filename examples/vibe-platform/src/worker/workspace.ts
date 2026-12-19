@@ -41,7 +41,15 @@ import ideaAgent from "../../starter/idea-agent.ts?raw";
 import idea from "../../starter/idea.tsx?raw";
 import style from "../../starter/style.css?raw";
 
-function starter(project: string): Record<string, string> {
+// Blueprint folders mirror the editable project. Only source files go into
+// SQLite. Each guide stays outside the project and is mounted by the shell.
+const sources = import.meta.glob<string>("../../starter/*/{src,server}/**/*.{ts,tsx,css}", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+function starter({ project, setup }: WorkspaceEnv): Record<string, string> {
   const kind = templateFor(project);
   if (kind === "fern") {
     return {
@@ -53,15 +61,29 @@ function starter(project: string): Record<string, string> {
   }
   const common = { "/src/main.tsx": entry, "/src/style.css": style };
   if (kind === "idea") return { ...common, "/src/App.tsx": idea, "/server/agent.ts": ideaAgent };
+  // Never splice form input directly into executable source.
+  const config = { ...templates[kind], ...(setup ? JSON.parse(setup) : {}) };
+  const settings = JSON.stringify(config, null, 2);
+  if (kind === "restaurant" || kind === "game") {
+    if (!setup)
+      throw new Error("This app lives in a different browser. Start a fresh copy from Blueprints.");
+    const prefix = `../../starter/${kind}`;
+    const files: Record<string, string> = { "/src/main.tsx": entry };
+    for (const [path, content] of Object.entries(sources)) {
+      if (path.startsWith(prefix + "/")) files[path.slice(prefix.length)] = content;
+    }
+    files["/server/config.ts"] = `export const config = ${settings};\n`;
+    return files;
+  }
   return {
     ...common,
     "/src/App.tsx": boardApp,
     "/server/agent.ts": boardAgent,
-    "/server/config.ts": `export const board = ${JSON.stringify(templates[kind], null, 2)};\n`,
+    "/server/config.ts": `export const board = ${settings};\n`,
   };
 }
 
-export type WorkspaceEnv = { project: string };
+export type WorkspaceEnv = { project: string; setup: string | null };
 
 type FileRow = { path: string; content: string };
 
@@ -80,7 +102,9 @@ export class Workspace extends DurableObject<WorkspaceEnv> {
     // the same OPFS files — the table already has rows and this does nothing.
     const [row] = this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM files").toArray();
     if (row?.n === 0) {
-      for (const [path, content] of Object.entries(starter(env.project))) this.#save(path, content);
+      this.ctx.storage.transactionSync(() => {
+        for (const [path, content] of Object.entries(starter(env))) this.#save(path, content);
+      });
     }
   }
 
@@ -124,7 +148,9 @@ export class Workspace extends DurableObject<WorkspaceEnv> {
     if (url.pathname === "/project") {
       if (request.method === "GET") {
         const rows = this.ctx.storage.sql.exec<FileRow>("SELECT path, content FROM files");
-        return Response.json(Object.fromEntries(rows.toArray().map(({ path, content }) => [path, content])));
+        return Response.json(
+          Object.fromEntries(rows.toArray().map(({ path, content }) => [path, content])),
+        );
       }
       if (request.method !== "PATCH") return refuse(405, "GET or PATCH only");
 

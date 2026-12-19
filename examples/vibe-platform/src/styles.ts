@@ -3,7 +3,12 @@
 import { compile } from "tailwindcss";
 import tailwind from "tailwindcss/index.css?raw";
 
-export async function stylesheet(css: string, sources: string[]) {
+export async function stylesheet(css: string, sources: string[]): Promise<string> {
+  const tokensImport = /^\s*@import\s+["']@mcp-b\/design-tokens["'];/;
+  if (tokensImport.test(css)) {
+    const tokens = await import("@mcp-b/design-tokens/index.css?inline");
+    return tokens.default + "\n" + (await stylesheet(css.replace(tokensImport, ""), sources));
+  }
   const directive = /^\s*@import\s+["']tailwindcss["'];/;
   if (!directive.test(css)) return css;
   const compiler = await compile(css.replace(directive, () => tailwind));

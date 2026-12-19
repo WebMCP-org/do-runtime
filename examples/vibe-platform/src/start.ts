@@ -1,8 +1,20 @@
 // The gallery can open without loading the editor, WASM or any authored code.
 async function start() {
-  if (!new URL(location.href).searchParams.has("project")) {
+  const project = new URL(location.href).searchParams.get("project");
+  if (project === null) {
     await import("./home");
     return;
+  }
+  // A copied project URL in a different browser has no local database.
+  // Ask for fresh answers before opening an empty SQLite pool there.
+  const { templateFor, isTemplate } = await import("./templates");
+  const kind = templateFor(project);
+  if (isTemplate(kind) && !sessionStorage.getItem("fern:setup:" + project)) {
+    const { projects } = await import("./projects");
+    if (!(await projects()).includes(project)) {
+      location.replace("/?blueprint=" + kind);
+      return;
+    }
   }
   const { default: studio } = await import("./studio.html?raw");
   document.body.innerHTML = studio;
