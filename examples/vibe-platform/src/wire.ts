@@ -116,3 +116,11 @@ export const AGENT_ORIGIN = "http://agent.invalid";
 export const WORKSPACE_LOCKED_MESSAGE =
   "This workspace is already open in another tab. The Durable Object's storage takes exclusive " +
   "locks on its files, so only one tab can hold it at a time — close the other tab and reload.";
+
+// Preserve the original demo's paths and lock for the default project.
+export const PROJECT_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+export const WORKSPACE_POOL = "do-runtime-vibe-platform";
+export function projectSuffix(project: string) {
+  if (!PROJECT_NAME.test(project)) throw new Error("Invalid project name");
+  return project === "fern" ? "" : "-" + project;
+}

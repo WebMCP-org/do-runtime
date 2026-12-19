@@ -5,19 +5,34 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "e2e": "node scripts/e2e.mjs"
+    "e2e": "node scripts/e2e.mjs",
+    "build:publisher": "wrangler deploy scripts/agents.mjs --dry-run --outdir .wrangler/sdk --compatibility-date 2026-08-20 --compatibility-flags nodejs_compat --minify --name studio-sdk && cp .wrangler/sdk/agents.js .wrangler/agents.txt"
   },
   "dependencies": {
+    "@codemirror/lang-javascript": "6.2.5",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/theme-one-dark": "6.1.3",
+    "@codemirror/view": "6.44.3",
     "@mcp-b/do-runtime": "workspace:*",
     "@rolldown/browser": "^1.2.8",
     "@sqlite.org/sqlite-wasm": "3.53.4-build1",
-    "agents": "file:../../vendor/agents/packages/agents",
+    "@w3c/webmcp-polyfill": "0.2.2",
+    "agents": "0.37.1",
     "capnweb": "0.12.0",
-    "unenv": "2.0.0-rc.24"
+    "codemirror": "6.0.2",
+    "just-bash": "3.6.5",
+    "lucide": "1.94.0",
+    "unenv": "2.0.0-rc.24",
+    "zod": "4.6.4"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",
+    "@mcp-b/webmcp-local-relay": "7.1.2",
+    "@modelcontextprotocol/client": "2.4.0",
+    "miniflare": "5.20261023.3-beta",
     "node-stdlib-browser": "1.3.1",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
     "vite": "^8.3.0"
   }
 }

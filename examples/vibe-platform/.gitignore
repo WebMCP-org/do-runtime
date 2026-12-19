@@ -3,3 +3,8 @@ dist/
 # (traces, videos, screenshots) belongs to a run rather than to the example.
 test-results/
 playwright-report/
+
+.wrangler/
+publish/.wrangler/
+.dev.vars*
+publish/.dev.vars*

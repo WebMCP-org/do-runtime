@@ -7,12 +7,12 @@
  *
  *   node scripts/e2e.mjs
  *
- * Three of the steps render React, which the preview fetches from esm.sh. If
- * that host is unreachable the run says SKIP for those and still asserts
- * everything that does not leave the machine: the actor placed, the seed landed,
- * the bundler ran, the edit was saved, and the edit survived a reload.
+ * Set STUDIO_URL to run the same checks against a deployed Studio.
  */
 
+import assert from "node:assert/strict";
+import { testPublisher } from "./publisher.mjs";
+import { testRelay } from "./relay.mjs";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -27,13 +27,7 @@ const TIMEOUT = 60_000;
 const execFileAsync = promisify(execFile);
 
 let failures = 0;
-let skipped = 0;
-
 const pass = (line) => console.log(`PASS  ${line}`);
-const skip = (line) => {
-  skipped += 1;
-  console.log(`SKIP  ${line}`);
-};
 const fail = (line, error) => {
   failures += 1;
   const detail = String(error?.stderr || error?.stdout || error?.message || error)
@@ -80,50 +74,52 @@ async function extractStoreZip(bytes, directory) {
   if (extracted === 0) throw new Error("export ZIP had no local entries");
 }
 
-/** esm.sh in under three seconds, or this run is offline. */
-async function esmShReachable() {
-  try {
-    const response = await fetch("https://esm.sh/react@19.2.7", {
-      signal: AbortSignal.timeout(3000),
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-/** `VIBE_E2E_OFFLINE=1` exercises the no-network path deliberately. */
-const forcedOffline = process.env.VIBE_E2E_OFFLINE === "1";
-const online = forcedOffline ? false : await esmShReachable();
-console.log(
-  online
-    ? "network: esm.sh reachable"
-    : `network: esm.sh ${forcedOffline ? "blocked by VIBE_E2E_OFFLINE=1" : "unreachable"} — the three preview steps will SKIP`,
+await mkdir(path.join(root, "dist"), { recursive: true });
+await execFileAsync("pnpm", ["build:publisher"], { cwd: root });
+await execFileAsync(
+  "pnpm",
+  [
+    "exec",
+    "wrangler",
+    "deploy",
+    "-c",
+    "publish/wrangler.jsonc",
+    "--dry-run",
+    "--outdir",
+    "../.wrangler/publisher",
+  ],
+  { cwd: root },
 );
 
 const { createServer } = await import("vite");
 const { chromium } = await import("playwright");
 
-const server = await createServer({
-  root,
-  configFile: path.join(root, "vite.config.ts"),
-  // Port 0 lets the OS pick, so a developer's own dev server is never in the way
-  // and two runs cannot collide.
-  server: { port: 0, strictPort: false },
-  logLevel: "warn",
-});
-await server.listen();
-const url = server.resolvedUrls.local[0];
-console.log(`dev server: ${url}`);
+const server = process.env.STUDIO_URL
+  ? null
+  : await createServer({
+      root,
+      configFile: path.join(root, "vite.config.ts"),
+      // Port 0 lets the OS pick, so a developer's own dev server is never in the way
+      // and two runs cannot collide.
+      server: { port: 0, strictPort: false, hmr: false },
+      logLevel: "warn",
+    });
+await server?.listen();
+const url = process.env.STUDIO_URL || server.resolvedUrls.local[0];
+console.log(`Studio: ${url}`);
 
 const browser = await chromium.launch({ headless: true });
 // A fresh context per run, so OPFS starts empty and the seed is always the
 // thing under test.
 const context = await browser.newContext();
 const page = await context.newPage();
-if (forcedOffline) await page.route("https://esm.sh/**", (route) => route.abort());
-
 const pageErrors = [];
+await page.route("**/*", (route) => {
+  const target = new URL(route.request().url());
+  if (target.origin === new URL(url).origin) return route.continue();
+  pageErrors.push("Unexpected external request: " + target.origin);
+  return route.abort();
+});
 page.on("pageerror", (error) => pageErrors.push(String(error)));
 page.on("console", (message) => {
   if (message.type() === "error") pageErrors.push(`${message.text()} (${message.location().url})`);
@@ -140,7 +136,7 @@ const builtOk = async (run) => {
     }),
     run(),
   ]);
-  // The bridge is installed before #root is parsed; no CDN resources are needed.
+  // The bridge is installed before #root is parsed.
   await frame.locator("#root").waitFor({ state: "attached", timeout: TIMEOUT });
   await page.waitForFunction(
     () => /^built in \d+ms$/.test(document.querySelector("#status").textContent),
@@ -163,6 +159,33 @@ const previewApi = (method = "GET") =>
       return JSON.parse(text);
     }, method);
 
+async function bash(script) {
+  return page.evaluate(async (script) => {
+    const mc = document.modelContext;
+    const tool = (await mc.getTools()).find((t) => t.name === "bash");
+    if (!tool) throw new Error("Missing WebMCP bash tool");
+    const result = await mc.executeTool(tool, { script });
+    return typeof result === "string" ? JSON.parse(result) : result;
+  }, script);
+}
+async function openSource(path) {
+  await file(path).click();
+  await page
+    .locator("#path")
+    .filter({ hasText: path.slice(1) })
+    .waitFor();
+  await page.locator("#save:enabled").waitFor();
+  const result = await bash("cat " + path.slice(1));
+  if (result.exitCode) throw new Error(result.stderr);
+  return result.stdout;
+}
+async function edit(text) {
+  const editor = page.getByRole("textbox", { name: "File contents" });
+  await editor.press("ControlOrMeta+a");
+  await page.keyboard.insertText(text);
+  await page.locator("#unsaved").waitFor();
+}
+
 let agentSourceForExport;
 let exportDirectory;
 
@@ -170,19 +193,17 @@ try {
   // 1 -----------------------------------------------------------------------
   await step("page loads and the actor seeded its starter files", async () => {
     await builtOk(() => page.goto(url, { waitUntil: "domcontentloaded" }));
-    for (const seeded of [
-      "/server/agent.ts",
-      "/src/main.tsx",
-      "/src/App.tsx",
-      "/src/plant.ts",
-    ]) {
+    for (const seeded of ["/server/agent.ts", "/src/main.tsx", "/src/App.tsx", "/src/plant.ts"]) {
       await file(seeded).waitFor({ timeout: TIMEOUT });
     }
   });
 
   await step("the page reports origin persistence and quota", async () => {
     await page.waitForFunction(
-      () => /storage: (persistent|best-effort), \d+ B used of \d+ B/.test(document.querySelector("#log").textContent),
+      () =>
+        /storage: (persistent|best-effort), \d+ B used of \d+ B/.test(
+          document.querySelector("#log").textContent,
+        ),
       undefined,
       { timeout: TIMEOUT },
     );
@@ -228,10 +249,7 @@ try {
     if (after.visits !== 1) throw new Error(`visit count after POST is ${String(after.visits)}`);
   });
 
-  if (!online) {
-    skip("the preview renders the starter app (needs esm.sh)");
-    skip("clicking inside the preview updates React state (needs esm.sh)");
-  } else {
+  {
     await step("the preview renders the starter app", async () => {
       const title = preview().getByTestId("title");
       await title.waitFor({ timeout: TIMEOUT });
@@ -250,16 +268,10 @@ try {
   }
 
   await step("editing server/agent.ts respawns the Agent and preserves SDK state", async () => {
-    await file("/server/agent.ts").click();
-    await page.waitForFunction(
-      () => document.querySelector("#editor").value.includes("export class MyAgent"),
-      undefined,
-      { timeout: TIMEOUT },
-    );
-    const source = await page.locator("#editor").inputValue();
+    const source = await openSource("/server/agent.ts");
     agentSourceForExport = source.replace("a quiet hello", "a cheerful hello");
     if (agentSourceForExport === source) throw new Error("agent edit marker was missing");
-    await page.locator("#editor").fill(agentSourceForExport);
+    await edit(agentSourceForExport);
     await builtOk(() => page.locator("#save").click());
     await page.waitForFunction(
       () => document.querySelector("#log").textContent.includes("agent restarted; storage intact"),
@@ -275,10 +287,10 @@ try {
 
   await step("a user DO syntax error reaches the log and recovers after it is fixed", async () => {
     const broken = agentSourceForExport.replace("export class", "export clss");
-    await page.locator("#editor").fill(broken);
+    await edit(broken);
     await page.locator("#save").click();
     await page.waitForFunction(
-      () => document.querySelector("#status").textContent === "saving failed",
+      () => document.querySelector("#status").textContent === "Saved · build failed",
       undefined,
       { timeout: TIMEOUT },
     );
@@ -287,7 +299,7 @@ try {
       throw new Error("the syntax error message did not reach the UI log");
     }
 
-    await page.locator("#editor").fill(agentSourceForExport);
+    await edit(agentSourceForExport);
     await builtOk(() => page.locator("#save").click());
     const state = await previewApi();
     if (state.visits !== 1) throw new Error(`visit count after recovery is ${String(state.visits)}`);
@@ -298,10 +310,10 @@ try {
       "export class MyAgent extends Agent {",
       'export class MyAgent extends Agent {\n  constructor(ctx, env) {\n    super(ctx, env);\n    throw new Error("e2e constructor failed");\n  }',
     );
-    await page.locator("#editor").fill(broken);
+    await edit(broken);
     await page.locator("#save").click();
     await page.waitForFunction(
-      () => document.querySelector("#status").textContent === "saving failed",
+      () => document.querySelector("#status").textContent === "Saved · build failed",
       undefined,
       { timeout: TIMEOUT },
     );
@@ -311,7 +323,7 @@ try {
       { timeout: TIMEOUT },
     );
 
-    await page.locator("#editor").fill(agentSourceForExport);
+    await edit(agentSourceForExport);
     await builtOk(() => page.locator("#save").click());
     const state = await previewApi();
     if (state.visits !== 1) {
@@ -321,26 +333,14 @@ try {
 
   // 5 -----------------------------------------------------------------------
   await step("editing a file in the UI, saving it, and rebuilding", async () => {
-    await file("/src/App.tsx").click();
-    const editor = page.locator("#editor");
-    await page.waitForFunction(
-      (marker) => document.querySelector("#editor").value.includes(marker),
-      TITLE_BEFORE,
-      { timeout: TIMEOUT },
-    );
-    const source = await editor.inputValue();
-    await editor.fill(source.replace(TITLE_BEFORE, TITLE_AFTER));
+    const source = await openSource("/src/App.tsx");
+    await edit(source.replace(TITLE_BEFORE, TITLE_AFTER));
     await builtOk(() => page.locator("#save").click());
   });
 
-  if (!online) {
-    skip("the preview shows the edited string (needs esm.sh)");
-  } else {
+  {
     await step("the preview shows the edited string", async () => {
-      await preview()
-        .getByTestId("title")
-        .filter({ hasText: TITLE_AFTER })
-        .waitFor({ timeout: TIMEOUT });
+      await preview().getByTestId("title").filter({ hasText: TITLE_AFTER }).waitFor({ timeout: TIMEOUT });
     });
   }
 
@@ -348,13 +348,7 @@ try {
   await step("the edit survives a page reload (OPFS persistence)", async () => {
     await builtOk(() => page.reload({ waitUntil: "domcontentloaded" }));
     await file("/src/App.tsx").waitFor({ timeout: TIMEOUT });
-    await file("/src/App.tsx").click();
-    await page.waitForFunction(
-      () => document.querySelector("#editor").value.includes("export function App"),
-      undefined,
-      { timeout: TIMEOUT },
-    );
-    const source = await page.locator("#editor").inputValue();
+    const source = await openSource("/src/App.tsx");
     if (!source.includes(TITLE_AFTER)) {
       throw new Error("the reloaded workspace does not contain the edit");
     }
@@ -380,9 +374,7 @@ try {
 
     const repoRoot = path.resolve(root, "../..");
     const outdir = path.join(exportDirectory, "dry-run");
-    const exportedPackage = JSON.parse(
-      await readFile(path.join(exportDirectory, "package.json"), "utf8"),
-    );
+    const exportedPackage = JSON.parse(await readFile(path.join(exportDirectory, "package.json"), "utf8"));
     const tested = JSON.parse(
       await readFile(path.join(root, "node_modules/agents/package.json"), "utf8"),
     ).version;
@@ -406,12 +398,106 @@ try {
     console.log(`      ${transcript.split("\n").slice(-4).join("\n      ")}`);
   });
 
+  await step("a second project has separate files and Agent state", async () => {
+    const other = await context.newPage();
+    try {
+      const second = new URL(url);
+      second.searchParams.set("project", "new-project");
+      await other.goto(second.href);
+      const frame = other.frameLocator("#preview");
+      await frame.getByTestId("title").filter({ hasText: TITLE_BEFORE }).waitFor();
+      await frame.getByTestId("visits").filter({ hasText: "0 visits" }).waitFor();
+      await other.locator("#project").click();
+      await other.locator("#projects nav").getByText("new-project").waitFor();
+      assert.equal((await previewApi()).visits, 1);
+    } finally {
+      await other.close();
+    }
+  });
+
+  await step("a failed command or stale patch cannot overwrite a saved file", async () => {
+    const failed = await bash("echo broken > src/App.tsx; exit 7");
+    assert.equal(failed.exitCode, 7);
+    assert.deepEqual(failed.changed, []);
+    const patch = await bash(`apply_patch <<'PATCH'
+*** Begin Patch
+*** Add File: src/partial.ts
++throw new Error();
+*** Update File: src/App.tsx
+@@
+-stale
++invalid
+*** End Patch
+PATCH`);
+    assert.notEqual(patch.exitCode, 0);
+    assert.equal(
+      (await bash(`test ! -e src/partial.ts && grep -F '${TITLE_AFTER}' src/App.tsx`)).exitCode,
+      0,
+    );
+    assert.notEqual((await bash("rm src/main.tsx")).exitCode, 0);
+  });
+
+  await step("unsaved human edits block WebMCP writes", async () => {
+    const original = await openSource("/src/App.tsx");
+    await edit("// unsaved\n" + original);
+    assert.match((await bash("echo wrong > src/App.tsx")).stderr, /Save .*App.tsx/);
+    await builtOk(() => page.locator("#save").click());
+    assert.match((await bash("head -1 src/App.tsx")).stdout, /unsaved/);
+  });
+
+  await step("one WebMCP patch updates React and the running Agent", async () => {
+    const result = await bash(`apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: src/App.tsx
+@@
+-const TITLE = "${TITLE_AFTER}";
++const TITLE = "A fern from WebMCP 🌿";
+*** Update File: server/agent.ts
+@@
+-    return Response.json(this.state);
++    return Response.json({ ...this.state, fromTool: true });
+*** End Patch
+PATCH`);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.deepEqual(result.changed.sort(), ["/server/agent.ts", "/src/App.tsx"]);
+    await preview().getByTestId("title").filter({ hasText: "A fern from WebMCP 🌿" }).waitFor();
+    const response = await bash("project test /api/visits");
+    assert.match(response.stdout, /^200 .*"fromTool":true/);
+    assert.match(response.stdout, /"visits":1/);
+    await page.locator("#command").fill("head -1 src/App.tsx");
+    await page.locator("#command").press("Enter");
+    await page
+      .locator("#output")
+      .filter({ hasText: /head -1 src\/App.tsx\s+\/\/ unsaved\s*$/ })
+      .waitFor();
+  });
+
+  await step("Inspect selects a preview element", async () => {
+    await page.locator("#inspect").click();
+    await preview().getByTestId("title").click();
+    await page.locator("#target").filter({ hasText: "/src/App.tsx · title" }).waitFor();
+    const pick = JSON.parse((await bash("project inspect")).stdout);
+    assert.equal(pick.file, "/src/App.tsx");
+    assert.equal(pick.element, "title");
+    await page.locator("#dismiss").click();
+    assert.equal((await bash("project inspect")).stdout, "null");
+  });
+
+  await step("a stdio MCP client discovers the opt-in relay and edits the workspace", async () => {
+    await context.grantPermissions(["local-network-access"], { origin: new URL(url).origin });
+    await testRelay(page);
+    await builtOk(() => page.reload({ waitUntil: "domcontentloaded" }));
+    assert.equal(await page.locator("[data-webmcp-relay]").count(), 0);
+    assert.equal((await bash("cat src/relay.txt")).stdout, "hello from stdio\n");
+    assert.equal((await previewApi()).fromTool, true);
+  });
+
+  await step("the PKCE publisher validates the snapshot and uploads a runnable Worker", () =>
+    testPublisher(page),
+  );
+
   await step("the page raised no errors beyond the ones the steps cause on purpose", async () => {
-    // The deliberate syntax and constructor failures reach the UI log, not the console. Offline,
-    // the preview's React imports from esm.sh fail, and nothing else may.
-    const expected = online ? [] : [/^Failed to load resource: .*\(https:\/\/esm\.sh\//];
-    const unexpected = pageErrors.filter((error) => !expected.some((pattern) => pattern.test(error)));
-    if (unexpected.length > 0) throw new Error(unexpected.join("\n"));
+    assert.deepEqual(pageErrors, []);
   });
 
   if (failures > 0) {
@@ -424,12 +510,9 @@ try {
   }
 } finally {
   await browser.close();
-  await server.close();
+  await server?.close();
   if (exportDirectory !== undefined) await rm(exportDirectory, { recursive: true, force: true });
 }
 
-console.log(
-  `\n${failures === 0 ? "ALL PASS" : `${failures} FAILED`}` +
-    (skipped > 0 ? ` (${skipped} skipped: no network)` : ""),
-);
+console.log(failures === 0 ? "ALL PASS" : `${failures} FAILED`);
 process.exit(failures === 0 ? 0 : 1);

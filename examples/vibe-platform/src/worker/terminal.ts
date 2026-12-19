@@ -1,0 +1,52 @@
+import { Bash, InMemoryFs } from "just-bash/browser";
+import { applyPatch } from "./patch";
+
+export type Script = { script: string; cwd?: string };
+export type Source = Record<string, string>;
+export type Invocation = Script & { files: Source };
+export type Result = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  changes: Record<string, string | null>;
+};
+
+const ROOT = "/project";
+const output = (text: string) =>
+  text.length > 64_000 ? text.slice(0, 64_000) + "\n[output truncated]" : text;
+
+// Fresh shell per command. No host paths, network, package installation or credentials.
+// Only successful text changes under /project can return to the workspace actor.
+export async function execute({ files, script, cwd = ROOT }: Invocation): Promise<Result> {
+  const fs = new InMemoryFs(
+    Object.fromEntries(Object.entries(files).map(([path, text]) => [ROOT + path, text])),
+  );
+  const dir = fs.resolvePath(ROOT, cwd);
+  if ((dir !== ROOT && !dir.startsWith(ROOT + "/")) || !(await fs.stat(dir)).isDirectory)
+    throw new Error("Choose a directory in /project");
+  const shell = new Bash({ fs, cwd: dir, customCommands: [applyPatch] });
+  const { stdout, stderr, exitCode } = await shell.exec(script, { rawScript: true });
+  const changes: Result["changes"] = {};
+  if (!exitCode) {
+    const paths = new Set(fs.getAllPaths());
+    for (const path of Object.keys(files)) {
+      if (!paths.has(ROOT + path)) changes[path] = null;
+    }
+    const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    for (const path of paths) {
+      if (!path.startsWith(ROOT + "/")) continue;
+      const stat = await fs.lstat(path);
+      if (stat.isDirectory) {
+        if (Object.hasOwn(files, path.slice(ROOT.length)))
+          throw new Error(`Cannot replace a file with a directory: ${path}`);
+        continue;
+      }
+      if (!stat.isFile) throw new Error(`Only regular files can be saved: ${path}`);
+      const text = utf8.decode(await fs.readFileBuffer(path));
+      if (text.includes("\0")) throw new Error(`Expected UTF-8 source: ${path}`);
+      const key = path.slice(ROOT.length);
+      if (files[key] !== text) changes[key] = text;
+    }
+  }
+  return { stdout: output(stdout), stderr: output(stderr), exitCode, changes };
+}

@@ -1,0 +1,4 @@
+body { background: #151618; color: #eee; font: 16px/1.6 system-ui; }
+main { max-width: 36rem; margin: 18vh auto; padding: 24px; }
+a { color: #c4f78c; overflow-wrap: anywhere; }
+a:not([hidden]) { display: block; margin: 18px 0; }

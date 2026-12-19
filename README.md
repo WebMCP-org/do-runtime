@@ -71,7 +71,7 @@ execution target:
 | [`vendor/agents/`](vendor/agents/README.md)                   | Rook's Agents SDK fork. It consumes the runtime; the runtime package does not import the SDK.                                                                         |
 | [`conformance/`](conformance/)                                | One behavioral suite run against real workerd, the Node host, and the browser host in Chromium.                                                                       |
 | [`examples/extension/`](examples/extension/README.md)         | A Chrome MV3 host with an offscreen supervisor, local Agents SDK actors and sub-agents, OPFS persistence, durable alarms, hibernatable sockets, and restart recovery. |
-| [`examples/vibe-platform/`](examples/vibe-platform/README.md) | An in-tab editor that runs a user-authored Agent locally and exports the unchanged source as a Wrangler project.                                                      |
+| [`examples/vibe-platform/`](examples/vibe-platform/README.md) | DO Studio edits a React app and Agent in one tab via CodeMirror, a terminal or WebMCP.                                                      |
 
 This work was extracted from Rook, SigVelo's AI agent for Chrome. Cloudflare,
 Workers, Durable Objects, and workerd are Cloudflare's; this is an independent
@@ -174,11 +174,11 @@ pnpm --filter do-runtime-example-extension e2e
 
 Run both browser end-to-end suites with `pnpm test:examples`.
 
-The [in-tab coding platform](examples/vibe-platform/README.md) is the second
-composition: an editor, local preview, persisted Agent state, and Wrangler
-export, all inside a normal browser tab.
+[Open DO Studio](https://do-runtime-studio.alexmnahas.workers.dev/) to try the editor, WebMCP shell
+and local preview. [The example guide](examples/vibe-platform/README.md) covers OPFS persistence,
+Wrangler export and optional deployment through Cloudflare OAuth.
 
-![The vibe-platform example running an Agents SDK Agent in a browser, with the Agent source on the left and its SQLite-backed application on the right](docs/assets/browser-agent-runtime.png)
+![DO Studio with a React component, terminal and SQLite-backed guestbook running in the same browser tab](docs/assets/browser-agent-runtime.png)
 
 Start it at `http://localhost:5173` with
 `pnpm --filter do-runtime-example-vibe-platform dev`.
