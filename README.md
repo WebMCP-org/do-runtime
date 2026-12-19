@@ -174,7 +174,7 @@ pnpm --filter do-runtime-example-extension e2e
 
 Run both browser end-to-end suites with `pnpm test:examples`.
 
-[Open Fern](https://do-runtime-fern.alexmnahas.workers.dev/) to claim a shift, try a waitlist or
+[Open Fern](https://do-runtime-fern.alexmnahas.workers.dev/) to build a restaurant schedule, play a shared game or
 describe an app to your assistant. **Advanced** opens the editor and terminal.
 [DO Studio](https://do-runtime-studio.alexmnahas.workers.dev/) hosts the original guestbook.
 [The example guide](examples/vibe-platform/README.md) covers WebMCP, OPFS persistence,
