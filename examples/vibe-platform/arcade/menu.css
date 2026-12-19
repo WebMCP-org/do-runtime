@@ -1,0 +1,46 @@
+header,nav {position:absolute; left:6%; right:5%; display:flex; align-items:center}
+.race:not([data-phase=menu]) ~ :is(header,nav) { display:none }
+header {top:4%; justify-content:space-between}
+header a { display:flex; align-items:center; color:white; text-decoration:none; font-size:26px; letter-spacing:-.065em; font-weight:1000; transform:skew(-9deg) }
+header em { color:#ffdf43; font-style:normal; margin-left:5px }
+header i { width:.32em; height:.75em; box-shadow:-.4em 0 #fff,-.8em 0 #fff; transform:skew(-14deg); background:#ffdf43; margin:0 .38em 0 .94em }
+header button { font-size:14px; padding:.8em 1.3em; border-radius:99px }
+nav {bottom:7%;gap:12px;right:auto}
+nav button {display:flex; align-items:center; text-align:left; gap:16px; padding:14px 24px 14px 18px; background:#08223bd9}
+nav button[aria-pressed=true] { background:#fff; color:#0c2139;border-color:white }
+nav b { font-size:28px; font-weight:1000; letter-spacing:-.08em; transform:skew(-10deg); opacity:.6 }
+nav span {font-size:11px; letter-spacing:.14em; text-transform:uppercase}
+nav strong {display:block; font-size:18px; letter-spacing:-.045em; text-transform:none}
+.invite {display:grid;place-items:center;padding:.82em}
+dialog { border:0; width:min(420px,94vw); border-radius:24px; padding:30px; color:#0a1f39; background:#fffcf4 }
+dialog::backdrop {background:#00152d9c; backdrop-filter:blur(7px)}
+dialog h2 {margin:0 34px 18px 0; font-size:30px; letter-spacing:-.06em }
+dialog .close {position:absolute; right:18px; top:18px; padding:0; font-size:23px; width:38px; height:38px; border-radius:50%}
+dialog a {display:block; padding:.75em 0; color:inherit; overflow-wrap:anywhere}
+dialog p { font-size:15px; font-weight:500; margin:12px 0 }
+dialog button:not(.close){width:100%; margin-top:12px}
+dialog label,legend { font-size:14px; font-weight:800 }
+dialog input:not([type=radio]),select { display:block; background:white; color:#0a1f39; width:100%; padding:12px; border-radius:12px; border:1px solid #dfded5; margin-top:5px;font-size:16px }
+fieldset {margin:18px 0; padding:0; border:0}
+fieldset input {appearance:none; width:29px; height:29px; border:1px solid #0001; cursor:pointer; margin:10px 10px 0 4px; border-radius:50% }
+fieldset input:checked {outline:2px solid #0a1f39; outline-offset:2px}
+aside {position:absolute; right:4%; top:15%; background:#091b39; padding:12px}
+@media(max-aspect-ratio:1), (max-width:780px){
+  header {top:3%}
+  header a {font-size:22px}
+  header button {font-size:12px}
+  nav {left:4%;right:4%; gap:6px; bottom:10%}
+  nav button {flex:1; padding:14px 2px; display:block; text-align:center}
+  nav span {font-size:9px}
+  nav strong {font-size:14px}
+  nav b {display:none}
+}
+@media(max-height:640px){
+  nav {bottom:4%;right:25%;gap:5px}
+  nav button {padding:9px;flex:1;justify-content:center}
+  nav strong{font-size:13px}
+  nav b{display:none}
+  header {top:2%}
+  header button {font-size:12px;padding:6px 12px}
+  .record {bottom:19%;font-size:12px}
+}

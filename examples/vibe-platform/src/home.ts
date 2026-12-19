@@ -18,7 +18,7 @@ const byId = (id: string) => document.getElementById(id)!;
 const dialog = (id: string) => document.querySelector<HTMLDialogElement>("#" + id)!;
 const problem = byId("problem");
 const titles = new Set<string>();
-const kinds = Object.keys(templates).filter(isTemplate);
+const kinds = Object.keys(templates).filter(isTemplate).filter(kind => kind !== "arcade");
 
 function storageError() {
   document.querySelector<HTMLDialogElement>("dialog[open]")?.close();

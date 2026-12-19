@@ -11,6 +11,8 @@
  */
 
 import assert from "node:assert/strict";
+import { config as race } from "../starter/arcade/server/config.ts";
+import { validCourse, readCourse, replay } from "../starter/arcade/src/course.ts";
 import { testPublisher } from "./publisher.mjs";
 import { testGallery } from "./gallery.mjs";
 import { testSchedule, testGame } from "./blueprints.mjs";
@@ -516,6 +518,21 @@ PATCH`);
   await step("a game rejects stale moves and syncs two players on workerd", () =>
     testGame(page, home, bash),
   );
+
+  await step("the arcade accepts spaced author input and rejects unreachable gates", async () => {
+    const spaced = { ...race, rows: [".. *..", ...race.rows.slice(1)] };
+    assert.equal(validCourse(spaced), false);
+    assert.deepEqual(readCourse(spaced), race);
+    assert.equal(readCourse({ ...race, rows: ["*....", ...race.rows.slice(1)] }), undefined);
+    assert.equal(replay(race, "24"), undefined);
+    await page.goto(new URL("/?arcade", home).href);
+    await page.getByRole("heading", { name: race.title }).waitFor();
+    await page.getByRole("button", { name: "Make your own" }).click();
+    await page.getByText("Build my game").click();
+    await preview().getByText(race.title).waitFor();
+    assert.match((await bash("cat guide/blueprint.md")).stdout, /course format/);
+    assert.match((await bash("project test /api/score")).stdout, /score/);
+  });
 
   await step("the page raised no errors beyond the ones the steps cause on purpose", async () => {
     assert.deepEqual(pageErrors, []);

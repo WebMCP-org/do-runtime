@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "do-runtime-arcade",
+  "main": "worker.ts",
+  "compatibility_date": "2026-08-20",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "minify": true,
+  "assets": { "directory": "../dist", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "CUPS", "class_name": "Cup" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cup"] }],
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "724019", "simple": { "limit": 120, "period": 60 } }]
+}
