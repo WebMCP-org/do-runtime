@@ -1,0 +1,8 @@
+/* Inline the same five sprites for offline Studio previews and standalone exports. */
+.bay {
+  --harbor: url("./art/harbor.webp?inline");
+  --logo: url("./art/logo.webp?inline");
+  --scroll: url("./art/scroll.webp?inline");
+  --buttons: url("./art/buttons.webp?inline");
+  --captains: url("./art/captains.webp?inline");
+}

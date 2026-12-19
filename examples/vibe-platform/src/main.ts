@@ -291,9 +291,10 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
     if (first === undefined) throw new Error("rolldown produced no output chunk");
     if (entry === ENTRY && files["/src/style.css"]) {
       const { stylesheet } = await import("./styles");
+      const art = kind === "bay" ? (await import("../bay/art.css?inline")).default : "";
       const css = await stylesheet(files["/src/style.css"], Object.entries(files)
         .filter(([path]) => /\.[jt]sx?$/.test(path)).map(([, text]) => text));
-      return `document.head.appendChild(document.createElement("style")).textContent = ${JSON.stringify(css)};\n${first.code}`;
+      return `document.head.appendChild(document.createElement("style")).textContent = ${JSON.stringify(art + css)};\n${first.code}`;
     }
     return iifeName === undefined ? first.code : `${first.code}\nexport default ${iifeName};\n`;
   } finally {

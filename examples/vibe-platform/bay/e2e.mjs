@@ -1,4 +1,4 @@
-import { move, destinations, canBuild } from "../starter/bay/src/rules.ts";
+import { move, destinations, canBuild, chart } from "../starter/bay/src/rules.ts";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 
@@ -47,6 +47,24 @@ try {
     assert.equal(await post(c, 2, "join", { name: "Cy" }), 200);
     await button(host, "Start game").click();
     await guest.getByText("Ada’s turn").waitFor();
+    // A visible dock can still be covered by the turn controls on a short phone.
+    for (const viewport of [
+      { width: 667, height: 375 },
+      { width: 390, height: 844 },
+    ]) {
+      await guest.setViewportSize(viewport);
+      const ports = guest.locator(".island");
+      assert.equal(await ports.count(), chart.length);
+      const blocked = await ports.evaluateAll((nodes) =>
+        nodes
+          .filter((node) => {
+            const { x, y, width, height } = node.getBoundingClientRect();
+            return !node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+          })
+          .map((node) => node.textContent),
+      );
+      assert.deepEqual(blocked, []);
+    }
     const publicView = await read();
     assert.equal(publicView.seat, -1);
     assert.equal(publicView.game.revision, 4);
@@ -172,7 +190,16 @@ try {
     await preview.getByText("Sail to Juniper").click();
     await preview.getByRole("heading", { name: "At Juniper" }).waitFor();
     await bash("sed -i 's/Tern Cove/Tern Island/' server/config.ts");
-    await preview.getByText("Tern Island").waitFor();
+    await preview.getByTitle("Tern Island").waitFor();
+    await button(preview, "Game menu").click();
+    await preview.getByRole("heading", { name: "Tern Island" }).waitFor();
+    await button(preview, "Back to game").click();
+    assert(
+      await preview
+        .locator(".portrait")
+        .first()
+        .evaluate((el) => getComputedStyle(el).backgroundImage.startsWith('url("data:image/webp')),
+    );
     await host.reload();
     await preview.getByRole("heading", { name: "At Juniper" }).waitFor();
     await host.locator("#share").click();

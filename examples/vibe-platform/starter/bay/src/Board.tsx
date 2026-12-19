@@ -1,49 +1,42 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as T from "three";
 import { chart, lanes, cargo, colors, type Game } from "./rules";
 import { models } from "./models";
+import { landscape, quay } from "./terrain";
 
-const width = 15.1,
-  height = 11.05;
-const elevation = 0.81;
+const width = 15.8,
+  height = 10.1;
+const elevation = 0.745;
 const pitch = Math.asin(elevation);
-const islands = chart.map(([, x, z]) => new T.Vector2(x, z));
 const tint = ["#258051", "#cd7322", "#4588bc", "#193e51"];
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const water = `
 varying vec2 p;
 uniform float time;
-uniform vec2 islands[13];
 void main(){
-  vec2 uv=p*.12;
   float swell=sin(p.x*3.+p.y+time)+.6*sin(p.y*5.+time*.8)+.7*cos(p.x-p.y*4.-time*.35);
-  float depth=200.;
-  for(int i=0;i<13;i++){
-    vec2 d=(p-islands[i])*vec2(1.,1.12);
-    depth=min(depth,length(d));
-  }
-  float t=depth+.045*swell;
+  float t=length(p*vec2(.81,1.))-5.6-.26*(sin(p.x*2.+p.y)*cos(p.y*2.2)+.5*sin(4.*p.y-5.*p.x)+.26*cos(8.*p.x+7.*p.y))-.26*sin(.9*p.x-p.y)+.06*swell;
   float caustic=sin(p.x*7.+p.y*14.+swell+time)+sin(p.y*24.+p.x*3.-time*.7)+sin(19.*p.y-1.6*p.x+swell);
-  vec3 sea=mix(vec3(.06,.54,.62),vec3(.01,.27,.44),smoothstep(-.6,5.,t+1.1*uv.y));
-  sea=mix(sea,vec3(.08,.72,.64),.6*(1.-smoothstep(1.,1.78,t)));
-  sea+=vec3(.07,.085,.05)*(1.-smoothstep(1.31,1.34,t));
-  sea+=vec3(.42)*(1.-smoothstep(.0,.047,abs(t-1.16-.07*sin(time*1.8+3.*swell))));
-  sea+=vec3(.28)*smoothstep(2.59,2.95,caustic);
-  sea+=.011*swell;
-  sea=mix(sea,vec3(.0152,.3185,.429),smoothstep(.88,1.,max(abs(p.x)/7.55,abs(p.y)/6.82)));
+  vec3 sea=mix(vec3(.02,.54,.53),vec3(.004,.09,.17),smoothstep(-.1,2.3,t));
+  sea+=vec3(.4,.45,.34)*(1.-smoothstep(.0,.047,abs(t-.14-.055*sin(time*1.8+3.*swell))));
+  sea+=vec3(.19)*smoothstep(2.67,2.98,caustic);
+  sea+=.004*swell;
+  float haze=.5+.5*sin(p.y*1.45+sin(p.x*.88)+swell*.42+time*.21);
+  sea+=vec3(.0,.019,.020)*haze;
+  sea*=1.-.32*smoothstep(7.,16.,length(p));
   gl_FragColor=vec4(sea,1.);
   #include <colorspace_fragment>
 }`;
 
 function Sea() {
-  const uniforms = useMemo(() => ({ time: { value: 0 }, islands: { value: islands } }), []);
+  const uniforms = useMemo(() => ({ time: { value: 0 } }), []);
   useFrame(({ clock }) => {
     uniforms.time.value = clock.elapsedTime;
   });
   return (
     <mesh rotation-x={-Math.PI / 2} receiveShadow>
-      <planeGeometry args={[50, 50]} />
+      <planeGeometry args={[102, 102]} />
       <shaderMaterial
         vertexShader="varying vec2 p;void main(){p=vec2(position.x,-position.y);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}"
         fragmentShader={water}
@@ -85,59 +78,65 @@ function Model({ name, paint }: { name: keyof typeof models; paint?: string }) {
 function Boat({ id, at, offset }: { id: number; at: number; offset: number }) {
   const boat = useRef<T.Group>(null);
   const [, x, z] = chart[at]!;
-  const target = new T.Vector3(x + 0.68 + offset, 0.03, z + 0.95);
+  const target = new T.Vector3(x + 0.51 + offset, quay + 0.12, z + 0.49);
   const start = useRef(target);
+  const progress = useRef(1);
+  const launch = useRef(start.current.clone());
+  useLayoutEffect(() => {
+    launch.current.copy(boat.current!.position);
+    progress.current = reduced || launch.current.distanceTo(target) < 0.01 ? 1 : 0;
+  }, [at, offset]);
   useFrame(({ clock }, dt) => {
     const node = boat.current!;
-    node.position.lerp(target, reduced ? 1 : 1 - Math.exp(-dt * 6.2));
+    progress.current = Math.min(1, progress.current + dt * 1.65);
+    const t = progress.current;
+    node.position.lerpVectors(launch.current, target, t * t * (3 - 2 * t));
+    node.position.y += Math.sin(t * Math.PI) * 1.25;
     node.rotation.z = 0.071 * Math.sin(clock.elapsedTime * 2.3 + id);
     node.rotation.y = -1.05 + 0.15 * Math.sin(clock.elapsedTime * 0.91 + id);
   });
   return (
-    <group ref={boat} position={start.current} scale={0.84}>
+    <group ref={boat} position={start.current} scale={0.52}>
       <Model name="cutter" paint={colors[id]} />
-      <mesh rotation-x={-Math.PI / 2} scale={[0.42, 0.78, 1]}>
+      <mesh rotation-x={-Math.PI / 2} scale={[0.69, 0.82, 1]} position-y={-0.05}>
         <circleGeometry args={[1, 16]} />
-        <meshBasicMaterial color="#104556" transparent opacity={0.35} />
+        <meshBasicMaterial color={colors[id]} />
       </mesh>
     </group>
   );
 }
 
-function MapScene({ game, choices }: { game: Game; choices: number[] }) {
+function MapScene({
+  game,
+  choices,
+  zoom,
+  stretch,
+}: {
+  game: Game;
+  choices: number[];
+  zoom: number;
+  stretch: number;
+}) {
   const camera = useThree((s) => s.camera);
-  const size = useThree((s) => s.size);
-  const zoom = size.width / width;
+  const invalidate = useThree((s) => s.invalidate);
   const marker = useRef<T.Group>(null);
   useFrame(({ clock }) => {
     marker.current!.rotation.y = clock.elapsedTime * 0.52;
   });
-  const dots = useMemo(
-    () =>
-      lanes.map(([from, to]) => {
-        const a = islands[from]!,
-          b = islands[to]!,
-          distance = a.distanceTo(b);
-        const path = new T.BufferGeometry().setFromPoints(
-          [a, b].map((p) => new T.Vector3(p.x, 0.025, p.y)),
-        );
-        path.setAttribute("lineDistance", new T.Float32BufferAttribute([0, distance], 1));
-        return path;
-      }),
-    [],
-  );
+  const { ground, paths } = useMemo(landscape, []);
   useLayoutEffect(() => {
     camera.zoom = zoom;
     camera.updateProjectionMatrix();
-  }, [camera, zoom]);
+    invalidate();
+  }, [camera, zoom, invalidate]);
   const at = game.players[game.active]?.at;
   return (
     <>
-      <hemisphereLight args={["#fff6e0", "#94c1d0", 1.8]} />
+      <hemisphereLight args={["#ffefd7", "#9dc8d7", 1.5]} />
       <directionalLight
-        position={[-5, 9, 4]}
+        position={[6, 9, 4]}
         color="#fff0ce"
-        intensity={2.15}
+        intensity={2.5}
         castShadow
         shadow-mapSize={[2048, 2048]}
         shadow-camera-left={-10}
@@ -148,70 +147,78 @@ function MapScene({ game, choices }: { game: Game; choices: number[] }) {
         shadow-bias={-0.0004}
         shadow-radius={3}
       />
-      <Sea />
-      {dots.map((line, i) => {
-        const [a, b] = lanes[i]!;
-        const bright = (at === a && choices.includes(b)) || (at === b && choices.includes(a));
-        return (
-          <lineSegments key={i} geometry={line}>
-            <lineDashedMaterial
-              color={bright ? "#fffabd" : "#ecffff"}
-              transparent
-              opacity={bright ? 1 : 0.68}
-              dashSize={0.13}
-              gapSize={0.084}
-            />
-          </lineSegments>
-        );
-      })}
-      {chart.map(([, x, z, kind], i) => {
-        const owner = game.owners[i]!;
-        return (
-          <group key={i} position={[x, 0, z]}>
-            <mesh rotation-x={-Math.PI / 2} position={[0.08, 0.01, 0.025]} scale={[1.19, 1, 1]}>
-              <circleGeometry args={[1, 20]} />
-              <meshBasicMaterial transparent opacity={0.29} color="#12394d" />
-            </mesh>
-            <Model name="rock" />
-            <group
-              rotation-y={((i % 5) - 2) * 0.23}
-              scale={owner >= 0 ? 0.86 : 1}
-              position-y={owner >= 0 ? 0.07 : 0}
-            >
-              {owner >= 0 ? (
-                <Model name="beacon" paint={colors[owner]} />
-              ) : (
-                <Model
-                  name={kind === 0 ? "forest" : kind === 1 ? "quarry" : kind === 2 ? "cove" : "haven"}
+      <group scale-z={stretch}>
+        <Sea />
+        <mesh geometry={ground} castShadow receiveShadow>
+          <meshStandardMaterial vertexColors roughness={0.9} flatShading />
+        </mesh>
+        {paths.map(({ road, marks }, i) => {
+          const [a, b] = lanes[i]!;
+          const bright = (at === a && choices.includes(b)) || (at === b && choices.includes(a));
+          return (
+            <group key={i}>
+              <mesh geometry={road}>
+                <meshStandardMaterial color={bright ? "#ffc23b" : "#cf934d"} />
+              </mesh>
+              <points position-y={0.062}>
+                <bufferGeometry>
+                  <bufferAttribute attach="attributes-position" args={[marks, 3]} />
+                </bufferGeometry>
+                <pointsMaterial
+                  color={bright ? "#fffde6" : "#ffe495"}
+                  size={bright ? 5 : 3}
+                  sizeAttenuation={false}
                 />
+              </points>
+            </group>
+          );
+        })}
+        {chart.map(([, x, z, kind], i) => {
+          const owner = game.owners[i]!;
+          const scale = i === 12 ? 0.93 : owner >= 0 ? 0.76 : 0.86;
+          return (
+            <group key={i} position={[x, 0, z]}>
+              <mesh rotation-x={-Math.PI / 2} position={[0, quay + 0.014, 0]} scale={[0.93, 0.81, 1]}>
+                <circleGeometry args={[1, 20]} />
+                <meshBasicMaterial transparent opacity={0.29} color="#66421d" />
+              </mesh>
+
+              <group rotation-y={((i % 5) - 2) * 0.23} scale={scale} position-y={quay - 0.46 * scale}>
+                {owner >= 0 ? (
+                  <Model name="beacon" paint={colors[owner]} />
+                ) : (
+                  <Model
+                    name={kind === 0 ? "forest" : kind === 1 ? "quarry" : kind === 2 ? "cove" : "haven"}
+                  />
+                )}
+              </group>
+              {(owner >= 0 || choices.includes(i)) && (
+                <mesh rotation-x={-Math.PI / 2} scale-y={0.91} position-y={quay + 0.089}>
+                  <ringGeometry args={[0.91, 0.967, 56]} />
+                  <meshBasicMaterial color={owner >= 0 ? colors[owner] : "#fff49c"} />
+                </mesh>
               )}
             </group>
-            {(owner >= 0 || choices.includes(i)) && (
-              <mesh rotation-x={-Math.PI / 2} scale-y={0.91} position-y={0.05}>
-                <ringGeometry args={[1.19, 1.24, 56]} />
-                <meshBasicMaterial color={owner >= 0 ? colors[owner] : "#fff49c"} />
-              </mesh>
-            )}
-          </group>
-        );
-      })}
-      <group ref={marker} position={[0, 1.905, 0]}>
-        <mesh rotation-z={Math.PI / 2} position-x={1.25}>
-          <cylinderGeometry args={[0.08, 0.37, 2.4, 16, 1, true]} />
-          <meshBasicMaterial color="#fff293" transparent opacity={0.16} depthWrite={false} />
-        </mesh>
+          );
+        })}
+        <group ref={marker} position={[0, 1.82, 0]}>
+          <mesh rotation-z={Math.PI / 2} position-x={1.25}>
+            <cylinderGeometry args={[0.08, 0.37, 2.4, 16, 1, true]} />
+            <meshBasicMaterial color="#fff293" transparent opacity={0.16} depthWrite={false} />
+          </mesh>
+        </group>
+        {game.players.map((p, id) => {
+          const grouped = game.players.filter((q) => q.at === p.at);
+          return (
+            <Boat
+              key={id}
+              id={id}
+              at={p.at}
+              offset={(grouped.indexOf(p) - (grouped.length - 1) / 2) * 0.67}
+            />
+          );
+        })}
       </group>
-      {game.players.map((p, id) => {
-        const grouped = game.players.filter((q) => q.at === p.at);
-        return (
-          <Boat
-            key={id}
-            id={id}
-            at={p.at}
-            offset={(grouped.indexOf(p) - (grouped.length - 1) / 2) * 0.81}
-          />
-        );
-      })}
     </>
   );
 }
@@ -221,69 +228,81 @@ export function Board({
   choices,
   select,
   selected,
-  showcase = false,
 }: {
   game: Game;
   choices: number[];
   select: (i: number) => void;
   selected?: number;
-  showcase?: boolean;
 }) {
+  // Keep the orthographic camera and HTML touch targets on the same chart.
+  const board = useRef<HTMLDivElement>(null);
+  const [pixels, setPixels] = useState(0);
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setPixels(entry!.contentRect.width));
+    observer.observe(board.current!);
+    return () => observer.disconnect();
+  }, []);
+  const stretch = pixels < 550 && matchMedia("(orientation: portrait)").matches ? 1.32 : 1;
   const webGL = useMemo(() => !!document.createElement("canvas").getContext("webgl2"), []);
   return (
-    <div className={"map" + (!webGL ? " paper" : "")} style={{ aspectRatio: width / height }}>
-      {webGL && (
-        <Canvas
-          orthographic
-          shadows="percentage"
-          dpr={[1, 1.75]}
-          frameloop={reduced ? "demand" : "always"}
-          camera={{
-            position: [0, 20 * Math.sin(pitch), 20 * Math.cos(pitch)],
-            rotation: [-pitch, 0, 0],
-            near: 0.1,
-            far: 55,
-          }}
-        >
-          <MapScene game={game} choices={choices} />
-        </Canvas>
+    <div
+      ref={board}
+      className={"map" + (!webGL ? " paper" : "")}
+      style={{ aspectRatio: width / (height * stretch) }}
+    >
+      {webGL && pixels > 0 && (
+        <div className="seascape">
+          <Canvas
+            orthographic
+            shadows="percentage"
+            dpr={[1, 1.5]}
+            frameloop={reduced ? "demand" : "always"}
+            camera={{
+              position: [0, 34 * Math.sin(pitch), 34 * Math.cos(pitch)],
+              rotation: [-pitch, 0, 0],
+              near: 0.1,
+              far: 87,
+            }}
+          >
+            <MapScene game={game} choices={choices} zoom={pixels / width} stretch={stretch} />
+          </Canvas>
+        </div>
       )}
-      {!showcase &&
-        chart.map(([name, x, z, k], i) => {
-          const ships = game.players.filter((p) => p.at === i);
-          const owner = game.owners[i]!;
-          return (
-            <button
-              key={i}
-              style={{
-                left: (0.5 + x / width) * 100 + "%",
-                top: (0.5 + (z * elevation) / height) * 100 + "%",
-              }}
-              className="island"
-              data-choice={choices.includes(i)}
-              aria-pressed={selected === i}
-              onClick={() => select(i)}
-              aria-label={
-                name +
-                " · " +
-                (k === -1 ? "Market" : cargo.at(k)) +
-                (owner >= 0 ? " · Beacon of " + game.players[owner]!.name : "")
-              }
-            >
-              <span style={{ borderColor: owner >= 0 ? colors[owner] : undefined }}>
-                <i style={{ background: tint[k < 0 ? 3 : k] }} />
-                {name}
-              </span>
-              {ships.length > 0 && (
-                <small>
-                  {ships.map((p) => (
-                    <i key={p.name} style={{ background: colors[game.players.indexOf(p)] }} />
-                  ))}
-                </small>
-              )}
-            </button>
-          );
-        })}
+      {chart.map(([name, x, z, k], i) => {
+        const ships = game.players.filter((p) => p.at === i);
+        const owner = game.owners[i]!;
+        return (
+          <button
+            key={i}
+            style={{
+              left: (0.5 + x / width) * 100 + "%",
+              top: (0.5 + (z * elevation - 0.17) / height) * 100 + "%",
+            }}
+            className="island"
+            data-choice={choices.includes(i)}
+            aria-pressed={selected === i}
+            onClick={() => select(i)}
+            aria-label={
+              name +
+              " · " +
+              (k === -1 ? "Market" : cargo.at(k)) +
+              (owner >= 0 ? " · Beacon of " + game.players[owner]!.name : "")
+            }
+          >
+            <span style={{ borderColor: owner >= 0 ? colors[owner] : undefined }}>
+              <i style={{ background: tint[k < 0 ? 3 : k] }} />
+              {name}
+            </span>
+            {ships.length > 0 && (
+              <small>
+                {ships.map((p) => (
+                  <i key={p.name} style={{ background: colors[game.players.indexOf(p)] }} />
+                ))}
+              </small>
+            )}
+          </button>
+        );
+      })}
     </div>
   );
 }

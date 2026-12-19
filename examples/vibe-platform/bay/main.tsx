@@ -1,4 +1,5 @@
 import "@fontsource-variable/dm-sans/index.css";
+import "./art.css";
 import "../starter/bay/src/style.css";
 import { createRoot } from "react-dom/client";
 import { App } from "../starter/bay/src/App";

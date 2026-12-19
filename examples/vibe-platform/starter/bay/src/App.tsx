@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
 import { config } from "../server/config";
 import { Board } from "./Board";
-import { Header, type Options } from "./Header";
+import { Make, Menu, Portrait, Guide, Sail, type Options } from "./Header";
 import { Cargo, Turn } from "./Turn";
 import { useRoom, lastTable } from "./room";
-import { finalRound, readRules, cargo, colors, destinations, lobby, tally, tide } from "./rules";
+import { finalRound, readRules, cargo, colors, destinations, tally, tide } from "./rules";
 
 function Invite() {
   const [label, setLabel] = useState("Copy invite link");
   return (
     <button
+      className="invite"
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(location.href);
@@ -28,7 +29,7 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
   const [picked, setPicked] = useState<{ id: number; revision: number }>();
   if (!view)
     return (
-      <section>
+      <section className="harbor loading">
         <h2>Opening the chart…</h2>
         {error && <button onClick={() => send()}>{error} Retry</button>}
       </section>
@@ -41,66 +42,69 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
     started && seat === game.active && !game.landed && game.winner === null ? destinations(game) : [];
   const selected = picked?.revision === game.revision ? picked.id : undefined;
   const shared = endpoint.startsWith("/api/bay/");
-  return (
+
+  const status = (
     <>
-      <Header {...options} initial={rules} />
-      <div className="ocean">
-        <Board
-          game={game}
-          choices={choices}
-          selected={selected}
-          select={(id) => setPicked({ id, revision: game.revision })}
-          showcase={!started}
-        />
-        {started && (
-          <div className="tide">
-            <b>{finalRound(game) ? "Final round" : `Round ${game.round}/${rules.rounds}`}</b>
-            {game.round === 1 ? (
-              " · Calm seas"
+      {!online && <small role="status">Reconnecting…</small>}
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+  const controls = (
+    <nav>
+      <Menu {...options} initial={rules} />
+      <Guide rules={rules} />
+    </nav>
+  );
+  if (!started)
+    return (
+      <div className="harbor lobby">
+        {controls}
+        <section className="canvas">
+          <fieldset disabled={pending}>
+            <div className="eyebrow">{rules.title}</div>
+            <h2>{mine ? "All aboard" : game.players.length ? "Join the crew" : "Host a table"}</h2>
+            <small>
+              {rules.target} beacons · Up to {rules.rounds} rounds
+            </small>
+            <div className="seats">
+              {colors.map((color, i) => {
+                const captain = game.players[i];
+                return (
+                  <div key={color} className="slot" style={{ color: captain ? color : undefined }}>
+                    <div className="pennant">
+                      <Sail />
+                    </div>
+                    {captain ? <Portrait seat={i} /> : <div className="vacant">+</div>}
+                    <b title={captain?.name}>{captain?.name ?? "Open"}</b>
+                  </div>
+                );
+              })}
+            </div>
+            {!mine && game.players.length < 4 ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  send({
+                    action: "join",
+                    rules,
+                    name: String(new FormData(e.currentTarget).get("name")),
+                  });
+                }}
+              >
+                <label>
+                  Captain’s name
+                  <input name="name" autoComplete="off" maxLength={16} required placeholder="Your name" />
+                </label>
+                <button className="primary">Take a seat</button>
+              </form>
             ) : (
-              <>
-                <Cargo kind={tide(game)} />
-                {cargo[tide(game)]} +1
-              </>
+              <p>
+                {mine
+                  ? "Invite friends with the link. Each browser gets one seat."
+                  : "All seats are taken. You can watch when play starts."}
+              </p>
             )}
-            {game.round % 3 === 0 && <b>Spring tide</b>}
-          </div>
-        )}
-      </div>
-      <section>
-        <fieldset disabled={pending}>
-          {!online && <small>Reconnecting…</small>}
-          {!started ? (
-            <>
-              <div className="eyebrow">Live table · 2–4 players</div>
-              <h2>{mine ? "All aboard" : game.players.length ? "Join the crew" : "Host a table"}</h2>
-              <small>
-                {rules.target} beacons · Up to {rules.rounds} rounds
-              </small>
-              {!mine && game.players.length < 4 ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    send({
-                      action: "join",
-                      rules,
-                      name: String(new FormData(e.currentTarget).get("name")),
-                    });
-                  }}
-                >
-                  <label>
-                    Captain’s name
-                    <input name="name" autoComplete="off" maxLength={16} required placeholder="Your name" />
-                  </label>
-                  <button className="primary">Take a seat</button>
-                </form>
-              ) : (
-                <p>
-                  {mine
-                    ? "Invite friends with the link. Each browser gets one seat."
-                    : "All seats are taken. You can watch when play starts."}
-                </p>
-              )}
+            <div className="lobby-actions">
               {mine && <Invite />}
               {seat === 0 && (
                 <button
@@ -111,67 +115,91 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
                   Start game
                 </button>
               )}
-            </>
+            </div>
+            {status}
+          </fieldset>
+        </section>
+      </div>
+    );
+  return (
+    <section className="voyage">
+      <div className="hud">
+        {controls}
+        <div className="tide" title={rules.title}>
+          <b>{finalRound(game) ? "Final round" : `Round ${game.round}/${rules.rounds}`}</b>
+          {game.round === 1 ? (
+            "Calm seas"
           ) : (
-            <Turn key={game.revision} game={game} seat={seat} send={send} selected={selected} />
+            <span>
+              <Cargo kind={tide(game)} />
+              {cargo[tide(game)]} +1
+            </span>
           )}
-          {error && <p role="alert">{error}</p>}
-        </fieldset>
-        {started && mine && (
+          {game.round % 3 === 0 && <b>Spring tide</b>}
+        </div>
+        {mine && (
           <div className="hold">
             {mine.goods.map((count, i) => (
-              <div key={i}>
-                <strong>
-                  <Cargo kind={i} />
-                  {count}
-                </strong>
-                {cargo[i]}
-              </div>
+              <span title={cargo[i]} aria-label={count + " " + cargo[i]} key={i}>
+                <Cargo kind={i} />
+                {count}
+              </span>
             ))}
           </div>
         )}
-        <div className="crew">
-          {game.players.map((p, i) => (
-            <div key={p.name} data-turn={started && game.active === i}>
-              <i style={{ background: colors[i] }} />
-              <b>
-                {p.name}
-                {seat === i ? " (you)" : ""}
+      </div>
+      <div className="crew">
+        {game.players.map((player, i) => (
+          <div key={player.name} data-turn={game.active === i} style={{ borderColor: colors[i] }}>
+            <Portrait seat={i} />
+            <div>
+              <b title={player.name}>
+                {game.solo && seat === i ? "You" : player.name}
+                {seat === i && !game.solo ? " (you)" : ""}
               </b>
-              {started ? (
-                <>
-                  <span className="stock" aria-label={p.goods.map((n, j) => n + " " + cargo[j]).join(", ")}>
-                    {p.goods.map((count, j) => (
-                      <span key={j}>
-                        <Cargo kind={j} />
-                        {count}
-                      </span>
-                    ))}
+              <span
+                className="stock"
+                aria-label={player.goods.map((n, j) => n + " " + cargo[j]).join(", ")}
+              >
+                {player.goods.map((n, j) => (
+                  <span key={j}>
+                    <Cargo kind={j} />
+                    {n}
                   </span>
-                  <strong title="Beacons">
-                    {tally(game, i)}/{rules.target}
-                  </strong>
-                </>
-              ) : (
-                <small>{i ? "Ready" : "Host"}</small>
-              )}
+                ))}
+              </span>
             </div>
+            <strong title="Beacons">
+              {tally(game, i)}/{rules.target}
+            </strong>
+          </div>
+        ))}
+      </div>
+      <div className="ocean">
+        <Board
+          game={game}
+          choices={choices}
+          selected={selected}
+          select={(id) => setPicked({ id, revision: game.revision })}
+        />
+      </div>
+      <div className="journal">
+        <details>
+          <summary aria-live="polite">{game.history[0] ?? "Captain’s log"}</summary>
+          {game.history.length === 0 && <p>Your voyage begins at Freeport.</p>}
+          {game.history.slice(1).map((e, i) => (
+            <p key={i}>{e}</p>
           ))}
-        </div>
-        {game.history.length > 0 && (
-          <details>
-            <summary aria-live="polite">{game.history[0]}</summary>
-            {game.history.slice(1).map((e, i) => (
-              <p key={i}>{e}</p>
-            ))}
-          </details>
-        )}
-        {shared && started && <Invite />}
-      </section>
-    </>
+          {shared && <Invite />}
+        </details>
+      </div>
+      <fieldset className="commands" disabled={pending}>
+        {status}
+        <Turn key={game.revision} game={game} seat={seat} send={send} selected={selected} />
+      </fieldset>
+    </section>
   );
 }
-
 export function App({ home, remix }: Options = {}) {
   // A local preview can reach only its own Agent through /api/table.
   const hosted = !!home || document.body.hasAttribute("data-bay");
@@ -197,35 +225,30 @@ export function App({ home, remix }: Options = {}) {
     <main className="bay">
       {endpoint === "home" ? (
         <>
-          <Header {...options} />
-          <div className="ocean">
-            <Board game={practiceMap} choices={[]} select={() => {}} showcase />
-          </div>
-          <section className="welcome">
-            <div className="eyebrow">A game for 2–4 captains</div>
-            <h1>
-              {config.title === "Lantern Bay" ? (
-                <>
-                  Lantern
-                  <br />
-                  <em>Bay</em>
-                </>
-              ) : (
-                config.title
-              )}
-            </h1>
-            <p>
-              Sail the islands. Trade cargo with friends. Light {config.target} beacons to close the round.
-            </p>
-            <button
-              className="primary"
-              onClick={() => location.assign("/?bay#" + crypto.randomUUID().replaceAll("-", ""))}
-            >
-              Play with friends <span>→</span>
-            </button>
-            <button onClick={() => location.assign("/?bay&practice")}>Practice with Pip</button>
-            <small>No sign-in · About 10 minutes</small>
-            {resume && <a href={resume}>Return to your table</a>}
+          <section className="harbor title">
+            <Guide />
+            <div className="sign">
+              <h1 className={config.title === "Lantern Bay" ? "lettering" : ""}>{config.title}</h1>
+              <div className="play">
+                <button
+                  className="primary"
+                  onClick={() => location.assign("/?bay#" + crypto.randomUUID().replaceAll("-", ""))}
+                >
+                  <Sail />
+                  Play with friends
+                </button>
+                <button onClick={() => location.assign("/?bay&practice")}>
+                  <Portrait seat={1} />
+                  Practice with Pip
+                </button>
+                <Make {...options} />
+                {resume && (
+                  <a className="home" href={resume}>
+                    Return to your table
+                  </a>
+                )}
+              </div>
+            </div>
           </section>
         </>
       ) : (
@@ -234,5 +257,3 @@ export function App({ home, remix }: Options = {}) {
     </main>
   );
 }
-const practiceMap = lobby(config);
-practiceMap.players = [0, 4, 7, 9].map((at, i) => ({ name: String(i), at, goods: [] }));

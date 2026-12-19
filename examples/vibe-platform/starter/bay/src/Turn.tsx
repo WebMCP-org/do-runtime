@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Table } from "./room";
 import {
   leaders,
@@ -69,6 +69,7 @@ function Choice({ game, selected }: { game: Game; selected: number }) {
 }
 function Exchange({ game, send }: { game: Game; send: (m: Move) => void }) {
   const p = game.players[game.active]!;
+  const dialog = useRef<HTMLDialogElement>(null);
   const [give, setGive] = useState(p.goods.indexOf(Math.max(...p.goods)));
   const [want, setWant] = useState((give + 1) % 3);
   const cost = rate(p.at);
@@ -79,38 +80,61 @@ function Exchange({ game, send }: { game: Game; send: (m: Move) => void }) {
     </option>
   ));
   return (
-    <div className="exchange">
-      <div className="row">
-        <label>
-          Give
-          <select value={give} onChange={(e) => setGive(+e.target.value)}>
-            {options}
-          </select>
-        </label>
-        <span>→</span>
-        <label>
-          Receive
-          <select value={want} onChange={(e) => setWant(+e.target.value)}>
-            {options}
-          </select>
-        </label>
-      </div>
-      {!game.solo && (
-        <button
-          className="primary"
-          disabled={!enough}
-          onClick={() => send({ action: "offer", give, want })}
-        >
-          Offer players 1 for 1
+    <>
+      <button onClick={() => dialog.current?.showModal()}>{game.solo ? "Market" : "Trade"}</button>
+      <dialog ref={dialog} className="market" aria-labelledby="trading">
+        <button className="close" aria-label="Close" onClick={() => dialog.current?.close()}>
+          ×
         </button>
-      )}
-      <button
-        disabled={!enough || p.goods[give]! < cost}
-        onClick={() => send({ action: "bank", give, want })}
-      >
-        Market · {cost} for 1
-      </button>
-    </div>
+        <div className="eyebrow">{chart[p.at]![0]}</div>
+        <h2 id="trading">{game.solo ? "Visit the market" : "Trade cargo"}</h2>
+        <p>
+          {game.solo
+            ? "Exchange cargo once per turn."
+            : "Ask your crew for a trade or buy from the market."}
+        </p>
+        <div className="inventory">
+          {p.goods.map((n, i) => (
+            <span key={i}>
+              <Cargo kind={i} />
+              {cargo[i]} <b>{n}</b>
+            </span>
+          ))}
+        </div>
+        <form method="dialog" className="exchange">
+          <div className="row">
+            <label>
+              Give
+              <select value={give} onChange={(e) => setGive(+e.target.value)}>
+                {options}
+              </select>
+            </label>
+            <span>→</span>
+            <label>
+              Receive
+              <select value={want} onChange={(e) => setWant(+e.target.value)}>
+                {options}
+              </select>
+            </label>
+          </div>
+          {!game.solo && (
+            <button
+              className="primary"
+              disabled={!enough}
+              onClick={() => send({ action: "offer", give, want })}
+            >
+              Offer players 1 for 1
+            </button>
+          )}
+          <button
+            disabled={!enough || p.goods[give]! < cost}
+            onClick={() => send({ action: "bank", give, want })}
+          >
+            Market · {cost} for 1
+          </button>
+        </form>
+      </dialog>
+    </>
   );
 }
 export function Turn({
@@ -124,7 +148,6 @@ export function Turn({
   send: (m: Move) => void;
   selected?: number;
 }) {
-  const [trade, setTrade] = useState(false);
   const [now, setNow] = useState(Date.now);
   const me = game.players[seat],
     p = game.players[game.active]!;
@@ -162,7 +185,7 @@ export function Turn({
     <>
       <h2>{mine ? (game.landed ? "At " + location[0] : "Set sail") : p.name + "’s turn"}</h2>
       {offer ? (
-        <div className="summary">
+        <div className="summary offer">
           <strong role="status">
             {p.name} offers 1 {cargo[offer.give]}
           </strong>
@@ -196,7 +219,7 @@ export function Turn({
               <p>
                 {game.round % 3 === 0
                   ? "Spring tide! Sail up to two channels this turn."
-                  : "Choose a glowing island on the map to collect cargo."}
+                  : "Pick a glowing port to collect cargo."}
               </p>
             )}
             {selected !== undefined && (
@@ -212,7 +235,7 @@ export function Turn({
         ) : (
           <>
             {game.owners[p.at] !== -1 ? (
-              <p>This island already has a beacon.</p>
+              <p>This port already has a beacon.</p>
             ) : p.at === 12 ? (
               <p>Freeport swaps cargo one for one.</p>
             ) : (
@@ -226,32 +249,23 @@ export function Turn({
                 ))}
               </div>
             )}
-            {trade ? (
-              <Exchange game={game} send={send} />
-            ) : (
-              p.at !== 12 &&
-              game.owners[p.at] === -1 && (
-                <button
-                  className="primary"
-                  disabled={!canBuild(game)}
-                  onClick={() => send({ action: "build" })}
-                >
-                  Light beacon
-                </button>
-              )
+            {p.at !== 12 && game.owners[p.at] === -1 && (
+              <button
+                className="primary"
+                disabled={!canBuild(game)}
+                onClick={() => send({ action: "build" })}
+              >
+                Light beacon
+              </button>
             )}
             <div className="row">
-              {!game.traded && (
-                <button onClick={() => setTrade(!trade)}>
-                  {trade ? "Cancel" : game.solo ? "Market" : "Trade"}
-                </button>
-              )}
+              {!game.traded && <Exchange game={game} send={send} />}
               <button onClick={() => send({ action: "end" })}>End turn</button>
             </div>
           </>
         )
       ) : (
-        <p>
+        <p className="watching">
           {p.name} is {game.landed ? "docked at " : "sailing from "}
           {location[0]}. {me ? "Watch for a trade offer." : "You’re watching this table."}
         </p>
