@@ -597,11 +597,14 @@ export class TestAgentToolReplayAgent extends Agent {
   ): Promise<{ status: string; error?: string }> {
     const first = this.runAgentTool(TestAgentToolStubChild, {
       runId,
-      input: { chunkBodies: [], staysRunning: true } satisfies StubRunInput
+      // An awaited run follows the tail. If it closes before the clear,
+      // the first call can settle before we ever exercise cancellation.
+      input: { chunkBodies: [], tailHangs: true } satisfies StubRunInput
     });
     await this.waitForOpenRunForTest(runId);
-    await this.tasks.cancel(runId, "agent tool run cleared");
+    const cancelled = await this.tasks.cancel(runId, "agent tool run cleared");
     await first.catch(() => {});
+    if (!cancelled) throw new Error("The first run ended before the clear");
     // A fresh child for the second dispatch: what is under test is that
     // the parent starts the id afresh instead of returning the clear's
     // `aborted`. (The old child's own run would answer for the id; a child
