@@ -1,0 +1,10 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "do-runtime-studio",
+  "main": "index.ts",
+  "compatibility_date": "2026-08-20",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": { "directory": "../dist", "run_worker_first": ["/publish/*"] },
+  "rules": [{ "type": "Text", "globs": ["**/agents.txt"], "fallthrough": true }]
+}

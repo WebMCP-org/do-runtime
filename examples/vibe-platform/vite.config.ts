@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { browserHost } from "@mcp-b/do-runtime/vite";
 import nodeStdlib from "node-stdlib-browser";
@@ -18,12 +20,6 @@ const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
  * any kind — measured, and it is the reason the runtime can be embedded in
  * pages and extensions that could never turn these on. Delete the bundler and
  * you can delete these two lines.
- *
- * `credentialless` rather than `require-corp` on purpose: the preview iframe
- * pulls React from esm.sh, and under `require-corp` every one of those
- * responses would need a `Cross-Origin-Resource-Policy` header that esm.sh does
- * not send. `credentialless` sends the no-cors requests without credentials
- * instead, which is exactly the trade a preview wants.
  */
 const crossOriginIsolation = {
   "Cross-Origin-Opener-Policy": "same-origin",
@@ -37,13 +33,53 @@ const browserGlobals = {
   Buffer: [nodeStdlib.buffer, "Buffer"] as [string, string],
 };
 
+// Read the pinned production graph once at Vite startup. Rolldown in the tab
+// bundles these same modules into the preview, ZIP and deployed Worker.
+const resolve = createRequire(import.meta.url).resolve;
+const reactDOM = resolve("react-dom/package.json");
+function production(pkg: string, entry = pkg) {
+  const manifest = resolve(pkg + "/package.json", { paths: [reactDOM] });
+  return readFileSync(manifest.replace(/package\.json$/, `cjs/${entry}.production.js`), "utf8");
+}
+const previewModules = {
+  react: production("react"),
+  "react/jsx-runtime": production("react", "react-jsx-runtime"),
+  "react-dom": production("react-dom"),
+  "react-dom/client": production("react-dom", "react-dom-client"),
+  scheduler: production("scheduler"),
+};
+
+const relayAssets = ["embed.js", "widget.html"].map(
+  (name) =>
+    [
+      "relay/" + name,
+      readFileSync(new URL("./node_modules/@mcp-b/webmcp-local-relay/dist/browser/" + name, import.meta.url)),
+    ] as const,
+);
+
 export default defineConfig({
-  define: { global: "globalThis", "process.env": "{}" },
+  define: { __PREVIEW_MODULES__: JSON.stringify(previewModules), global: "globalThis", "process.env": "{}" },
   // Lifecycle startup re-enters the Agent from inside blockConcurrencyWhile.
   // Both dev and production must carry its async context across awaits.
-  plugins: browserHost({
-    include: ["**/agents/dist/**", "**/partyserver/dist/**"],
-  }),
+  plugins: [
+    ...browserHost({
+      include: ["**/agents/dist/**", "**/partyserver/dist/**"],
+    }),
+    {
+      name: "local-relay-assets",
+      // The embed script resolves widget.html relative to its own URL.
+      generateBundle() {
+        for (const [fileName, source] of relayAssets) this.emitFile({ type: "asset", fileName, source });
+      },
+      configureServer(server) {
+        for (const [name, data] of relayAssets)
+          server.middlewares.use("/" + name, (_, res) => {
+            res.setHeader("Content-Type", name.endsWith(".js") ? "text/javascript" : "text/html");
+            res.end(data);
+          });
+      },
+    },
+  ],
   worker: {
     rollupOptions: {
       transform: { inject: browserGlobals },
