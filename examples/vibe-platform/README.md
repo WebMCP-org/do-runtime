@@ -1,10 +1,16 @@
-# DO Studio
+# Fern and DO Studio
 
-[Open Studio](https://do-runtime-studio.alexmnahas.workers.dev/) to edit a React app and a Cloudflare
-Agent in the same tab. Sign the guestbook, edit `server/agent.ts`, save, and reload. The visit count
-survives both the Agent restart and the page reload. Watering the fern changes only React state.
+[Open Fern](https://do-runtime-fern.alexmnahas.workers.dev/) and choose **Saturday market**.
+Claim a shift, refresh, then go back to **Your apps**. Picking the example again creates an
+independent copy. **Friday doubles** promotes a waiting player when someone cancels.
+**Thursday replies** starts with sample subjects and takes manual entries. It has no inbox access.
 
-![Studio with the starter code, terminal and preview](../../docs/assets/browser-agent-runtime.png)
+![Fern’s home screen with an idea box and three working examples](../../docs/assets/fern-home.png)
+
+Click an app’s name to rename it in the gallery. **Advanced** opens Studio’s editor, terminal,
+inspector and export controls. [The original Studio](https://do-runtime-studio.alexmnahas.workers.dev/)
+hosts the guestbook demo and a private Cloudflare publisher. The two sites have separate storage.
+The Fern preview supports ZIP export. See the [experiment checklist](PLAN.md) for what’s next.
 
 ## Run locally
 
@@ -20,29 +26,37 @@ Use Chromium on localhost or HTTPS. Vite and [the static host](public/_headers) 
 for Rolldown's WebAssembly threads. SQLite uses synchronous OPFS access handles in dedicated Workers
 and can run without those headers.
 
-The project menu opens or creates a project by name. Each project has its own source database,
-Agent database and tab lock. The original Fern project keeps the demo's existing storage paths.
-A project URL selects a name on **this device**. Sharing it does not transfer files. Export a ZIP
-before clearing site data.
+Each project has its own SQLite files, Agent state and tab lock. The gallery reads OPFS directory
+names and local display labels without executing saved apps. `/?project=fern&advanced` opens the
+original guestbook with its existing storage paths. Old `?project=` names still work.
+Project URLs select local data in this browser. Sharing a URL does not transfer files.
+**Export** before clearing site data. Local app data is separate from the exported source.
 
-## Use an agent
+## Use your assistant
 
-In [Codex Browser](https://learn.chatgpt.com/docs/webmcp), enable Site tools. Try asking
-“Use Studio's bash tool to change the heading in src/App.tsx, add a garden field to the API
-response in server/agent.ts, and verify both changes.” Rediscover tools if a preview navigation
-invalidates your client’s handle.
+1. Open Fern in a [desktop browser with Site tools](https://learn.chatgpt.com/docs/webmcp)
+   or in Chrome with [Rook](https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi).
+2. Type “Count my swimming laps. Give me a big plus button and remember my count.”
+   Choose **Continue**. In an existing app, use **Ask an assistant**.
+3. Review and copy the request, then paste it into your assistant with the app open in the same tab.
+   Fern holds the initial text in tab storage until copy or a successful edit. It has no built-in model
+   or API key. Your assistant’s own usage limits apply.
+4. Check the result, add a lap and reload. If the client loses its tool handle when the preview
+   changes, have it discover the page tools again.
 
-For a stdio MCP client, choose **Connect**, configure the command displayed there and enable
-the [local relay](https://github.com/WebMCP-org/npm-packages/tree/main/packages/webmcp-local-relay).
+For a local MCP client, expand **Claude Desktop or a local MCP client**, configure the command and
+enable the [local relay](https://github.com/WebMCP-org/npm-packages/tree/main/packages/webmcp-local-relay).
 Allow loopback access if prompted. Verify the tab with `webmcp_list_sources`. Reload to disconnect.
-The relay is off by default. Its origin filter limits websites, and local processes still need to be trusted.
+The relay is off by default. Its origin filter limits websites. Only connect trusted local processes.
 
 **Only run trusted code.** The preview iframe has an opaque origin. Authored server code runs in a
 Worker on Studio’s origin, with browser storage and network capabilities. Projects share this origin.
 A connected agent can read, edit and execute project code. Keep credentials out of the workspace.
 
 The terminal and the single WebMCP tool `bash({ script, cwd? })` use the same command runner.
-Start in `/project`. Try `rg --files`, `cat src/App.tsx` or a patch.
+Run `cat AGENTS.md` in `/project`. The shell mounts a [short guide](guide/AGENTS.md) with the
+installed versions and optional UI, Agent and hosting recipes. These files never enter the app
+database or ZIP. Try this patch in the original guestbook.
 
 ```bash
 apply_patch <<'PATCH'
@@ -80,6 +94,12 @@ over [Cap’n Web](src/wire.ts). Rolldown bundles relative TypeScript imports an
 modules locally. No CDN is needed. The preview forwards `/api/*` requests to the [Agent Worker](src/worker/agent.worker.ts).
 Saving a server file drains requests, releases the old OPFS pool and places the new class over the same data.
 
+For styling, write plain CSS in `src/style.css` or start it with `@import "tailwindcss";`.
+New apps include [theme colors and three common styles](starter/style.css). The in-tab compiler
+reads complete [Tailwind classes](https://tailwindcss.com/docs/detecting-classes-in-source-files)
+from JS and TS sources. Use `"text-red-700"`, avoiding dynamic fragments like `"text-" + color`.
+Preview, export and publish embed the same compiled style in `app.js`.
+
 Export exactly one named Agent or Durable Object from `server/agent.ts`. Server imports support
 `agents`, `cloudflare:workers` and local modules. Studio exercises HTTP and SQLite state. The
 [extension example](../extension/README.md) covers sockets, alarms and broader SDK behavior.
@@ -93,7 +113,8 @@ Unzip, run `pnpm install` and `pnpm exec wrangler deploy --dry-run`. Check the g
 name before running `pnpm exec wrangler deploy`.
 
 **Deploy** on a configured host creates a new public Worker with a new database for every successful
-authorization. Local rows stay local. The browser stores the build in this tab for the redirect.
+authorization. The boards seed sample entries and allow anyone with the address to add or
+remove entries. Use sample data until you add access controls. Local rows stay local. The browser stores the build in this tab for the redirect.
 The [publishing Worker](publish/index.ts) checks the origin, OAuth state and snapshot digest, exchanges
 the code, uploads the modules and requests revocation. The token never enters project code.
 The private client works only for members of its Cloudflare account.
@@ -112,8 +133,8 @@ pnpm exec wrangler deploy -c publish/wrangler.jsonc \
   --var "ACCOUNT_ID:$CLOUDFLARE_ACCOUNT_ID" --var "CLIENT_ID:$CLIENT_ID" --var "SUBDOMAIN:$SUBDOMAIN"
 ```
 
-`pnpm e2e` runs Chromium, a real stdio relay, a Wrangler dry run and two workerd instances.
+`pnpm e2e` runs Chromium, a real stdio relay, a Wrangler dry run and workerd.
 The publisher test substitutes Cloudflare’s external APIs, then boots the captured upload and
-checks a write and read. Set `STUDIO_URL` to exercise a hosted editor. The suite creates no cloud
+checks both guestbook persistence and two claims for one remaining shift. Set `STUDIO_URL` to exercise a hosted editor. The suite creates no cloud
 resources. For a live check, edit both files, deploy through consent, sign the public guestbook,
 reload, and compare `/api/visits` to `project test /api/visits` in the original tab.
