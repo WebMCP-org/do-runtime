@@ -23,6 +23,7 @@ import {
   CLOUDFLARE_WORKERS_GLOBAL,
   type AgentBoot,
   type AgentRpc,
+  projectSuffix,
   type PageRpc,
   type WireRequest,
   type WireResponse,
@@ -50,7 +51,7 @@ async function installPool(): Promise<ReleasableSqliteWasmHost> {
   try {
     // Waits up to 10 s for a terminated predecessor to release the pool.
     return await installSqliteWasmHost(sqlite3, {
-      name: POOL_NAME,
+      name: POOL_NAME + projectSuffix((self as DedicatedWorkerGlobalScope).name),
       clearOnInit: false,
       initialCapacity: 8,
     });

@@ -40,6 +40,8 @@ import {
 import { RpcTarget } from "@mcp-b/do-runtime/cloudflare-workers";
 import {
   WORKSPACE_LOCKED_MESSAGE,
+  WORKSPACE_POOL,
+  projectSuffix,
   type PageRpc,
   type WireRequest,
   type WireResponse,
@@ -71,7 +73,7 @@ const UNIQUE_KEY = "do-runtime-example-vibe-platform";
  * `getDirectoryHandle` rejects one with "Name is not allowed", a long way from
  * the line that chose the name.
  */
-const POOL_NAME = "do-runtime-vibe-platform";
+const POOL_NAME = WORKSPACE_POOL;
 
 /** The prefix every database of this actor takes inside the pool. */
 const STORAGE_PREFIX = "/workspace";
@@ -102,7 +104,7 @@ async function installPool(): Promise<SqliteWasmHost> {
 
   try {
     return await installSqliteWasmHost(sqlite3, {
-      name: POOL_NAME,
+      name: POOL_NAME + projectSuffix((self as DedicatedWorkerGlobalScope).name),
       // NOT the conformance lane's `true`. That lane wants a pristine profile on
       // every run; this one is a workspace, and clearing on init would delete the
       // user's files on every page load.

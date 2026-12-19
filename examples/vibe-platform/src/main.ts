@@ -8,17 +8,37 @@
  *
  * The loop is: read files from the Durable Object over HTTP, hand them to
  * `@rolldown/browser` as a virtual filesystem, inline the bundle into a
- * sandboxed iframe, and let the browser fetch React from esm.sh through an
- * import map. Every part of that runs in this tab.
+ * sandboxed iframe and forward /api calls to the authored Agent.
  */
 
+import { chooseProject } from "./projects";
+import { reviewDeployment } from "./publish";
+import {
+  Cable,
+  CloudUpload,
+  CornerDownLeft,
+  Database,
+  Download,
+  FileCode,
+  FolderOpen,
+  RotateCw,
+  Save,
+  Scan,
+  Terminal,
+  Trash2,
+  createElement,
+  createIcons,
+} from "lucide";
+import { createEditor } from "./editor";
+import { inspector, previewPicker } from "./inspect";
+import { connectTerminal, runShell, type Report } from "./terminal";
+import type { Script, Source } from "./worker/terminal";
+import { registerWorkspace, setupRelay } from "./WebMCP";
 import { rolldown } from "@rolldown/browser";
 import { newMessagePortRpcSession, RpcTarget, type RpcStub } from "capnweb";
+import { browserStorageSummary, holdExclusiveBrowserHost } from "../../platform-shims/browser-storage";
 import {
-  browserStorageSummary,
-  holdExclusiveBrowserHost,
-} from "../../platform-shims/browser-storage";
-import {
+  projectSuffix,
   AGENT_ORIGIN,
   AGENTS_GLOBAL,
   CLOUDFLARE_WORKERS_GLOBAL,
@@ -42,8 +62,25 @@ const $ = <T extends Element>(selector: string): T => {
 };
 
 const fileList = $<HTMLElement>("#files");
-const editor = $<HTMLTextAreaElement>("#editor");
+createIcons({
+  icons: {
+    Cable,
+    CloudUpload,
+    CornerDownLeft,
+    Database,
+    Download,
+    FileCode,
+    FolderOpen,
+    RotateCw,
+    Save,
+    Scan,
+    Terminal,
+    Trash2,
+  },
+});
+const editor = createEditor(() => saveButton.click());
 const preview = $<HTMLIFrameElement>("#preview");
+const inspection = inspector(preview);
 const logPane = $<HTMLElement>("#log");
 const banner = $<HTMLElement>("#banner");
 const status = $<HTMLElement>("#status");
@@ -56,6 +93,7 @@ function log(line: string, isError = false): void {
   row.textContent = `${new Date().toLocaleTimeString()}  ${line}`;
   if (isError) row.className = "err";
   logPane.appendChild(row);
+  if (logPane.childElementCount > 300) logPane.firstElementChild?.remove();
   logPane.scrollTop = logPane.scrollHeight;
 }
 
@@ -66,10 +104,21 @@ function fail(message: string): void {
   log(message, true);
 }
 
+const requestedProject = chooseProject();
+if (requestedProject === null) {
+  fail("Invalid project name. Choose a project from the menu above.");
+  throw new Error("Invalid project name");
+}
+const project = requestedProject;
+window.addEventListener("beforeunload", (event) => {
+  if (editor.dirty) event.preventDefault();
+});
 log(await browserStorageSummary());
-const releaseHost = await holdExclusiveBrowserHost("do-runtime:vibe-platform");
+const releaseHost = await holdExclusiveBrowserHost("do-runtime:vibe-platform" + projectSuffix(project));
 if (releaseHost === null) {
-  fail("another tab owns this Durable Object host; close it and reload");
+  fail(
+    "another tab owns this Durable Object host. Choose a different project above or close the other tab and reload.",
+  );
   await new Promise<never>(() => {});
 }
 if (releaseHost !== null) window.addEventListener("pagehide", releaseHost, { once: true });
@@ -79,6 +128,7 @@ if (releaseHost !== null) window.addEventListener("pagehide", releaseHost, { onc
 
 const workspaceWorker = new Worker(new URL("./worker/host.worker.ts", import.meta.url), {
   type: "module",
+  name: project,
 });
 
 // An uncaught exception in a dedicated worker goes nowhere anyone can see it:
@@ -147,9 +197,8 @@ async function listFiles(): Promise<string[]> {
   }
   return paths;
 }
+const readProject = async (): Promise<Source> => JSON.parse(await doText("GET", "/project"));
 const readFile = (path: string): Promise<string> => doText("GET", filePath(path));
-const writeFile = (path: string, content: string): Promise<string> =>
-  doText("PUT", filePath(path), content);
 
 // ---------------------------------------------------------------------------
 // Build: rolldown over the actor's filesystem
@@ -170,27 +219,17 @@ function resolveRelative(base: string, relative: string): string {
   return `/${parts.join("/")}`;
 }
 
-/**
- * Bundle the workspace.
- *
- * The plugin is the interesting part and it is nine lines: rolldown asks for a
- * module, the plugin asks the Durable Object for it. There is no filesystem, no
- * service worker, and no fetch interception — `load` is an HTTP GET to an actor
- * in a Web Worker, which is the same shape it would have if the actor were on
- * Cloudflare.
- *
- * Bare specifiers are marked external and never resolved here; the preview's
- * import map turns them into esm.sh URLs at runtime. That is what keeps the
- * bundle to the code you actually wrote.
- */
-async function bundleWorkspace(
-  entry: string,
-  external: (id: string) => boolean,
-  iifeName?: string,
-): Promise<string> {
+declare const __PREVIEW_MODULES__: Record<string, string>;
+
+async function bundleWorkspace(entry: string, external: string[], iifeName?: string): Promise<string> {
   // One listing per build, so `resolveId` is a set lookup rather than a round
   // trip per candidate extension.
   const paths = new Set(await listFiles());
+  const dependencies = new Map<string, string>();
+  if (entry === ENTRY) {
+    for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
+      dependencies.set(`/deps/${name}.cjs`, text);
+  }
 
   const bundle = await rolldown({
     input: entry,
@@ -200,6 +239,8 @@ async function bundleWorkspace(
       {
         name: "durable-object-fs",
         resolveId(source: string, importer: string | undefined) {
+          const dependency = `/deps/${source}.cjs`;
+          if (dependencies.has(dependency)) return dependency;
           const absolute = source.startsWith("/")
             ? source
             : resolveRelative(dirname(importer ?? "/"), source);
@@ -208,7 +249,7 @@ async function bundleWorkspace(
           }
           throw new Error(`cannot resolve ${source} from ${importer ?? "the entry"}`);
         },
-        load: (id: string) => readFile(id),
+        load: (id: string) => dependencies.get(id) ?? readFile(id),
       },
     ],
   });
@@ -225,6 +266,7 @@ async function bundleWorkspace(
             },
           },
     );
+    if (output.length !== 1) throw new Error("Use static imports. This workspace expects one output module.");
     const first = output[0];
     if (first === undefined) throw new Error("rolldown produced no output chunk");
     return iifeName === undefined ? first.code : `${first.code}\nexport default ${iifeName};\n`;
@@ -233,13 +275,13 @@ async function bundleWorkspace(
   }
 }
 
-const build = (): Promise<string> =>
-  bundleWorkspace(ENTRY, (id) => !id.startsWith(".") && !id.startsWith("/"));
+const build = (): Promise<string> => bundleWorkspace(ENTRY, []);
 
 // ---------------------------------------------------------------------------
 // The authored Durable Object, in its own worker and persistent pool
 
 const AGENT_ENTRY = "/server/agent.ts";
+const AGENT_IMPORTS = ["cloudflare:workers", "agents"];
 const AGENT_MODULE = "__vibeAuthoredModule";
 const AGENT_STOP_TIMEOUT_MS = 1_000;
 let agentWorker: Worker | undefined;
@@ -275,13 +317,10 @@ async function restartAgent(initial = false): Promise<void> {
   // A normal replacement closes SQLite and pauses the VFS before termination.
   // A crashed/reloaded worker cannot acknowledge teardown, so installPool waits for its release.
   await stopAgent();
-  const source = await bundleWorkspace(
-    AGENT_ENTRY,
-    (id) => id === "cloudflare:workers" || id === "agents",
-    AGENT_MODULE,
-  );
+  const source = await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS, AGENT_MODULE);
   const nextWorker = new Worker(new URL("./worker/agent.worker.ts", import.meta.url), {
     type: "module",
+    name: project,
   });
   nextWorker.addEventListener("error", (event: ErrorEvent) => {
     log(`agent worker failed: ${event.message}`, true);
@@ -291,10 +330,7 @@ async function restartAgent(initial = false): Promise<void> {
   });
 
   const nextChannel = new MessageChannel();
-  nextWorker.postMessage(
-    { port: nextChannel.port2, source } satisfies AgentBoot,
-    [nextChannel.port2],
-  );
+  nextWorker.postMessage({ port: nextChannel.port2, source } satisfies AgentBoot, [nextChannel.port2]);
   const nextAgent = newMessagePortRpcSession<AgentRpc>(nextChannel.port1, new PageTarget());
   try {
     const className = await nextAgent.ready();
@@ -311,20 +347,6 @@ async function restartAgent(initial = false): Promise<void> {
 // ---------------------------------------------------------------------------
 // Preview
 
-const REACT_VERSION = "19.2.7";
-
-/**
- * The dependencies the preview resolves over the network. Everything else in the
- * bundle is the workspace's own code.
- */
-const IMPORT_MAP = {
-  imports: {
-    react: `https://esm.sh/react@${REACT_VERSION}`,
-    "react/jsx-runtime": `https://esm.sh/react@${REACT_VERSION}/jsx-runtime`,
-    "react-dom/client": `https://esm.sh/react-dom@${REACT_VERSION}/client`,
-  },
-};
-
 /**
  * `sandbox="allow-scripts"` without `allow-same-origin`, so the preview runs in
  * an opaque origin: it cannot read this document, its storage, or its OPFS. That
@@ -336,12 +358,13 @@ const IMPORT_MAP = {
  * this configuration.
  */
 function renderPreview(code: string): void {
-  const escaped = code.replaceAll("</script", "<\\/script");
+  const escaped = code.replace(/<\/script/gi, "<\\/script");
   const parentOrigin = JSON.stringify(location.origin);
+  preview.dataset.revision = inspection.reset();
   preview.srcdoc = `<!doctype html>
 <html><head><meta charset="utf-8" />
-<script type="importmap">${JSON.stringify(IMPORT_MAP)}</script>
 <script>
+  (${previewPicker.toString()})();
   // Runtime failures inside the preview are the point of the log pane, and an
   // opaque origin can still postMessage to its parent.
   addEventListener("error", (e) => parent.postMessage({ preview: String(e.message) }, ${parentOrigin}));
@@ -408,12 +431,7 @@ addEventListener("message", (event: MessageEvent) => {
     log(`preview: ${String(data.preview)}`, true);
     return;
   }
-  if (
-    typeof data === "object" &&
-    data !== null &&
-    "previewApi" in data &&
-    event.ports[0] !== undefined
-  ) {
+  if (typeof data === "object" && data !== null && "previewApi" in data && event.ports[0] !== undefined) {
     void forwardPreviewApi(data.previewApi, event.ports[0]);
   }
 });
@@ -470,24 +488,35 @@ async function forwardPreviewApi(value: unknown, port: MessagePort): Promise<voi
 
 let selectedPath = ENTRY;
 
-async function refreshFiles(): Promise<void> {
+async function refreshFiles() {
   const paths = await listFiles();
   fileList.replaceChildren();
+  let folder = "";
   for (const path of paths) {
+    const [, name, ...parts] = path.split("/");
+    if (name && folder !== name) {
+      folder = name;
+      const group = document.createElement("div");
+      group.append(createElement(FolderOpen), name);
+      fileList.append(group);
+    }
     const button = document.createElement("button");
-    button.textContent = path;
+    button.append(createElement(FileCode), parts.join("/"));
+    button.title = path;
     button.dataset.path = path;
     button.ariaCurrent = String(path === selectedPath);
     button.addEventListener("click", () => {
+      if (editor.dirty && !confirm("Discard unsaved changes?")) return;
       void withBusy("opening", () => openFile(path));
     });
     fileList.appendChild(button);
   }
+  return paths;
 }
 
 async function openFile(path: string): Promise<void> {
   selectedPath = path;
-  editor.value = await readFile(path);
+  editor.open(path, await readFile(path));
   for (const button of fileList.querySelectorAll("button")) {
     button.ariaCurrent = String(button.dataset.path === path);
   }
@@ -500,6 +529,7 @@ async function rebuild(): Promise<void> {
   const code = await build();
   const elapsed = Math.round(performance.now() - started);
   renderPreview(code);
+  document.body.classList.add("ready");
   status.textContent = `built in ${elapsed}ms`;
   log(`built ${code.length} bytes in ${elapsed}ms`);
 }
@@ -519,17 +549,20 @@ export default {
 `;
 }
 
+const publicHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>My Durable Object app</title>
+</head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>\n`;
+
 async function exportProject(): Promise<void> {
   if (agentClassName === undefined) throw new Error("the user agent is not running");
-  const paths = await listFiles();
-  const sources = await Promise.all(
-    paths.map(async (path): Promise<ZipEntry> => [path.slice(1), await readFile(path)]),
-  );
+  const sources = Object.entries(await readProject()).map(([path, text]): ZipEntry => [path.slice(1), text]);
   const app = await build();
   const wrangler = `${JSON.stringify(
     {
       $schema: "node_modules/wrangler/config-schema.json",
-      name: "vibe-platform-export",
+      name: `studio-${crypto.randomUUID()}`,
       main: "worker.ts",
       compatibility_date: "2026-08-20",
       compatibility_flags: ["nodejs_compat"],
@@ -542,12 +575,6 @@ async function exportProject(): Promise<void> {
     null,
     2,
   )}\n`;
-  const publicHtml = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>My Durable Object app</title>
-<script type="importmap">${JSON.stringify(IMPORT_MAP)}</script>
-</head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>\n`;
   const readme = `# Exported vibe-platform project
 
 The files under \`server/\` and \`src/\` are the exact workspace sources. \`worker.ts\` routes
@@ -556,7 +583,7 @@ The files under \`server/\` and \`src/\` are the exact workspace sources. \`work
 \`pnpm install\`, then \`pnpm exec wrangler deploy --dry-run\`, validates the Worker bundle and asset manifest locally.
 It does not create Cloudflare resources, upload anything, or prove production credentials.
 
-Run \`pnpm exec wrangler deploy\` when you are ready to deploy.
+Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec wrangler deploy\`.
 `;
   const packageJson = `${JSON.stringify(
     {
@@ -564,7 +591,6 @@ Run \`pnpm exec wrangler deploy\` when you are ready to deploy.
       private: true,
       type: "module",
       scripts: { deploy: "wrangler deploy", "deploy:dry": "wrangler deploy --dry-run" },
-      // The vendored fork's version; scripts/e2e.mjs checks it against the installed package.
       dependencies: { agents: "0.37.1" },
       devDependencies: { wrangler: "^4.114.0" },
     },
@@ -590,61 +616,192 @@ Run \`pnpm exec wrangler deploy\` when you are ready to deploy.
   log(`exported ${bytes.length} bytes; server sources unchanged`);
 }
 
-let busy = false;
+let busy = true;
+const terminal = $<HTMLFormElement>("#terminal");
+const output = $<HTMLElement>("#output");
+const logsTab = $<HTMLButtonElement>("#logsTab");
+const terminalTab = $<HTMLButtonElement>("#terminalTab");
+const publish = $<HTMLButtonElement>("#publish");
 
-/** One action at a time, and a failed one says so in the status line and the log. */
+function showLog(logs: boolean) {
+  logPane.hidden = !logs;
+  terminal.hidden = logs;
+  terminalTab.setAttribute("aria-pressed", String(!logs));
+  logsTab.setAttribute("aria-pressed", String(logs));
+  logPane.scrollTop = logPane.scrollHeight;
+}
+logsTab.onclick = () => showLog(true);
+terminalTab.onclick = () => showLog(false);
+$<HTMLButtonElement>("#clear").onclick = () => (terminal.hidden ? logPane : output).replaceChildren();
+for (const tab of document.querySelectorAll<HTMLButtonElement>(".switch button")) {
+  tab.onclick = () => {
+    document.body.dataset.view = tab.dataset.view;
+  };
+}
+$<HTMLButtonElement>("#connect").onclick = () => $<HTMLDialogElement>("#agents").showModal();
+publish.onclick = () =>
+  void withBusy("preparing deployment", () =>
+    reviewDeployment(project, async () => {
+      checkSaved();
+      if (!agentClassName) throw new Error("Rebuild the Agent before publishing.");
+      return {
+        actor: agentClassName,
+        server: await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS),
+        app: await build(),
+        html: publicHtml,
+      };
+    }),
+  );
+
+function setBusy(value: boolean) {
+  busy = value;
+  editor.setBusy(value);
+  for (const control of [saveButton, buildButton, exportButton, publish, terminal.querySelector("button")!])
+    control.disabled = value;
+}
+
 async function withBusy(what: string, run: () => Promise<void>): Promise<void> {
   if (busy) return;
-  busy = true;
-  saveButton.disabled = true;
-  buildButton.disabled = true;
-  exportButton.disabled = true;
+  const previous = status.textContent;
+  setBusy(true);
   status.textContent = `${what}…`;
   try {
     await run();
+    if (status.textContent === `${what}…`) status.textContent = previous;
   } catch (error) {
-    status.textContent = `${what} failed`;
+    status.textContent = what === "saving" && !editor.dirty ? "Saved · build failed" : `${what} failed`;
     log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`, true);
+    showLog(true);
   } finally {
-    busy = false;
-    saveButton.disabled = false;
-    buildButton.disabled = false;
-    exportButton.disabled = false;
+    setBusy(false);
   }
 }
 
-saveButton.addEventListener("click", () => {
-  void withBusy("saving", async () => {
-    await writeFile(selectedPath, editor.value);
-    // Durable before this line runs: the actor's output gate held the response
-    // until the write it could reveal had committed.
-    log(`saved ${selectedPath}`);
-    await refreshFiles();
-    if (selectedPath.startsWith("/server/")) await restartAgent();
+async function save(changes: Record<string, string | null>, report?: Report) {
+  await doText("PATCH", "/project", JSON.stringify(changes));
+  // A build may fail after SQLite commits. Tell the caller what actually persisted.
+  if (report) report.changed = Object.keys(changes);
+  if (changes[selectedPath] === null) await openFile(ENTRY);
+  else if (changes[selectedPath] !== undefined) {
+    if (changes[selectedPath] === editor.text) editor.saved();
+    else await openFile(selectedPath);
+  }
+  await refreshFiles();
+  document.body.classList.remove("ready");
+  if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/"))) await restartAgent();
+  await rebuild();
+}
+
+function checkSaved() {
+  if (editor.dirty) throw new Error(`Save ${selectedPath} before running a command.`);
+}
+
+const help = `Use rg --files, cat, sed and apply_patch. Run from /project.
+Write only in src/ and server/. Exit 0 saves both. Use /tmp for scratch files.
+project build          rebuild the saved project
+project test /api/visits    GET a local Agent endpoint
+project logs           show recent runtime output
+project inspect        show the selected preview element
+Shift + Enter adds a line. ↑ and ↓ recall commands.`;
+
+async function run(input: Script, signal?: AbortSignal): Promise<Report> {
+  const report: Report = { stdout: "", stderr: "", exitCode: 0, changed: [] };
+  const script = input.script.trim();
+  const print = (line: string) => {
+    output.append(line + "\n");
+    while (output.childNodes.length > 160) output.firstChild?.remove();
+    output.scrollTop = output.scrollHeight;
+  };
+  showLog(false);
+  print(`$ ${script.slice(0, 2048)}`);
+  const wasBusy = busy;
+  const previous = status.textContent;
+  try {
+    signal?.throwIfAborted();
+    if (document.querySelector("dialog[open]")) throw new Error("Close the open dialog first.");
+    if (wasBusy) throw new Error("Workspace busy. Retry when the current operation finishes.");
+    checkSaved();
+    setBusy(true);
+    status.textContent = "Running…";
+    if (script === "help") report.stdout = help;
+    else if (script === "project logs") {
+      report.stdout = Array.from(logPane.children, (row) => row.textContent)
+        .join("\n")
+        .slice(-64_000);
+    } else if (script === "project inspect") {
+      report.stdout = JSON.stringify(inspection.selected() ?? null);
+    } else if (script === "project build") {
+      if (!agent) await restartAgent();
+      await rebuild();
+      report.stdout = status.textContent;
+    } else if (/^project test \/api\/\S+$/.test(script)) {
+      if (!agent) throw new Error("Agent is offline");
+      const path = script.slice("project test ".length);
+      const response = await agent.request({ method: "GET", url: AGENT_ORIGIN + path, headers: [] });
+      report.stdout = `${response.status} ${decoder.decode(response.body).slice(0, 64000)}`;
+      if (response.status >= 400) report.exitCode = 1;
+    } else {
+      const files = await readProject();
+      const { changes, ...result } = await runShell({ ...input, files }, signal);
+      Object.assign(report, result);
+      signal?.throwIfAborted();
+      if (Object.keys(changes).length) await save(changes, report);
+    }
+  } catch (error) {
+    report.exitCode = 1;
+    report.stderr = report.changed.length ? `Saved, but the build failed. ${String(error)}` : String(error);
+    log(report.stderr, true);
+  } finally {
+    if (!wasBusy) {
+      if (report.exitCode && report.changed.length) status.textContent = "Saved · build failed";
+      if (status.textContent === "Running…")
+        status.textContent = report.exitCode ? "Command failed" : previous;
+      setBusy(false);
+    }
+  }
+  if (report.stdout) print(report.stdout.trimEnd());
+  if (report.stderr) print(report.stderr.trimEnd());
+  if (report.changed.length) print(`Saved ${report.changed.join(", ")}`);
+  if (report.exitCode) print(`Exit ${report.exitCode}`);
+  return report;
+}
+
+saveButton.onclick = () => void withBusy("saving", () => save({ [selectedPath]: editor.text }));
+buildButton.onclick = () =>
+  void withBusy("building", async () => {
+    checkSaved();
+    if (!agent) await restartAgent();
     await rebuild();
   });
-});
-
-buildButton.addEventListener("click", () => {
-  void withBusy("building", rebuild);
-});
-
-exportButton.addEventListener("click", () => {
-  void withBusy("exporting", exportProject);
-});
-
-// ---------------------------------------------------------------------------
-// Boot
+exportButton.onclick = () =>
+  void withBusy("exporting", async () => {
+    checkSaved();
+    await exportProject();
+  });
 
 async function boot(): Promise<void> {
-  // Placement is asynchronous — a database has to open — so this is where a
-  // storage failure surfaces, rather than inside whatever request came first.
+  setBusy(true);
   await workspace.ready();
   log(`actor placed; crossOriginIsolated=${String(crossOriginIsolated)}`);
-  await refreshFiles();
-  await openFile(ENTRY);
-  await restartAgent(true);
-  await withBusy("building", rebuild);
+  const paths = await refreshFiles();
+  await openFile(paths.includes("/src/App.tsx") ? "/src/App.tsx" : ENTRY);
+  setBusy(false);
+  connectTerminal(run);
+  setupRelay();
+  $<HTMLButtonElement>("#connect").disabled = false;
+  const agentStatus = $("#agentStatus");
+  void registerWorkspace(run)
+    .then((ready) => {
+      agentStatus.textContent = ready ? "WebMCP · bash" : "WebMCP unavailable";
+    })
+    .catch((error) => {
+      agentStatus.textContent = "WebMCP unavailable";
+      log(String(error), true);
+    });
+  await withBusy("building", async () => {
+    await restartAgent(true);
+    await rebuild();
+  });
 }
 
 void boot().catch((error: unknown) => {
