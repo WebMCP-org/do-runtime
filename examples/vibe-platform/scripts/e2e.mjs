@@ -10,6 +10,7 @@
  * Set STUDIO_URL to run the same checks against a deployed Studio.
  */
 
+import { checkTables } from "../bay/check.mjs";
 import assert from "node:assert/strict";
 import { config as race } from "../starter/arcade/server/config.ts";
 import { validCourse, readCourse, replay } from "../starter/arcade/src/course.ts";
@@ -532,6 +533,16 @@ PATCH`);
     await preview().getByText(race.title).waitFor();
     assert.match((await bash("cat guide/blueprint.md")).stdout, /course format/);
     assert.match((await bash("project test /api/score")).stdout, /score/);
+  });
+
+  await step("Lantern Bay finishes fair rounds and opens a playable practice table", async () => {
+    checkTables();
+    await page.goto(new URL("/?bay", home).href);
+    await page.getByRole("button", { name: "Practice with Pip" }).click();
+    await page.getByRole("button", { name: /Juniper/ }).click();
+    await page.getByRole("button", { name: "Sail to Juniper" }).click();
+    await page.getByRole("button", { name: "Light beacon" }).click();
+    await page.getByText("Round 2/10").waitFor();
   });
 
   await step("the page raised no errors beyond the ones the steps cause on purpose", async () => {

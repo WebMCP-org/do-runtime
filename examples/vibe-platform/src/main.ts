@@ -121,7 +121,8 @@ if (requestedProject === null) {
 }
 const project = requestedProject;
 const kind = templateFor(project);
-const has3D = kind === "game" || kind === "arcade";
+const has3D = kind === "game" || kind === "arcade" || kind === "bay";
+if (kind === "bay") $<HTMLAnchorElement>(".home-link").href = "/?bay";
 if (kind === "arcade") $<HTMLAnchorElement>(".home-link").href = "/?arcade";
 const setupKey = "fern:setup:" + project;
 const setup = sessionStorage.getItem(setupKey);
@@ -601,11 +602,18 @@ async function exportProject(): Promise<void> {
   if (agentClassName === undefined) throw new Error("the user agent is not running");
   const sources = Object.entries(await readProject()).map(([path, text]): ZipEntry => [path.slice(1), text]);
   const app = await build();
+  const bay = kind === "bay";
+  const worker = bay
+    ? `export { ${agentClassName} } from "./server/agent";\n${(await import("../bay/router.ts?raw")).default}`
+    : exportedWorker(agentClassName);
   const wrangler = `${JSON.stringify(
     {
       $schema: "node_modules/wrangler/config-schema.json",
       name: `studio-${crypto.randomUUID()}`,
       main: "worker.ts",
+      ratelimits: bay
+        ? [{ name: "LIMIT", namespace_id: "724021", simple: { limit: 120, period: 60 } }]
+        : undefined,
       compatibility_date: "2026-08-20",
       compatibility_flags: ["nodejs_compat"],
       durable_objects: {
@@ -643,8 +651,8 @@ Use sample data until you have added access controls. Local database rows are no
   )}\n`;
   const bytes = storeZip([
     ...sources,
-    ["worker.ts", exportedWorker(agentClassName)],
-    ["public/index.html", publicHtml],
+    ["worker.ts", worker],
+    ["public/index.html", bay ? publicHtml.replace("<body>", "<body data-bay>") : publicHtml],
     ["public/app.js", app],
     ["wrangler.jsonc", wrangler],
     ["package.json", packageJson],
@@ -688,6 +696,16 @@ share.onclick = async () => {
       : "Custom code requires a project download. This link opens the original arcade.";
     link.value = course ? linkFor(course, shared) : location.origin + "/?arcade";
     copyLink.textContent = shared && course ? "Copy challenge link" : "Copy link";
+  }
+  if (kind === "bay") {
+    const { tableLink } = await import("../bay/links");
+    const table = import.meta.env.VITE_BAY === "1" && tableLink((await readProject())["/server/config.ts"]);
+    $("#fresh h3").textContent = table ? "Host a live table" : "Send a blueprint";
+    $("#fresh p").textContent = table
+      ? "Open this link first to host. Anyone with the link can join before play starts, or watch later. Only your saved name, beacon goal and round limit travel with it. For code changes, download the project."
+      : "This link opens the original game. Download your project to share custom code.";
+    link.value = table || location.origin + "/?bay";
+    copyLink.textContent = table ? "Copy table link" : "Copy link";
   }
   sharing.showModal();
 };
@@ -803,7 +821,9 @@ async function save(changes: Record<string, string | null>, report?: Report) {
     await refreshFiles();
   }
   document.body.classList.remove("ready");
-  if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/"))) await restartAgent();
+  const affectsAgent = (path: string) =>
+    path.startsWith("/server/") || (kind === "bay" && path === "/src/rules.ts");
+  if (!agent || Object.keys(changes).some(affectsAgent)) await restartAgent();
   await rebuild();
 }
 

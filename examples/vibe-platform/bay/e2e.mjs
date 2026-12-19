@@ -1,0 +1,200 @@
+import { move, destinations, canBuild } from "../starter/bay/src/rules.ts";
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+
+// Run against Wrangler or a deployed game. Each run opens a fresh, unlisted table.
+const origin = new URL(process.argv[2] ?? "http://127.0.0.1:8796").origin;
+const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] });
+const errors = [];
+async function player(mobile = false) {
+  const p = await browser.newPage({
+    reducedMotion: "reduce",
+    ...(mobile && { isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } }),
+  });
+  p.on("pageerror", (e) => errors.push(e.message));
+  p.setDefaultTimeout(15000);
+  return p;
+}
+const button = (p, name) => p.getByRole("button", { name });
+async function join(p, name) {
+  await p.getByLabel("Captain’s name").fill(name);
+  await button(p, "Take a seat").click();
+  await p.getByText("All aboard").waitFor();
+}
+const host = await player();
+try {
+  if (!process.env.STUDIO_ONLY) {
+    const guest = await player(true);
+    await host.goto(origin);
+    await button(host, "Play with friends").click();
+    await join(host, "Ada");
+    const link = host.url(),
+      path = "/api/bay/" + new URL(link).hash.slice(1);
+    await guest.goto(link);
+    await join(guest, "Bo");
+    const token = (p) => p.evaluate((key) => localStorage.getItem(key), "captain:" + path);
+    const [a, b] = await Promise.all([token(host), token(guest)]);
+    assert(a && b && a !== b);
+    const c = crypto.randomUUID().replaceAll("-", "").repeat(2);
+    const read = async (url = path) => (await host.request.get(origin + url)).json();
+    const post = async (key, revision, action, params = {}) => {
+      const res = await host.request.post(origin + path, {
+        headers: { origin, "x-captain": key },
+        data: { revision, action, ...params },
+      });
+      return res.status();
+    };
+    assert.equal(await post(c, 2, "join", { name: "Cy" }), 200);
+    await button(host, "Start game").click();
+    await guest.getByText("Ada’s turn").waitFor();
+    const publicView = await read();
+    assert.equal(publicView.seat, -1);
+    assert.equal(publicView.game.revision, 4);
+    for (const key of [a, b, c]) assert(!JSON.stringify(publicView).includes(key));
+    assert.equal(
+      (await read("/api/bay/" + crypto.randomUUID().replaceAll("-", ""))).game.players.length,
+      0,
+    );
+    assert.equal(await post("", 4, "sail", { island: 9 }), 403);
+    assert.equal(await post("a".repeat(64), 4, "sail", { island: 9, seat: 0 }), 400);
+    assert.equal(await post(b, 4, "sail", { island: 9, seat: 0 }), 400);
+    assert.equal(await post(a, 4, "sail", { island: 2 }), 400);
+    assert.equal(await post(b, 4, "skip"), 403);
+    assert.equal(await post(a, 3, "sail", { island: 9 }), 409);
+    await host.evaluate(
+      (path) =>
+        new Promise((resolve, reject) => {
+          const socket = new WebSocket(path);
+          socket.onerror = () => reject(new Error("WebSocket failed"));
+          socket.onopen = () => {
+            socket.send(JSON.stringify({ type: "cf_agent_state", state: { revision: 99 } }));
+            setTimeout(() => {
+              socket.close();
+              resolve();
+            }, 350);
+          };
+        }),
+      path,
+    );
+    assert.deepEqual(await read(), publicView);
+    console.log(
+      "Separate seats, private keys, isolated tables, read-only spectators and revision checks passed",
+    );
+    await guest.context().setOffline(true);
+    await guest.getByText("Reconnecting…").waitFor();
+    await button(host, /Juniper/).click();
+    await button(host, "Sail to Juniper").click();
+    await button(host, "Trade").click();
+    await button(host, "Offer players").click();
+    await guest.context().setOffline(false);
+    await button(guest, "Accept trade").tap();
+    await button(host, "Light beacon").click();
+    await guest.getByText("Set sail").waitFor();
+    const { game } = await read();
+    assert.deepEqual(
+      game.players.map((p) => p.goods),
+      [
+        [0, 1, 0],
+        [2, 0, 1],
+        [1, 1, 1],
+      ],
+    );
+    assert.equal(game.owners[9], 0);
+    await guest.reload();
+    await button(guest, /Kettle/).tap();
+    await button(guest, "Sail to Kettle").tap();
+    await button(guest, "Light beacon").tap();
+    await host.getByText("Cy’s turn").waitFor();
+    assert.equal(await post(c, 10, "sail", { island: 9 }), 200);
+    assert.equal(await post(c, 11, "offer", { give: 2, want: 0 }), 200);
+    await button(host, "Accept trade").waitFor();
+    const rev = (await read()).game.revision;
+    // Two simultaneous claims on one offer must spend exactly once.
+    const responses = await Promise.all([post(a, rev, "accept"), post(b, rev, "accept")]);
+    assert.deepEqual(responses.sort(), [200, 409]);
+    assert.equal(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal((await read()).game.owners[10], 1);
+    console.log(
+      "Desktop and touch clients reconnected mid-offer, traded, reloaded a seat and built beacons, duplicate acceptance spent once",
+    );
+    let snapshot = (await read()).game;
+    const keys = [a, b, c];
+    const play = async (command) => {
+      const key = keys[snapshot.active];
+      const expected = move(snapshot, snapshot.active, command);
+      const response = await host.request.post(origin + path, {
+        headers: { origin, "x-captain": key },
+        data: { ...command, revision: snapshot.revision },
+      });
+      assert.equal(response.status(), 200);
+      const { game } = await response.json();
+      assert.deepEqual(game, { ...expected, deadline: game.deadline });
+      snapshot = game;
+    };
+    await play({ action: "end" });
+    // Play to the end, comparing each live response with the shared referee.
+    while (snapshot.winner === null) {
+      const ports = destinations(snapshot);
+      const island =
+        ports.find((id) => canBuild(move(snapshot, snapshot.active, { action: "sail", island: id }))) ??
+        ports[0];
+      await play({ action: "sail", island });
+      await play({ action: canBuild(snapshot) ? "build" : "end" });
+    }
+    await guest.getByText("Voyage complete").waitFor();
+    await button(host, "Play again").click();
+    await guest.getByText("Ada’s turn").waitFor();
+    const reset = (await read()).game;
+    assert.equal(reset.round, 1);
+    assert(reset.owners.every((id) => id === -1));
+    assert.equal(reset.players.length, 3);
+    console.log("Both browsers saw the result and reset for a rematch");
+    await guest.close();
+  }
+  if (!process.env.TABLE_ONLY) {
+    await host.goto(origin);
+    await button(host, "Make your own").click();
+    await host.getByLabel("Game name").fill("Tern Cove");
+    await host.getByLabel("Beacons to win").selectOption("2");
+    await host.getByLabel("Round limit").fill("7");
+    await button(host, "Create my game").click();
+    const preview = host.frameLocator("#preview");
+    await preview.getByText("Set sail").waitFor();
+    const bash = (script) =>
+      host.evaluate(async (script) => {
+        const mc = document.modelContext;
+        const tool = (await mc.getTools()).find((t) => t.name === "bash");
+        return JSON.stringify(await mc.executeTool(tool, { script }));
+      }, script);
+    assert.match(await bash("cat guide/blueprint.md"), /Harbor/);
+    assert.match(await bash("project test /api/table"), /Tern Cove/);
+    await preview.getByRole("button", { name: /Juniper/ }).click();
+    await preview.getByText("Sail to Juniper").click();
+    await preview.getByRole("heading", { name: "At Juniper" }).waitFor();
+    await bash("sed -i 's/Tern Cove/Tern Island/' server/config.ts");
+    await preview.getByText("Tern Island").waitFor();
+    await host.reload();
+    await preview.getByRole("heading", { name: "At Juniper" }).waitFor();
+    await host.locator("#share").click();
+    await host.locator("#link").waitFor();
+    const table = await host.locator("#link").inputValue();
+    assert.match(table, /rules=/);
+    const download = host.waitForEvent("download");
+    await host.locator("#zip").click();
+    const project = await download;
+    assert.equal(await project.failure(), null);
+    if (process.env.BAY_ZIP) await project.saveAs(process.env.BAY_ZIP);
+    await host.goto(table);
+    await join(host, "Rae");
+    const custom = await (
+      await host.request.get(origin + "/api/bay/" + new URL(table).hash.slice(1))
+    ).json();
+    assert.deepEqual(custom.game.rules, { title: "Tern Island", rounds: 7, target: 2 });
+    console.log(
+      "Created a project, sailed, edited via WebMCP, reopened the saved turn and hosted its custom rules",
+    );
+  }
+  assert.deepEqual(errors, []);
+} finally {
+  await browser.close();
+}

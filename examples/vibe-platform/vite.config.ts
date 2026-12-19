@@ -132,6 +132,8 @@ export default defineConfig({
     ],
   },
   optimizeDeps: {
+    // Both lazy game entries must use the same optimized React and Three modules.
+    include: ["react", "react-dom/client", "three", "@react-three/fiber"],
     rolldownOptions: { transform: { inject: browserGlobals } },
     // Both of these locate a `.wasm` with `new URL("…", import.meta.url)`.
     // Pre-bundling rewrites the module into `.vite/deps`, the relative URL

@@ -5,6 +5,7 @@ import agent from "../../guide/agent.md?raw";
 import ui from "../../guide/ui.md?raw";
 import cloud from "../../guide/cloud.md?raw";
 import restaurant from "../../starter/restaurant/guide.md?raw";
+import bay from "../../starter/bay/guide.md?raw";
 import arcade from "../../starter/arcade/guide.md?raw";
 import game from "../../starter/game/guide.md?raw";
 import { dependencies, devDependencies } from "../../package.json";
@@ -38,6 +39,7 @@ const output = (text: string) =>
 // Only successful text changes under /project can return to the workspace actor.
 export async function execute({ files, script, kind, cwd = ROOT }: Invocation): Promise<Result> {
   files = { ...files, ...guides };
+  if (kind === "bay") files["/guide/blueprint.md"] = bay;
   if (kind === "arcade")
     files["/guide/blueprint.md"] =
       "Edit the JSON in /server/config.ts, keeping export const config = and the semicolon. Read /src/course.ts for the replay rules. Test /api/score and play the preview. Leave generated /src/fleet.ts alone.\n" + arcade;
