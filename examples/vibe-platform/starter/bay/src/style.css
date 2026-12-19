@@ -181,7 +181,7 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
  .crew .portrait{width:43px}
  .crew b{font-size:11px}
  .crew [data-turn=true]::after{display:none}
- .ocean{grid-row:3;position:relative;display:grid;align-items:center;justify-items:center;margin:8px 0}
+ .ocean{grid-row:3;min-width:0;grid-template-columns:minmax(0,1fr);position:relative;display:grid;align-items:center;justify-items:center;margin:8px 0}
  .map{position:relative;top:auto;left:auto;width:min(100%,90vh);transform:none}
  .island{min-height:42px;min-width:42px}
  .island span{padding:2px 4px;font-size:clamp(9px,2.5vw,13px);gap:2px;border-width:1px}
@@ -211,6 +211,7 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
 }
 
 @media(max-width:550px){
+  @media(orientation:portrait){.map{height:clamp(64vw,100dvh - 430px,84vw)}}
   .island{height:20%}
   .island span{font-size:clamp(9px,2.48vw,12px)}
   .pennant{padding-bottom:23px}
@@ -278,4 +279,28 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
  .lobby-actions button{font-size:13px}
  .commands button{padding-inline:16px}
  .exchange button{font-size:13px}
+}
+
+/* Keep the dock actions together when the browser bars leave little room. */
+@media(max-width:550px) and (max-height:830px) and (orientation:portrait){
+ .hud{padding:8px 10px 4px}
+ .tide{padding:4px 11px}
+ .crew{margin-top:43px;row-gap:7px}
+ .crew>div{height:37px}
+ .crew .portrait{width:38px}
+ .ocean{margin:4px 0}
+ .journal{margin:0 auto 8px}
+ .journal summary{padding:5px 10px}
+ .commands{gap:6px;padding:8px 6px 10px;margin-bottom:10px}
+ .commands>h2{font-size:19px;width:auto}
+ .commands .build{width:45%;font-size:12px}
+ .build svg,.summary svg{width:17px;height:17px}
+ .commands>button.primary,.commands>.row button{font-size:15px;min-width:0;padding:9px 16px;min-height:43px}
+ .commands>.row{gap:6px}
+ .commands>.row button{flex:auto}
+ .commands>button.primary:has(+.row),.commands>.row button{font-size:clamp(13px,3.8vw,16px);padding-inline:4vw}
+ .summary.offer{gap:4px}
+ .summary>strong,.summary>span{display:inline;padding-inline:3px}
+ .summary>small{font-size:12px}
+ .commands:has(.offer)>h2{font-size:16px}
 }

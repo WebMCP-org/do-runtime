@@ -236,20 +236,17 @@ export function Board({
 }) {
   // Keep the orthographic camera and HTML touch targets on the same chart.
   const board = useRef<HTMLDivElement>(null);
-  const [pixels, setPixels] = useState(0);
+  const [size, setSize] = useState<DOMRectReadOnly>();
   useLayoutEffect(() => {
-    const observer = new ResizeObserver(([entry]) => setPixels(entry!.contentRect.width));
+    const observer = new ResizeObserver(([entry]) => setSize(entry!.contentRect));
     observer.observe(board.current!);
     return () => observer.disconnect();
   }, []);
-  const stretch = pixels < 550 && matchMedia("(orientation: portrait)").matches ? 1.32 : 1;
+  const pixels = size?.width ?? 0;
+  const stretch = size && pixels ? (size.height / pixels) * (width / height) : 1;
   const webGL = useMemo(() => !!document.createElement("canvas").getContext("webgl2"), []);
   return (
-    <div
-      ref={board}
-      className={"map" + (!webGL ? " paper" : "")}
-      style={{ aspectRatio: width / (height * stretch) }}
-    >
+    <div ref={board} className={"map" + (!webGL ? " paper" : "")} style={{ aspectRatio: width / height }}>
       {webGL && pixels > 0 && (
         <div className="seascape">
           <Canvas

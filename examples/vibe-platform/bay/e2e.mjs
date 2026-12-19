@@ -118,9 +118,14 @@ try {
       ],
     );
     assert.equal(game.owners[9], 0);
+    await guest.setViewportSize({ width: 320, height: 568 });
     await guest.reload();
     await button(guest, /Kettle/).tap();
     await button(guest, "Sail to Kettle").tap();
+    await button(guest, "Trade").waitFor();
+    assert(
+      await guest.locator(".commands").evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight),
+    );
     await button(guest, "Light beacon").tap();
     await host.getByText("Cy’s turn").waitFor();
     assert.equal(await post(c, 10, "sail", { island: 9 }), 200);
