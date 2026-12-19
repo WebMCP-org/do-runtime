@@ -174,8 +174,10 @@ pnpm --filter do-runtime-example-extension e2e
 
 Run both browser end-to-end suites with `pnpm test:examples`.
 
-[Open DO Studio](https://do-runtime-studio.alexmnahas.workers.dev/) to try the editor, WebMCP shell
-and local preview. [The example guide](examples/vibe-platform/README.md) covers OPFS persistence,
+[Open Fern](https://do-runtime-fern.alexmnahas.workers.dev/) to build a restaurant schedule, play a shared game or
+describe an app to your assistant. **Advanced** opens the editor and terminal.
+[DO Studio](https://do-runtime-studio.alexmnahas.workers.dev/) hosts the original guestbook.
+[The example guide](examples/vibe-platform/README.md) covers WebMCP, OPFS persistence,
 Wrangler export and optional deployment through Cloudflare OAuth.
 
 ![DO Studio with a React component, terminal and SQLite-backed guestbook running in the same browser tab](docs/assets/browser-agent-runtime.png)

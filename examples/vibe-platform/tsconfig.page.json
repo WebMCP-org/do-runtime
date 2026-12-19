@@ -3,10 +3,11 @@
   // runtime's session entry because that side sends Workers RpcTarget values.
   "compilerOptions": {
     "target": "ES2023",
+    "jsx": "react-jsx",
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ESNext", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
-    "types": ["node"],
+    "types": ["node", "vite/client"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
@@ -16,5 +17,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/main.ts", "src/wire.ts", "vite.config.ts"]
+  "include": ["src/start.ts", "src/wire.ts", "src/virtual.d.ts", "rooms/client.tsx", "starter/restaurant/src/*", "vite.config.ts"]
 }

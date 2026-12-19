@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { browserHost } from "@mcp-b/do-runtime/vite";
 import nodeStdlib from "node-stdlib-browser";
 import { defineConfig } from "vite";
+import { buildSync } from "esbuild";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -53,15 +54,48 @@ const relayAssets = ["embed.js", "widget.html"].map(
   (name) =>
     [
       "relay/" + name,
-      readFileSync(new URL("./node_modules/@mcp-b/webmcp-local-relay/dist/browser/" + name, import.meta.url)),
+      readFileSync(
+        new URL("./node_modules/@mcp-b/webmcp-local-relay/dist/browser/" + name, import.meta.url),
+      ),
     ] as const,
 );
 
 export default defineConfig({
-  define: { __PREVIEW_MODULES__: JSON.stringify(previewModules), global: "globalThis", "process.env": "{}" },
+  define: {
+    __PREVIEW_MODULES__: JSON.stringify(previewModules),
+    global: "globalThis",
+    "process.env": "{}",
+  },
   // Lifecycle startup re-enters the Agent from inside blockConcurrencyWhile.
   // Both dev and production must carry its async context across awaits.
   plugins: [
+    {
+      // Keep 3D out of the gallery and every non-game app. Share React with
+      // the preview renderer to avoid loading a second copy of its hooks.
+      name: "fern-3d",
+      resolveId(id) {
+        if (id === "virtual:fern-3d") return "\0" + id;
+      },
+      load(id) {
+        if (id !== "\0virtual:fern-3d") return;
+        const modules: Record<string, string> = {};
+        for (const name of ["three", "@react-three/fiber"]) {
+          modules[name] = buildSync({
+            stdin: {
+              contents: `export * from "${name}"`,
+              resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+            },
+            bundle: true,
+            write: false,
+            platform: "browser",
+            format: "cjs",
+            minify: true,
+            external: ["react", "react-dom", "scheduler", ...(name === "three" ? [] : ["three"])],
+          }).outputFiles[0]!.text;
+        }
+        return "export default " + JSON.stringify(modules);
+      },
+    },
     ...browserHost({
       include: ["**/agents/dist/**", "**/partyserver/dist/**"],
     }),

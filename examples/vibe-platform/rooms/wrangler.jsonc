@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "do-runtime-high-ground",
+  "main": "index.ts",
+  "compatibility_date": "2026-08-20",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "minify": true,
+  "assets": { "directory": "../.wrangler/table", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "MATCHES", "class_name": "Match" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Match"] }],
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "724016", "simple": { "limit": 120, "period": 60 } }]
+}

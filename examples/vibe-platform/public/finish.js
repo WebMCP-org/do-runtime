@@ -3,7 +3,7 @@ const query = new URLSearchParams(location.search);
 history.replaceState(null, "", location.pathname);
 const statusLine = document.querySelector("p");
 const projectName = sessionStorage.getItem("studio:return");
-if (projectName && projectName !== "fern")
+if (projectName)
   document.querySelector('a[href="/"]').href = "/?project=" + encodeURIComponent(projectName);
 async function finish() {
   const project = sessionStorage.getItem("studio:deploy");

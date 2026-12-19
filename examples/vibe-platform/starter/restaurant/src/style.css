@@ -1,0 +1,39 @@
+* { box-sizing: border-box; }
+body { margin: 0; color: #20251c; background: #f7f4e9; font: 16px/1.4 system-ui,sans-serif; }
+main { width: min(930px,94vw); margin: 4vh auto; }
+header,section,nav,footer,strong,footer label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+header,section { justify-content: space-between; }
+h1,h2,p { margin: 0; }
+small { color: #994216; font-weight: 750; letter-spacing: .09em; text-transform: uppercase; }
+h1 { font: bold clamp(34px,5vw,56px)/1.1 Georgia,serif; letter-spacing: -.048em; overflow-wrap: anywhere; }
+h2 { font-size: 19px; letter-spacing: -.04em; }
+button,select { font: 600 16px system-ui; cursor: pointer; color: inherit; background: #fffefa; border: 1px solid #dad6c4; border-radius: 9px; padding: 9px 12px; }
+button:disabled { opacity: .5; cursor: default; }
+button:hover:enabled { border-color: #1d492f; }
+.save { background: #18462e; color: white; padding: 13px 20px; border: 0; }
+fieldset { margin: 26px 0; background: #fffefa; border: 1px solid #dcd8ca; border-radius: 16px; min-width: 0; padding: 0; }
+section,footer { padding: 20px 26px; }
+b { color: #315736; font-size: 14px; }
+b[data-open=true],[role=alert] { color: #a03c14; }
+.day,.head { display: grid; grid-template-columns: 1.1fr 1fr 1fr; align-items: center; gap: 20px; padding: 13px 26px; border-bottom: 1px solid #e7e3d8; }
+.head { font-size: 14px; font-weight: bold; background: #f2efdf; }
+em { font: bold 24px Georgia; color: #85451c; width: 36px; text-align: center; }
+.day span { display: none; }
+select { width: 100%; background: #fce9cb; border-color: transparent; }
+select[data-role="1"] { background: #e3eedf; }
+select:has(option:first-child:checked) { background: white; border: 1px dashed #be5b16; color: #9c3300; }
+footer div { margin-right: auto; }
+p { color: #605e54; font-size: 14px; }
+footer label { font-weight: bold; gap: 6px; overflow-wrap: anywhere; }
+input { accent-color: #18462e; width: 20px; height: 20px; }
+@media(max-width:650px) {
+  main { margin-top: 18px; }
+  section,footer,.head,.day { padding: 13px; }
+  nav { gap: 5px; }
+  h2 { font-size: 16px; }
+  .day { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
+  strong { grid-column: span 2; }
+  .day span { display: block; font-size: 13px; margin-bottom: 4px; }
+  .head { display: block; }
+  .head span:not(:first-child) { display: none; }
+}

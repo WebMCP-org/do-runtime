@@ -1,0 +1,2 @@
+Schedule · src/App.tsx, src/calendar.ts, server/agent.ts, server/config.ts.
+GET /api/week?week=0 returns shifts[service day][role], approvals and revision. POST with revision and {day,role,name} or {reviewer}. Keep roster validation and conflict checks in the Agent. Edits clear sign-offs. Preserve the day and role ordering for stored weeks. Names are source data. Sign-offs are manual. Calendar downloads are local-time snapshots. Never imply authenticated roles, push delivery or live calendar sync without wiring them.

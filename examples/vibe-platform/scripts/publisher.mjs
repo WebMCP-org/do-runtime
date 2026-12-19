@@ -6,7 +6,7 @@ import { Miniflare } from "miniflare";
 
 // Exercise the real publishing Worker. Replace only the outbound Cloudflare
 // API, then boot its actual multipart upload in a second workerd isolate.
-export async function testPublisher(page) {
+export async function testPublisher(page, verify = verifyGuestbook) {
   const origin = new URL(page.url()).origin;
   const root = fileURLToPath(new URL("../.wrangler/publisher", import.meta.url));
   let upload,
@@ -115,15 +115,20 @@ export async function testPublisher(page) {
     ],
   });
   try {
-    const url = "https://fern.example.org";
-    assert.match(await (await worker.dispatchFetch(url + "/app.js")).text(), /A fern from WebMCP/);
-    const api = url + "/api/visits";
-    const response = await worker.dispatchFetch(api, { method: "POST", body: "{}" });
-    assert.equal(response.status, 200);
-    const state = await (await worker.dispatchFetch(api)).json();
-    assert.equal(state.fromTool, true);
-    assert.equal(state.visits, 1);
+    await verify(worker, "https://fern.example.org");
   } finally {
     await worker.dispose();
   }
+}
+
+async function verifyGuestbook(worker, url) {
+  const app = await (await worker.dispatchFetch(url + "/app.js")).text();
+  assert.match(app, /A fern from WebMCP/);
+  assert.match(app, /--color-orchid/);
+  const api = url + "/api/visits";
+  const response = await worker.dispatchFetch(api, { method: "POST", body: "{}" });
+  assert.equal(response.status, 200);
+  const state = await (await worker.dispatchFetch(api)).json();
+  assert.equal(state.fromTool, true);
+  assert.equal(state.visits, 1);
 }

@@ -12,6 +12,8 @@
 
 import assert from "node:assert/strict";
 import { testPublisher } from "./publisher.mjs";
+import { testGallery } from "./gallery.mjs";
+import { testSchedule, testGame } from "./blueprints.mjs";
 import { testRelay } from "./relay.mjs";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -105,7 +107,8 @@ const server = process.env.STUDIO_URL
       logLevel: "warn",
     });
 await server?.listen();
-const url = process.env.STUDIO_URL || server.resolvedUrls.local[0];
+const home = process.env.STUDIO_URL || server.resolvedUrls.local[0];
+const url = new URL("/?project=fern&advanced", home).href;
 console.log(`Studio: ${url}`);
 
 const browser = await chromium.launch({ headless: true });
@@ -215,7 +218,7 @@ try {
       await contender.goto(url, { waitUntil: "domcontentloaded" });
       await contender
         .locator("#banner")
-        .filter({ hasText: "another tab owns this Durable Object host" })
+        .filter({ hasText: "open in another tab" })
         .waitFor({ timeout: 10_000 });
     } finally {
       await contender.close();
@@ -360,6 +363,10 @@ try {
   });
 
   await step("Export preserves server bytes and passes wrangler deploy --dry-run", async () => {
+    const style = await bash(`echo '@import "tailwindcss";
+@theme static { --color-orchid: #b071c0; }
+h1 { @apply text-orchid; }' > src/style.css`);
+    assert.equal(style.exitCode, 0, style.stderr);
     const downloadStarted = page.waitForEvent("download", { timeout: TIMEOUT });
     await page.locator("#export").click();
     const download = await downloadStarted;
@@ -367,6 +374,7 @@ try {
     if (archivePath === null) throw new Error("Playwright did not retain the export download");
     exportDirectory = await mkdtemp(path.join(tmpdir(), "vibe-export-"));
     await extractStoreZip(await readFile(archivePath), exportDirectory);
+    assert.match(await readFile(path.join(exportDirectory, "public/app.js"), "utf8"), /--color-orchid/);
     const exportedAgent = await readFile(path.join(exportDirectory, "server/agent.ts"), "utf8");
     if (exportedAgent !== agentSourceForExport) {
       throw new Error("exported server/agent.ts differs from the workspace bytes");
@@ -408,7 +416,10 @@ try {
       await frame.getByTestId("title").filter({ hasText: TITLE_BEFORE }).waitFor();
       await frame.getByTestId("visits").filter({ hasText: "0 visits" }).waitFor();
       await other.locator("#project").click();
-      await other.locator("#projects nav").getByText("new-project").waitFor();
+      await other.getByLabel("App name").fill("My second app");
+      await other.locator("#rename button").click();
+      await other.getByLabel("Back to your apps").click();
+      await other.locator("#gallery").getByText("My second app").waitFor();
       assert.equal((await previewApi()).visits, 1);
     } finally {
       await other.close();
@@ -496,13 +507,23 @@ PATCH`);
     testPublisher(page),
   );
 
+  await step("gallery starters persist independently and an assistant builds a custom app", () =>
+    testGallery(page, home, bash),
+  );
+  await step("a restaurant builds, signs off and downloads its own rota", () =>
+    testSchedule(page, home, bash),
+  );
+  await step("a game rejects stale moves and syncs two players on workerd", () =>
+    testGame(page, home, bash),
+  );
+
   await step("the page raised no errors beyond the ones the steps cause on purpose", async () => {
     assert.deepEqual(pageErrors, []);
   });
 
   if (failures > 0) {
     console.log("\n--- page log ---");
-    console.log(await page.locator("#log").innerText());
+    console.log(await page.locator("#log").allTextContents());
     if (pageErrors.length > 0) {
       console.log("--- page errors ---");
       for (const error of pageErrors) console.log(error);

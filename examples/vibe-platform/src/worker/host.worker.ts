@@ -169,11 +169,12 @@ function installScope(): void {
   });
 }
 
+let setup: string | null = null;
 async function place(): Promise<Live> {
   const host = await pool();
   installScope();
   const storage = new SqliteWasmActorStorage(host, STORAGE_PREFIX);
-  const env: WorkspaceEnv = {};
+  const env: WorkspaceEnv = { project: (self as DedicatedWorkerGlobalScope).name, setup };
 
   const container = await createActorContainer({
     id: ACTOR_ID,
@@ -301,6 +302,7 @@ function isWorkspaceBoot(value: unknown): value is WorkspaceBoot {
     typeof value === "object" &&
     value !== null &&
     "port" in value &&
+    "setup" in value && (value.setup === null || typeof value.setup === "string") &&
     value.port instanceof MessagePort
   );
 }
@@ -312,5 +314,6 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
   // `postMessage` with a transfer list. Everything after this line is capnweb —
   // through the runtime's `newRpcSession`, never capnweb's own, because that
   // export applies the `RpcTarget` identity graft each session needs.
+  setup = event.data.setup;
   peer = newRpcSession<PageRpc>(event.data.port, new WorkspaceTarget());
 });

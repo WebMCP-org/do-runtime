@@ -170,6 +170,14 @@ ThinkHarness includes upstream opt-in Codemode and approval handling,
 including migration coverage. This does not enable another executor in
 Rook. The browser host owns execution policy.
 
+## Test fixtures
+
+- **Agent tool redispatch.** In `agent-tool-detached.test.ts` the parent must
+  cancel an open run before reusing its ID. Keep the stub stream open in
+  `agent-tool-replay.ts` and check the cancellation. A closed stream can
+  finish the first call while the test waits for its row. Drop this patch
+  when the upstream fixture guarantees that ordering.
+
 ## Retired patches
 
 The upstream chat engine, scheduler, job dispatch, session migrations and

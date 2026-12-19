@@ -1,0 +1,3 @@
+This tab runs local HTTP and SQLite. Closing it stops execution. A shared URL, timers while closed, push, mail and real accounts require additional hosting or bindings. Explain what is missing. Never simulate a successful connection.
+Deploy creates a public Worker with fresh storage. Anyone with its address can access unprotected routes. Only the owner can choose to publish through the Studio UI.
+The Cloudflare Agents SDK is installed. Workers AI, an inbox, provider credentials and the Vercel AI SDK are not supplied. Ask before sending data outside this app. For deployment changes, export and follow https://developers.cloudflare.com/agents/ .

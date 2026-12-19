@@ -1,3 +1,4 @@
+import { devDependencies } from "../../package.json";
 import { installWebMCP } from "@w3c/webmcp-polyfill";
 import type { Script } from "../worker/terminal";
 import type { Report } from "../terminal";
@@ -8,9 +9,9 @@ export async function registerWorkspace(run: (input: Script, signal: AbortSignal
   await document.modelContext.registerTool({
     name: "bash",
     description:
-      "Run just-bash in this tab’s project. cwd defaults to /project. Use rg --files, cat, sed or apply_patch via stdin (*** Begin Patch, Update/Add/Delete File headers, @@ exact hunks, *** End Patch). " +
-      "Exit 0 saves UTF-8 files under src/ and server/ together and rebuilds the preview. Use /tmp for scratch files. Shell has no network, Node, Python or deploy access. Saving executes project code in the browser. " +
-      "Run project inspect (selected element and file), project build, project logs, or project test /api/visits as standalone commands. Returns stdout, stderr, exitCode and changed paths.",
+      "Run just-bash in /project. Start with cat AGENTS.md for versioned React, Tailwind and Agent guidance. " +
+      "Use heredocs or apply_patch via stdin. Exit 0 saves src/ and server/ together and runs the app in this browser. " +
+      "No shell network, installs or deploy. Run project logs, project inspect or project test /api/path separately. Returns stdout, stderr, exitCode, changed.",
     inputSchema: {
       type: "object",
       properties: { script: { type: "string", minLength: 1 }, cwd: { type: "string" } },
@@ -28,11 +29,31 @@ export function setupRelay() {
   const button = document.querySelector<HTMLButtonElement>("#relay")!;
   const status = document.querySelector<HTMLElement>("#relayStatus")!;
   const port = document.querySelector<HTMLInputElement>("#relayPort")!;
+  const config = document.querySelector<HTMLElement>("#relayConfig")!;
+  const copy = document.querySelector<HTMLButtonElement>("#copyConfig")!;
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(config.textContent ?? "");
+      copy.textContent = "Copied";
+    } catch {
+      copy.textContent = "Select the configuration above to copy it";
+    }
+  };
   function updateCommand() {
-    button.disabled = !port.validity.valid;
-    document.querySelector("#relayCommand")!.textContent = button.disabled
+    const args = [
+      "-y",
+      "@mcp-b/webmcp-local-relay@" + devDependencies["@mcp-b/webmcp-local-relay"],
+      "--widget-origin",
+      location.origin,
+      "--port",
+      String(port.valueAsNumber),
+    ];
+    copy.disabled = button.disabled = !port.validity.valid;
+    copy.textContent = "Copy configuration";
+    config.textContent = button.disabled
       ? "Choose a port from 1024 to 65535."
-      : `npx -y @mcp-b/webmcp-local-relay@7.1.2 --widget-origin ${location.origin} --port ${port.valueAsNumber}`;
+      : JSON.stringify({ mcpServers: { fern: { command: "npx", args } } }, null, 2);
+    document.querySelector("#relayCommand")!.textContent = button.disabled ? "" : ["npx", ...args].join(" ");
   }
   port.oninput = updateCommand;
   updateCommand();

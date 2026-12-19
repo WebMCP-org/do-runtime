@@ -26,6 +26,7 @@ export async function testRelay(page) {
     await client.connect(transport);
     assert(!(await client.listTools()).tools.some((t) => t.name === "bash"));
     await page.locator("#connect").click();
+    await page.locator("#desktop summary").click();
     await page.locator("#relayPort").fill(port);
     await page.locator("#relay").click();
     await page.locator("#agents").getByRole("button", { name: "Close" }).click();

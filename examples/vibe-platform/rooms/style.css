@@ -1,0 +1,5 @@
+aside { text-align: center; padding: 0 16px 16px; }
+aside a,aside button { color: #ffdf86; font-weight: 700; padding: 8px; border: 0; background: none; }
+aside p { max-width: 510px; font-size: 14px; margin-top: 10px; }
+.board { width: min(90vw,45vh,460px); }
+aside button { background: #ffce37; color: #25143f; padding: 11px 17px; border-radius: 24px; }

@@ -23,5 +23,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["publish/**/*.ts", "src/worker/**/*.ts", "src/wire.ts"]
+  "include": ["rooms/index.ts", "starter/restaurant/server/*.ts", "publish/**/*.ts", "src/worker/**/*.ts", "src/wire.ts"]
 }

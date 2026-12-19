@@ -11,10 +11,17 @@
  * sandboxed iframe and forward /api calls to the authored Agent.
  */
 
-import { chooseProject } from "./projects";
+import "@fontsource-variable/dm-sans/index.css";
+import "./studio.css";
+import { templateFor } from "./templates";
+import { dependencies } from "../package.json";
+import { configureProject } from "./projects";
+import { setupAssistant } from "./assistant";
 import { reviewDeployment } from "./publish";
 import {
-  Cable,
+  CodeXml,
+  MessageCircle,
+  Pencil,
   CloudUpload,
   CornerDownLeft,
   Database,
@@ -29,11 +36,10 @@ import {
   createElement,
   createIcons,
 } from "lucide";
-import { createEditor } from "./editor";
 import { inspector, previewPicker } from "./inspect";
 import { connectTerminal, runShell, type Report } from "./terminal";
 import type { Script, Source } from "./worker/terminal";
-import { registerWorkspace, setupRelay } from "./WebMCP";
+import { registerWorkspace } from "./WebMCP";
 import { rolldown } from "@rolldown/browser";
 import { newMessagePortRpcSession, RpcTarget, type RpcStub } from "capnweb";
 import { browserStorageSummary, holdExclusiveBrowserHost } from "../../platform-shims/browser-storage";
@@ -64,7 +70,9 @@ const $ = <T extends Element>(selector: string): T => {
 const fileList = $<HTMLElement>("#files");
 createIcons({
   icons: {
-    Cable,
+    CodeXml,
+    MessageCircle,
+    Pencil,
     CloudUpload,
     CornerDownLeft,
     Database,
@@ -78,7 +86,7 @@ createIcons({
     Trash2,
   },
 });
-const editor = createEditor(() => saveButton.click());
+let editor: ReturnType<typeof import("./editor").createEditor> | undefined;
 const preview = $<HTMLIFrameElement>("#preview");
 const inspection = inspector(preview);
 const logPane = $<HTMLElement>("#log");
@@ -98,26 +106,32 @@ function log(line: string, isError = false): void {
 }
 
 function fail(message: string): void {
+  $("#loading").textContent = "";
   banner.textContent = message;
   banner.hidden = false;
   status.textContent = "stopped";
   log(message, true);
 }
 
-const requestedProject = chooseProject();
+document.body.hidden = false;
+const requestedProject = configureProject();
 if (requestedProject === null) {
-  fail("Invalid project name. Choose a project from the menu above.");
+  fail("Invalid app address. Go back to Fern to open your app.");
   throw new Error("Invalid project name");
 }
 const project = requestedProject;
+const kind = templateFor(project);
+const setupKey = "fern:setup:" + project;
+const setup = sessionStorage.getItem(setupKey);
+if (setup) $("#loading").textContent = "Building your app…";
 window.addEventListener("beforeunload", (event) => {
-  if (editor.dirty) event.preventDefault();
+  if (editor?.dirty) event.preventDefault();
 });
 log(await browserStorageSummary());
 const releaseHost = await holdExclusiveBrowserHost("do-runtime:vibe-platform" + projectSuffix(project));
 if (releaseHost === null) {
   fail(
-    "another tab owns this Durable Object host. Choose a different project above or close the other tab and reload.",
+    "This app is open in another tab. Close that tab and reload, or go back to Fern to open a different app.",
   );
   await new Promise<never>(() => {});
 }
@@ -151,7 +165,7 @@ class PageTarget extends RpcTarget implements PageRpc {
 // One raw `postMessage` carries the port, because a `MessagePort` is not a value
 // capnweb can serialise. Everything after this is capnweb.
 const channel = new MessageChannel();
-workspaceWorker.postMessage({ port: channel.port2 } satisfies WorkspaceBoot, [channel.port2]);
+workspaceWorker.postMessage({ port: channel.port2, setup } satisfies WorkspaceBoot, [channel.port2]);
 const workspace = newMessagePortRpcSession<WorkspaceRpc>(channel.port1, new PageTarget());
 
 // ---------------------------------------------------------------------------
@@ -222,13 +236,16 @@ function resolveRelative(base: string, relative: string): string {
 declare const __PREVIEW_MODULES__: Record<string, string>;
 
 async function bundleWorkspace(entry: string, external: string[], iifeName?: string): Promise<string> {
-  // One listing per build, so `resolveId` is a set lookup rather than a round
-  // trip per candidate extension.
-  const paths = new Set(await listFiles());
-  const dependencies = new Map<string, string>();
+  // Resolve modules and Tailwind classes from the same snapshot.
+  const files = await readProject();
+  const modules = new Map<string, string>();
   if (entry === ENTRY) {
     for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
-      dependencies.set(`/deps/${name}.cjs`, text);
+      modules.set(`/deps/${name}.cjs`, text);
+    if (kind === "game") {
+      const extras = await import("virtual:fern-3d");
+      for (const [name, text] of Object.entries(extras.default)) modules.set(`/deps/${name}.cjs`, text);
+    }
   }
 
   const bundle = await rolldown({
@@ -240,23 +257,23 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
         name: "durable-object-fs",
         resolveId(source: string, importer: string | undefined) {
           const dependency = `/deps/${source}.cjs`;
-          if (dependencies.has(dependency)) return dependency;
+          if (modules.has(dependency)) return dependency;
           const absolute = source.startsWith("/")
             ? source
             : resolveRelative(dirname(importer ?? "/"), source);
           for (const extension of RESOLVE_EXTENSIONS) {
-            if (paths.has(absolute + extension)) return absolute + extension;
+            if (Object.hasOwn(files, absolute + extension)) return absolute + extension;
           }
           throw new Error(`cannot resolve ${source} from ${importer ?? "the entry"}`);
         },
-        load: (id: string) => dependencies.get(id) ?? readFile(id),
+        load: (id: string) => modules.get(id) ?? files[id],
       },
     ],
   });
   try {
     const { output } = await bundle.generate(
       iifeName === undefined
-        ? { format: "esm" }
+        ? { format: "esm", minify: entry === ENTRY && kind === "game" }
         : {
             format: "iife",
             name: iifeName,
@@ -269,6 +286,12 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
     if (output.length !== 1) throw new Error("Use static imports. This workspace expects one output module.");
     const first = output[0];
     if (first === undefined) throw new Error("rolldown produced no output chunk");
+    if (entry === ENTRY && files["/src/style.css"]) {
+      const { stylesheet } = await import("./styles");
+      const css = await stylesheet(files["/src/style.css"], Object.entries(files)
+        .filter(([path]) => /\.[jt]sx?$/.test(path)).map(([, text]) => text));
+      return `document.head.appendChild(document.createElement("style")).textContent = ${JSON.stringify(css)};\n${first.code}`;
+    }
     return iifeName === undefined ? first.code : `${first.code}\nexport default ${iifeName};\n`;
   } finally {
     await bundle.close();
@@ -348,7 +371,8 @@ async function restartAgent(initial = false): Promise<void> {
 // Preview
 
 /**
- * `sandbox="allow-scripts"` without `allow-same-origin`, so the preview runs in
+ * Allow validation and submit events for React forms. The form-action policy
+ * blocks native submission. Omit `allow-same-origin` so the preview runs in
  * an opaque origin: it cannot read this document, its storage, or its OPFS. That
  * is the minimum for running code someone (or something) just wrote.
  *
@@ -363,6 +387,7 @@ function renderPreview(code: string): void {
   preview.dataset.revision = inspection.reset();
   preview.srcdoc = `<!doctype html>
 <html><head><meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="form-action 'none'">
 <script>
   (${previewPicker.toString()})();
   // Runtime failures inside the preview are the point of the log pane, and an
@@ -427,6 +452,18 @@ addEventListener("message", (event: MessageEvent) => {
   // validation is the authority check for the one sandboxed frame.
   if (event.source !== preview.contentWindow || event.origin !== "null") return;
   const data: unknown = event.data;
+  if (kind === "restaurant" && typeof data === "object" && data !== null &&
+      "calendar" in data && typeof data.calendar === "string" && data.calendar.length <= 64000 &&
+      data.calendar.startsWith("BEGIN:VCALENDAR\r\n")) {
+    const dialog = $<HTMLDialogElement>("#calendar");
+    if (dialog.open) return;
+    const link = $<HTMLAnchorElement>("#calendar a");
+    link.href = URL.createObjectURL(new Blob([data.calendar], { type: "text/calendar" }));
+    dialog.onclose = () => URL.revokeObjectURL(link.href);
+    link.onclick = () => setTimeout(() => dialog.close(), 0);
+    dialog.showModal();
+    return;
+  }
   if (typeof data === "object" && data !== null && "preview" in data) {
     log(`preview: ${String(data.preview)}`, true);
     return;
@@ -506,7 +543,7 @@ async function refreshFiles() {
     button.dataset.path = path;
     button.ariaCurrent = String(path === selectedPath);
     button.addEventListener("click", () => {
-      if (editor.dirty && !confirm("Discard unsaved changes?")) return;
+      if (editor?.dirty && !confirm("Discard unsaved changes?")) return;
       void withBusy("opening", () => openFile(path));
     });
     fileList.appendChild(button);
@@ -515,6 +552,7 @@ async function refreshFiles() {
 }
 
 async function openFile(path: string): Promise<void> {
+  if (!editor) return;
   selectedPath = path;
   editor.open(path, await readFile(path));
   for (const button of fileList.querySelectorAll("button")) {
@@ -530,6 +568,8 @@ async function rebuild(): Promise<void> {
   const elapsed = Math.round(performance.now() - started);
   renderPreview(code);
   document.body.classList.add("ready");
+  $("#loading").textContent = "Updating your app…";
+  banner.hidden = true;
   status.textContent = `built in ${elapsed}ms`;
   log(`built ${code.length} bytes in ${elapsed}ms`);
 }
@@ -584,6 +624,8 @@ The files under \`server/\` and \`src/\` are the exact workspace sources. \`work
 It does not create Cloudflare resources, upload anything, or prove production credentials.
 
 Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec wrangler deploy\`.
+Setup answers, including any names in source files, may be visible to everyone who opens the app.
+Use sample data until you have added access controls. Local database rows are not part of this ZIP.
 `;
   const packageJson = `${JSON.stringify(
     {
@@ -591,7 +633,7 @@ Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec
       private: true,
       type: "module",
       scripts: { deploy: "wrangler deploy", "deploy:dry": "wrangler deploy --dry-run" },
-      dependencies: { agents: "0.37.1" },
+      dependencies: { agents: dependencies.agents },
       devDependencies: { wrangler: "^4.114.0" },
     },
     null,
@@ -622,6 +664,33 @@ const output = $<HTMLElement>("#output");
 const logsTab = $<HTMLButtonElement>("#logsTab");
 const terminalTab = $<HTMLButtonElement>("#terminalTab");
 const publish = $<HTMLButtonElement>("#publish");
+const share = $<HTMLButtonElement>("#share");
+const sharing = $<HTMLDialogElement>("#sharing");
+if (kind === "game" && import.meta.env.VITE_GAME_HOST) {
+  $<HTMLElement>("#table").hidden = false;
+  $<HTMLAnchorElement>("#table a").href = import.meta.env.VITE_GAME_HOST;
+}
+const link = $<HTMLInputElement>("#link");
+const copyLink = $<HTMLButtonElement>("#copyLink");
+$<HTMLElement>("#fresh").hidden = kind === "idea" || kind === "fern";
+link.value = location.origin + "/?blueprint=" + kind;
+share.onclick = () => {
+  copyLink.textContent = "Copy blueprint link";
+  sharing.showModal();
+};
+copyLink.onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(link.value);
+    copyLink.textContent = "Copied";
+  } catch {
+    link.select();
+    copyLink.textContent = "Copy the selected link";
+  }
+};
+$<HTMLButtonElement>("#zip").onclick = () => {
+  sharing.close();
+  exportButton.click();
+};
 
 function showLog(logs: boolean) {
   logPane.hidden = !logs;
@@ -638,7 +707,34 @@ for (const tab of document.querySelectorAll<HTMLButtonElement>(".switch button")
     document.body.dataset.view = tab.dataset.view;
   };
 }
-$<HTMLButtonElement>("#connect").onclick = () => $<HTMLDialogElement>("#agents").showModal();
+async function openEditor() {
+  const { createEditor } = await import("./editor");
+  const paths = await refreshFiles();
+  editor = createEditor(() => saveButton.click());
+  await openFile(paths.includes("/src/App.tsx") ? "/src/App.tsx" : ENTRY);
+}
+
+const advanced = $<HTMLButtonElement>("#advanced");
+function mode(enabled: boolean) {
+  document.body.classList.toggle("advanced", enabled);
+  advanced.setAttribute("aria-pressed", String(enabled));
+  advanced.title = enabled ? "Return to app" : "Show code, terminal and deployment";
+}
+const address = new URL(location.href);
+mode(address.searchParams.has("advanced"));
+advanced.onclick = () => {
+  const enabled = !document.body.classList.contains("advanced");
+  if (!enabled && editor?.dirty) {
+    banner.textContent = "Save your changes before closing Advanced.";
+    banner.hidden = false;
+    return;
+  }
+  mode(enabled);
+  if (enabled && !editor) void withBusy("opening", openEditor);
+  if (enabled) address.searchParams.set("advanced", "");
+  else address.searchParams.delete("advanced");
+  history.replaceState(null, "", address);
+};
 publish.onclick = () =>
   void withBusy("preparing deployment", () =>
     reviewDeployment(project, async () => {
@@ -655,8 +751,9 @@ publish.onclick = () =>
 
 function setBusy(value: boolean) {
   busy = value;
-  editor.setBusy(value);
-  for (const control of [saveButton, buildButton, exportButton, publish, terminal.querySelector("button")!])
+  editor?.setBusy(value);
+  advanced.disabled = value;
+  for (const control of [saveButton, buildButton, exportButton, share, publish, terminal.querySelector("button")!])
     control.disabled = value;
 }
 
@@ -669,9 +766,12 @@ async function withBusy(what: string, run: () => Promise<void>): Promise<void> {
     await run();
     if (status.textContent === `${what}…`) status.textContent = previous;
   } catch (error) {
-    status.textContent = what === "saving" && !editor.dirty ? "Saved · build failed" : `${what} failed`;
+    status.textContent = what === "saving" && !editor?.dirty ? "Saved · build failed" : `${what} failed`;
     log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`, true);
     showLog(true);
+    $("#loading").textContent = "Waiting for a fix";
+    banner.textContent = "Couldn’t finish " + what + ". Open Advanced and check Logs, or ask your assistant to fix the issue.";
+    banner.hidden = false;
   } finally {
     setBusy(false);
   }
@@ -681,22 +781,24 @@ async function save(changes: Record<string, string | null>, report?: Report) {
   await doText("PATCH", "/project", JSON.stringify(changes));
   // A build may fail after SQLite commits. Tell the caller what actually persisted.
   if (report) report.changed = Object.keys(changes);
-  if (changes[selectedPath] === null) await openFile(ENTRY);
-  else if (changes[selectedPath] !== undefined) {
-    if (changes[selectedPath] === editor.text) editor.saved();
-    else await openFile(selectedPath);
+  if (editor) {
+    if (changes[selectedPath] === null) await openFile(ENTRY);
+    else if (changes[selectedPath] !== undefined) {
+      if (changes[selectedPath] === editor.text) editor.saved();
+      else await openFile(selectedPath);
+    }
+    await refreshFiles();
   }
-  await refreshFiles();
   document.body.classList.remove("ready");
   if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/"))) await restartAgent();
   await rebuild();
 }
 
 function checkSaved() {
-  if (editor.dirty) throw new Error(`Save ${selectedPath} before running a command.`);
+  if (editor?.dirty) throw new Error(`Save ${selectedPath} before running a command.`);
 }
 
-const help = `Use rg --files, cat, sed and apply_patch. Run from /project.
+const help = `Read AGENTS.md for project instructions. Use rg --files, cat, sed and apply_patch. Run from /project.
 Write only in src/ and server/. Exit 0 saves both. Use /tmp for scratch files.
 project build          rebuild the saved project
 project test /api/visits    GET a local Agent endpoint
@@ -718,7 +820,7 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
   const previous = status.textContent;
   try {
     signal?.throwIfAborted();
-    if (document.querySelector("dialog[open]")) throw new Error("Close the open dialog first.");
+    if (document.querySelector("dialog[open]:not(#agents)")) throw new Error("Close the open dialog first.");
     if (wasBusy) throw new Error("Workspace busy. Retry when the current operation finishes.");
     checkSaved();
     setBusy(true);
@@ -742,7 +844,7 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
       if (response.status >= 400) report.exitCode = 1;
     } else {
       const files = await readProject();
-      const { changes, ...result } = await runShell({ ...input, files }, signal);
+      const { changes, ...result } = await runShell({ ...input, files, kind }, signal);
       Object.assign(report, result);
       signal?.throwIfAborted();
       if (Object.keys(changes).length) await save(changes, report);
@@ -753,7 +855,16 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
     log(report.stderr, true);
   } finally {
     if (!wasBusy) {
-      if (report.exitCode && report.changed.length) status.textContent = "Saved · build failed";
+      if (report.exitCode && report.changed.length) {
+        status.textContent = "Saved · build failed";
+        $("#loading").textContent = "Waiting for a fix";
+        banner.textContent = "Your changes were saved, but the app could not open. Ask your assistant to check project logs.";
+        banner.hidden = false;
+      }
+      if (!report.exitCode && report.changed.length) {
+        $<HTMLDialogElement>("#agents").close();
+        sessionStorage.removeItem("fern:request:" + project);
+      }
       if (status.textContent === "Running…")
         status.textContent = report.exitCode ? "Command failed" : previous;
       setBusy(false);
@@ -766,7 +877,12 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
   return report;
 }
 
-saveButton.onclick = () => void withBusy("saving", () => save({ [selectedPath]: editor.text }));
+saveButton.onclick = () => {
+  if (editor) {
+    const changes = { [selectedPath]: editor.text };
+    void withBusy("saving", () => save(changes));
+  }
+};
 buildButton.onclick = () =>
   void withBusy("building", async () => {
     checkSaved();
@@ -782,13 +898,12 @@ exportButton.onclick = () =>
 async function boot(): Promise<void> {
   setBusy(true);
   await workspace.ready();
+  sessionStorage.removeItem(setupKey);
   log(`actor placed; crossOriginIsolated=${String(crossOriginIsolated)}`);
-  const paths = await refreshFiles();
-  await openFile(paths.includes("/src/App.tsx") ? "/src/App.tsx" : ENTRY);
+  if (address.searchParams.has("advanced")) await openEditor();
   setBusy(false);
   connectTerminal(run);
-  setupRelay();
-  $<HTMLButtonElement>("#connect").disabled = false;
+  setupAssistant(project);
   const agentStatus = $("#agentStatus");
   void registerWorkspace(run)
     .then((ready) => {
