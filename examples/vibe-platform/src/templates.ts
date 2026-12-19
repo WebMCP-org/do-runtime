@@ -31,6 +31,7 @@ export const templates = {
     capacity: 0,
     sample: ["Mira · Pick a time for lunch", "Eli · Send the photos", "Sam · Confirm Friday"],
   },
+  arcade: { title: "Arcade", description: "Design a 3D race." },
   game: {
     title: "High ground",
     description: "Race a friend to the top in 3D.",

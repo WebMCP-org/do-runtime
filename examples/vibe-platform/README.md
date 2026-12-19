@@ -1,5 +1,7 @@
 # Fern and DO Studio
 
+[Play Fern Arcade](https://do-runtime-arcade.alexmnahas.workers.dev/) or [run a blind 3D game comparison](arcade/README.md).
+
 [Make a restaurant schedule](https://do-runtime-fern.alexmnahas.workers.dev/?blueprint=restaurant).
 Choose a week, service hours and staff. Try the sample names. Clear a shift to see the gap,
 refill it, then tick the two sign-offs to download the week. Sign-off is a manual checklist.

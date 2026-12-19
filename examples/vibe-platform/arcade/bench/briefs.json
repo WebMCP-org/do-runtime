@@ -1,0 +1,22 @@
+[
+  ["Make a sea slalom that traces a big triangle from the middle to both edges and back. Exactly 16 beats.","sea",16,"edges"],
+  ["Make an easy first flight for a child. Stay in the center three lanes, with no hazards for 16 beats.","sky",16,"safe"],
+  ["I want an orbital rescue where the only repair kit is on beat 8. Use 18 beats.","space",18,"kit"],
+  ["Build a 20-beat harbor run. The second half of the star path mirrors the first from left to right.","sea",20,"mirror"],
+  ["Give me 16 beats of canyon chicanes. The stars switch lanes on every single beat.","sky",16,"dance"],
+  ["A 24-beat comet chase. End on the center lane after visiting the two edges.","space",24,"edges"],
+  ["A boat race with a quiet finish. End with four hazard-free beats and at least six earlier hazards. 18 beats.","sea",18,"calm"],
+  ["Lay out a 20-beat cloud race with one optional repair on exactly the eighth beat.","sky",20,"kit"],
+  ["A 16-beat satellite waltz, with stars moving each beat and never waiting in one lane.","space",16,"dance"],
+  ["Make a 24-beat canal tour for beginners with no hazards and no stars on the edges.","sea",24,"safe"],
+  ["Fly a loop over the canyon. The last ten star positions retrace the first ten in reverse order.","sky",20,"reverse"],
+  ["Make a 22-beat final approach to a moon base. Include six or more hazards before four completely clear final beats.","space",22,"calm"],
+  ["Make a 16-beat rescue mission for a lifeboat with one repair kit on beat 8 and none elsewhere.","sea",16,"kit"],
+  ["Make a 24-beat airshow where the second half is a left-right reflection of the first half's star path.","sky",24,"mirror"],
+  ["A gentle 18-beat orbit for my little sister. Stars only in the inner three lanes, zero hazards.","space",18,"safe"],
+  ["A boat race that follows its own wake. Ten beats out, then exactly those star lanes in reverse.","sea",20,"reverse"],
+  ["A 22-beat sunset air race. Pick up a star on both outside lanes before landing on a center star.","sky",22,"edges"],
+  ["A pair of twin orbits. Over 24 beats, mirror the first 12 star positions left to right in the next 12.","space",24,"mirror"],
+  ["Give me a punchy 18-beat regatta. Change the star lane every beat, starting off-center.","sea",18,"dance"],
+  ["A 20-beat orbital return. The second half should reverse the order of the first half's star lanes.","space",20,"reverse"]
+]

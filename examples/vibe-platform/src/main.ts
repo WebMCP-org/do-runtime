@@ -121,6 +121,8 @@ if (requestedProject === null) {
 }
 const project = requestedProject;
 const kind = templateFor(project);
+const has3D = kind === "game" || kind === "arcade";
+if (kind === "arcade") $<HTMLAnchorElement>(".home-link").href = "/?arcade";
 const setupKey = "fern:setup:" + project;
 const setup = sessionStorage.getItem(setupKey);
 if (setup) $("#loading").textContent = "Building your app…";
@@ -242,7 +244,7 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
   if (entry === ENTRY) {
     for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
       modules.set(`/deps/${name}.cjs`, text);
-    if (kind === "game") {
+    if (has3D) {
       const extras = await import("virtual:fern-3d");
       for (const [name, text] of Object.entries(extras.default)) modules.set(`/deps/${name}.cjs`, text);
     }
@@ -273,7 +275,7 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
   try {
     const { output } = await bundle.generate(
       iifeName === undefined
-        ? { format: "esm", minify: entry === ENTRY && kind === "game" }
+        ? { format: "esm", minify: entry === ENTRY && has3D }
         : {
             format: "iife",
             name: iifeName,
@@ -674,8 +676,19 @@ const link = $<HTMLInputElement>("#link");
 const copyLink = $<HTMLButtonElement>("#copyLink");
 $<HTMLElement>("#fresh").hidden = kind === "idea" || kind === "fern";
 link.value = location.origin + "/?blueprint=" + kind;
-share.onclick = () => {
+share.onclick = async () => {
   copyLink.textContent = "Copy blueprint link";
+  if (kind === "arcade") {
+    const { savedCourse, linkFor } = await import("../arcade/course-link");
+    const course = savedCourse((await readProject())["/server/config.ts"]);
+    const shared = import.meta.env.VITE_ARCADE === "1";
+    $("#fresh h3").textContent = course ? (shared ? "Challenge a friend" : "Share a course") : "Send a blueprint";
+    $("#fresh p").textContent = course
+      ? "Shares the saved title, tip, paint, speed and track with anyone who has the link. Code and local scores stay here." + (shared ? " Open it to race for a shared best score." : "")
+      : "Custom code requires a project download. This link opens the original arcade.";
+    link.value = course ? linkFor(course, shared) : location.origin + "/?arcade";
+    copyLink.textContent = shared && course ? "Copy challenge link" : "Copy link";
+  }
   sharing.showModal();
 };
 copyLink.onclick = async () => {

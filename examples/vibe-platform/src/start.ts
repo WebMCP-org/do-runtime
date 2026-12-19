@@ -2,7 +2,11 @@
 async function start() {
   const project = new URL(location.href).searchParams.get("project");
   if (project === null) {
-    await import("./home");
+    const params = new URLSearchParams(location.search);
+    if (params.has("arcade") || params.get("blueprint") === "arcade" ||
+        (import.meta.env.VITE_ARCADE === "1" && !params.has("blueprint") && !params.has("apps"))) {
+      await import("../arcade/main");
+    } else await import("./home");
     return;
   }
   // A copied project URL in a different browser has no local database.

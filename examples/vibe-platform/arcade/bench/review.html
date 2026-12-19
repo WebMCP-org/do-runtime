@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src blob:; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+<title>Fern · Blind playtest</title>
+<style>
+  *{box-sizing:border-box}
+  body{background:#f4f4ee;color:#102c30;max-width:950px;margin:4vh auto;padding:0 22px 64px;font:16px/1.5 system-ui}
+  header,footer,section{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  header,footer{justify-content:space-between}
+  h1{font-size:clamp(26px,3.4vw,40px);letter-spacing:-.05em;line-height:1.14;margin:24px 0 14px;max-width:780px}
+  h2{letter-spacing:-.05em;margin:0 0 12px}
+  section{align-items:stretch;gap:20px;margin:24px auto}
+  fieldset{min-width:0;border:none;margin:0;padding:0}
+  article{flex:1 1 330px;border:1px solid #dfe3d6;border-radius:20px;background:white;padding:22px}
+  label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:12px;font-weight:550}
+  button,select,a,textarea{font:inherit;color:inherit;background:white;border:1px solid #cdd3c2;border-radius:10px;padding:9px;cursor:pointer}
+  select{max-width:58%}
+  a{display:inline-block;margin:0 6px 10px 0;text-decoration:none}
+  a:first-of-type,#lock{color:white;background:#104d42}
+  a:hover,button:hover{outline:2px solid #e89129}
+  textarea{width:100%;resize:vertical;margin-top:16px;cursor:text}
+  p,small{color:#496163}
+  #status{color:#75471b}
+  dialog{background:#102c30;color:white;width:min(95vw,980px);padding:10px;border:none;border-radius:16px}
+  dialog::backdrop{background:#000b}
+  dialog button{color:#102c30}
+  canvas{display:block;width:100%;height:min(65vh,570px);touch-action:none;cursor:pointer}
+  dialog[data-phone=true] canvas{width:auto;max-width:100%;margin:auto;aspect-ratio:320/692}
+  article img{width:100%;border-radius:12px}
+  article button{margin:4px 8px 12px 0}
+</style>
+<header><strong>Fern / Blind playtest</strong><select id="index" aria-label="Brief"></select><button id="export">Save ratings</button></header>
+<h1></h1>
+<p>Play both originals before rating them. Judge visual design and the urge to play again from 1 (poor) to 5 (excellent). The edit should only turn the craft orange and change the tempo to 108. Leave untested devices blank.</p>
+<section></section>
+<footer><button id="prev">← Back</button><button id="lock">Lock this pair & reveal</button><button id="next">Next →</button></footer>
+<p id="status" role="status"></p>
+<small>Answers stay in this browser. Save a copy before closing. Use “Challenge a friend” inside a game to check scores and replays on separate devices. A simulated touch run is recorded separately.</small>
+<dialog id="game"><header><strong id="points">Loading</strong><button id="size">Portrait</button><button id="restart">Restart</button><button id="close">Close</button></header>
+  <div id="screen"></div>Tap the scene or press Space.</dialog>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+const $=id=>document.getElementById(id);
+const {deck,key,game}=JSON.parse($("data").textContent);
+let i=0,reviews={},worker,gameCode,timer;
+const dialog=$("game");
+function end(){
+  worker?.terminate();clearTimeout(timer);$("screen").replaceChildren();
+}
+function start(code){
+  end();
+  gameCode=code;
+  if(!dialog.open)dialog.showModal();
+  const canvas=document.createElement("canvas");
+  const portrait=dialog.dataset.phone==="true";
+  $("screen").replaceChildren(canvas);
+  canvas.height=portrait?1038:600;
+  canvas.width=portrait?480:Math.round(600*canvas.clientWidth/canvas.clientHeight);
+  $("points").textContent="Loading";
+  const script=new Blob([game.three,"\n;(()=>{\n",code,"\n;(",game.player,")(THREE,make);})();"],{type:"application/javascript"});
+  const url=URL.createObjectURL(script);
+  worker=new Worker(url);
+  URL.revokeObjectURL(url);
+  const fail=()=>{end();$("points").textContent="Game stopped"};
+  const check=()=>{clearTimeout(timer);timer=setTimeout(fail,6000)};
+  check();
+  worker.onerror=fail;
+  worker.onmessage=({data})=>{
+    if(!Number.isInteger(data))return fail();
+    check();
+    $("points").textContent=data+" pts";
+  };
+  const draw=canvas.transferControlToOffscreen();
+  worker.postMessage(draw,[draw]);
+  canvas.onpointerdown=()=>worker.postMessage(1);
+}
+dialog.onclose=end;
+dialog.onkeydown=e=>{
+  if(e.code==="Space"){e.preventDefault();if(!e.repeat)worker?.postMessage(1)}
+};
+$("close").onclick=()=>dialog.close();
+$("restart").onclick=()=>start(gameCode);
+$("size").onclick=()=>{
+  const portrait=dialog.dataset.phone!=="true";
+  dialog.dataset.phone=portrait;
+  $("size").textContent=portrait?"Landscape":"Portrait";
+  start(gameCode);
+};
+if(game){
+  document.querySelector("body > p").textContent="Try both originals before rating them from 1 (poor) to 5 (excellent). The edit adds six gold sparks on each tap. Check whether the same game survives. Leave untested devices blank.";
+  document.querySelector("small").textContent="Offline playtest. Ratings stay here. Save a copy before closing. The two viewports simulate layout only. Each game runs in a disposable worker.";
+}
+try{reviews=JSON.parse(localStorage.getItem(key)||"{}")}catch{}
+const ratings={"Meets brief":["Yes","Partly","No"],"Edit works":["Yes","Partly","No"],Design:["1","2","3","4","5"],Enjoyment:["1","2","3","4","5"],"Real phone":["Pass","Fail"],"Two devices":["Pass","Fail"]};
+function save(){
+  try{localStorage.setItem(key,JSON.stringify(reviews))}catch{$("status").textContent="Storage unavailable. Save ratings before closing."}
+}
+function show(n){
+  i=n;
+  const {brief,pair}=deck[n];
+  const answers=reviews[n]??={votes:[{},{}]};
+  $("index").replaceChildren(...deck.map((_,k)=>new Option("Brief "+(k+1)+(reviews[k]?.locked?" ✓":""),k)));
+  $("index").value=n;
+  document.querySelector("h1").textContent=brief;
+  const section=document.querySelector("section");
+  section.replaceChildren();
+  $("prev").disabled=!n;$("next").disabled=n===deck.length-1;
+  $("lock").disabled=!!answers.locked;
+  $("status").textContent=Object.values(reviews).filter(a=>a.locked).length+" / "+deck.length+" reviewed";
+  pair.forEach((item,j)=>{
+    const card=document.createElement("article");
+    section.append(card);
+    const vote=answers.votes[j];
+    const title=document.createElement("h2");
+    title.textContent=(game?"Game ":"Course ")+(j?"B":"A")+(answers.locked?" · "+item.model:"");card.append(title);
+    if(item.cover){
+      const image=new Image();image.src="data:image/jpeg;base64,"+item.cover;image.alt="Four seconds into the original";card.append(image);
+    }
+    if(!item.original)card.append("Unplayable first response. ");
+    for(const [stage,label] of [["original","Play original ↗"],["changed","Play edit ↗"]]){
+      if(!item[stage])continue;
+      if(game){
+        const button=document.createElement("button");button.textContent=label.slice(0,-2);button.onclick=()=>start(item[stage]);card.append(button);continue;
+      }
+      const a=document.createElement("a");a.href=item[stage];a.target="_blank";a.rel="noreferrer";a.textContent=label;card.append(a);
+    }
+    const fields=document.createElement("fieldset");fields.disabled=!!answers.locked;card.append(fields);
+    if(item.original)for(const [name,choices] of Object.entries(ratings)){
+      if(game&&name==="Two devices")continue;
+      const label=document.createElement("label");label.textContent=name;
+      const select=document.createElement("select");
+      select.add(new Option("Untested",""));
+      for(const choice of choices)select.add(new Option(choice,choice));
+      select.value=vote[name]??"";
+      select.onchange=()=>{vote[name]=select.value;save()};
+      label.append(select);fields.append(label);
+    }
+    const why=document.createElement("textarea");
+    why.placeholder="What would make this better?";why.setAttribute("aria-label","Notes for "+title.textContent);why.value=vote.notes??"";
+    why.oninput=()=>{vote.notes=why.value;save()};fields.append(why);
+    if(answers.locked){
+      const p=document.createElement("p");
+      p.textContent=game?"Desktop · "+item.first+" / Portrait · "+item.firstPhone+" / Scored in both · "+(item.scored?"yes":"no")+" / Score sequence preserved in both · "+(item.preserved?"yes":"no"):"Brief · "+item.first+" / Exact edit · "+(item.preserved?"yes":"no")+" / Keyboard · "+item.keyboard+" / Touch emulation · "+item.touch+" / Replay · "+item.replay;card.append(p);
+    }
+  });
+}
+$("index").onchange=()=>show(+$("index").value);
+$("prev").onclick=()=>show(i-1);$("next").onclick=()=>show(i+1);
+$("lock").onclick=()=>{
+  const entry=reviews[i];
+  if(entry.votes.some((v,k)=>deck[i].pair[k].original&&(!v.Design||!v.Enjoyment))){
+    $("status").textContent="Rate design and enjoyment for each playable original first.";return;
+  }
+  entry.locked=true;save();show(i);
+};
+$("export").onclick=()=>{
+  const rows=deck.flatMap(({pair},n)=>reviews[n]?.locked?pair.map(({model},k)=>({n:n+1,model,...reviews[n].votes[k]})):[]);
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({key,rows},null,2)],{type:"application/json"}));
+  a.download="fern-"+key+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+};
+show(0);
+</script>
+</html>

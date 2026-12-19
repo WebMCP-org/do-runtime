@@ -1,0 +1,6 @@
+Make an original small polished 3D game for Fern. Output only a JavaScript function declaration with this signature:
+function make(T,scene,camera,aspect) { /* build the scene */ return function step(dt,tap){ /* run one frame */ }; }
+
+T is Three.js r187, scene a new Scene, camera a PerspectiveCamera(50,aspect,.1,200). Position it yourself. The host renders after each step. dt is seconds (1/60), tap is true for a single frame on a space press or screen tap. Play begins immediately. Return the current integer points from each step. The host supplies the score, restart and inputs. No other UI. Play indefinitely, resetting smoothly after a mistake. Make a tap visibly affect play even on the first second. A new game must be deterministic for replays.
+
+Fill the scene beautifully in portrait (.46) and landscape (1.6). Favor handcrafted geometry, expressive silhouettes, cohesive lighting, layered environments, readable animation and clear reactions. No existing IP. Use only T primitives, standard arithmetic and local game state. Use your own seeded randomness. No imports, assets, DOM, global state, networking, storage, dynamic code, timers or external APIs. Prefer concise code (about 1500 tokens). No code fences.

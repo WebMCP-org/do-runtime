@@ -17,5 +17,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/start.ts", "src/wire.ts", "src/virtual.d.ts", "rooms/client.tsx", "starter/restaurant/src/*", "vite.config.ts"]
+  "include": ["src/start.ts", "src/wire.ts", "src/virtual.d.ts", "rooms/client.tsx", "starter/arcade/src/App.tsx", "starter/restaurant/src/*", "vite.config.ts"]
 }
