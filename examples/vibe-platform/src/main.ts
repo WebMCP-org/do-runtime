@@ -11,6 +11,7 @@
  * sandboxed iframe and forward /api calls to the authored Agent.
  */
 
+import { dependencies } from "../package.json";
 import { chooseProject } from "./projects";
 import { reviewDeployment } from "./publish";
 import {
@@ -222,13 +223,12 @@ function resolveRelative(base: string, relative: string): string {
 declare const __PREVIEW_MODULES__: Record<string, string>;
 
 async function bundleWorkspace(entry: string, external: string[], iifeName?: string): Promise<string> {
-  // One listing per build, so `resolveId` is a set lookup rather than a round
-  // trip per candidate extension.
-  const paths = new Set(await listFiles());
-  const dependencies = new Map<string, string>();
+  // Resolve modules and Tailwind classes from the same snapshot.
+  const files = await readProject();
+  const modules = new Map<string, string>();
   if (entry === ENTRY) {
     for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
-      dependencies.set(`/deps/${name}.cjs`, text);
+      modules.set(`/deps/${name}.cjs`, text);
   }
 
   const bundle = await rolldown({
@@ -240,16 +240,16 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
         name: "durable-object-fs",
         resolveId(source: string, importer: string | undefined) {
           const dependency = `/deps/${source}.cjs`;
-          if (dependencies.has(dependency)) return dependency;
+          if (modules.has(dependency)) return dependency;
           const absolute = source.startsWith("/")
             ? source
             : resolveRelative(dirname(importer ?? "/"), source);
           for (const extension of RESOLVE_EXTENSIONS) {
-            if (paths.has(absolute + extension)) return absolute + extension;
+            if (Object.hasOwn(files, absolute + extension)) return absolute + extension;
           }
           throw new Error(`cannot resolve ${source} from ${importer ?? "the entry"}`);
         },
-        load: (id: string) => dependencies.get(id) ?? readFile(id),
+        load: (id: string) => modules.get(id) ?? files[id],
       },
     ],
   });
@@ -269,6 +269,12 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
     if (output.length !== 1) throw new Error("Use static imports. This workspace expects one output module.");
     const first = output[0];
     if (first === undefined) throw new Error("rolldown produced no output chunk");
+    if (entry === ENTRY && files["/src/style.css"]) {
+      const { stylesheet } = await import("./styles");
+      const css = await stylesheet(files["/src/style.css"], Object.entries(files)
+        .filter(([path]) => /\.[jt]sx?$/.test(path)).map(([, text]) => text));
+      return `document.head.appendChild(document.createElement("style")).textContent = ${JSON.stringify(css)};\n${first.code}`;
+    }
     return iifeName === undefined ? first.code : `${first.code}\nexport default ${iifeName};\n`;
   } finally {
     await bundle.close();
@@ -591,7 +597,7 @@ Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec
       private: true,
       type: "module",
       scripts: { deploy: "wrangler deploy", "deploy:dry": "wrangler deploy --dry-run" },
-      dependencies: { agents: "0.37.1" },
+      dependencies: { agents: dependencies.agents },
       devDependencies: { wrangler: "^4.114.0" },
     },
     null,

@@ -116,7 +116,9 @@ export async function testPublisher(page) {
   });
   try {
     const url = "https://fern.example.org";
-    assert.match(await (await worker.dispatchFetch(url + "/app.js")).text(), /A fern from WebMCP/);
+    const app = await (await worker.dispatchFetch(url + "/app.js")).text();
+    assert.match(app, /A fern from WebMCP/);
+    assert.match(app, /--color-orchid/);
     const api = url + "/api/visits";
     const response = await worker.dispatchFetch(api, { method: "POST", body: "{}" });
     assert.equal(response.status, 200);

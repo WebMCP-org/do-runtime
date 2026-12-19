@@ -22,6 +22,7 @@
     "codemirror": "6.0.2",
     "just-bash": "3.6.5",
     "lucide": "1.94.0",
+    "tailwindcss": "4.3.5",
     "unenv": "2.0.0-rc.24",
     "zod": "4.6.4"
   },
