@@ -1,8 +1,97 @@
 import assert from "node:assert/strict";
 import { config } from "../starter/bay/server/config.ts";
-import { lobby, move, destinations, pilot, readRules, tide, tally } from "../starter/bay/src/rules.ts";
+import {
+  lobby,
+  move,
+  destinations,
+  pilot,
+  readRules,
+  tide,
+  tally,
+  practice,
+  practiceSteps,
+  arrival,
+  price,
+  passages,
+  ferryPorts,
+} from "../starter/bay/src/rules.ts";
+
+function opening() {
+  const start = { ...practice(config), solo: false };
+  const harbor = move(start, 0, { action: "sail", island: 9 });
+  for (let i = 0; i < start.forecast.length; i += 3)
+    assert.deepEqual(start.forecast.slice(i, i + 3).sort(), [0, 1, 2]);
+  assert.deepEqual(ferryPorts(harbor), [1, 2, 3]);
+  const ferry = { action: "ferry", island: 1 };
+  assert.equal(move(start, 0, ferry), undefined);
+  assert.equal(move(harbor, 1, ferry), undefined);
+  assert.equal(move(harbor, 0, { ...ferry, island: 12 }), undefined);
+  const route = move(harbor, 0, ferry);
+  const guest = move(route, 1, { action: "sail", island: 9 });
+  assert.deepEqual(guest.players[0].goods, [2, 1, 1]); // No payouts in the opening round.
+  assert.equal(move(guest, 1, ferry), undefined);
+  const next = move(guest, 1, { action: "build" });
+  assert.equal(next.active, 0);
+  assert.equal(passages(next).get(0), 1);
+  assert.equal(passages(next).get(1), null);
+  assert.deepEqual(arrival(next, 1).at(-1), { seat: 0, kind: 0, count: 1 });
+  const bell = move(next, 0, { action: "sail", island: 1 });
+  assert.equal(bell.players[0].goods[0], 3);
+  assert.equal(move(bell, 0, { ...ferry, island: 9 }), undefined);
+  assert.deepEqual(price(bell, 1), [1, 2, 1]);
+  assert.deepEqual(price({ ...bell, active: 1 }, 1), [1, 3, 1]);
+  const old = { ...next, ferries: undefined, order: undefined, forecast: undefined, active: 1 };
+  assert.equal(passages({ ...old, active: 0 }).has(0), false);
+  assert.deepEqual(price(old, 1), [1, 2, 1]);
+  assert.deepEqual(ferryPorts({ ...old, landed: true }), []);
+
+  const deal = { action: "offer", give: 0, want: 1 };
+  const offered = move(harbor, 0, deal);
+  const response = { action: "counter", give: 1, want: 0, wantCount: 2 };
+  for (const n of [0, 3, -1, 0.5, "2", null]) {
+    assert.equal(move(harbor, 0, { ...deal, wantCount: n }), undefined);
+    assert.equal(move(offered, 1, { ...response, giveCount: n }), undefined);
+  }
+  assert.equal(move(offered, 1, { ...response, giveCount: 2 }), undefined);
+  assert.equal(move(offered, 1, { ...response, want: 2 }), undefined);
+  const countered = move(offered, 1, { ...response, seat: 0 });
+  const accept = { action: "take", partner: 1 };
+  assert.equal(move(countered, 1, accept), undefined);
+  assert.equal(move(countered, 0, { ...accept, partner: 0 }), undefined);
+  assert.equal(move(countered, 1, { action: "decline" }).offer, null);
+  const done = move(countered, 0, accept);
+  assert.deepEqual(
+    done.players.map((p) => p.goods),
+    [
+      [1, 2, 1],
+      [3, 0, 1],
+    ],
+  );
+  assert.equal(move(done, 0, accept), undefined);
+  assert.equal(move(done, 0, deal), undefined);
+  assert.deepEqual(move({ ...harbor, solo: true }, 0, deal).offer, countered.offer);
+  const humanBuilt = move({ ...harbor, solo: true }, 0, { action: "build" });
+  // Keep Pip behind the builder in round one so it sails twice in a row.
+  humanBuilt.players[1].goods = [0, 0, 0];
+  const steps = practiceSteps(humanBuilt);
+  assert.equal(steps.length, 5);
+  assert.equal(steps.at(-1).active, 0);
+
+  const barter = { ...practice(config), round: 2, order: [1, 0], active: 1 };
+  barter.players[0].goods = [0, 6, 6];
+  barter.players[1].goods = [2, 0, 0];
+  const pause = practiceSteps(barter).at(-1);
+  assert.equal(pause.offer.give, 0);
+  for (const action of ["accept", "decline", "counter"]) {
+    const reply = move(pause, 0, { action, give: pause.offer.want, want: 0, wantCount: 2 });
+    const resumed = practiceSteps(reply).at(-1);
+    assert.equal(resumed.active, 0);
+    assert.equal(resumed.offer, null);
+  }
+}
 
 export function checkTables() {
+  opening();
   assert.equal(readRules('{"target":3,"rounds":0,"title":"Oops"}'), undefined);
   assert.equal(readRules('{"target":3,"rounds":7,"title":"Bay","code":"ignored"}').code, undefined);
   for (const count of [2, 3, 4]) {
@@ -28,13 +117,13 @@ export function checkTables() {
       assert.deepEqual(s.players[0].goods, [1, 1, 1]);
 
       // Every seat must get a final turn even when the first player hits the target.
-      let turns = 0;
+      const turns = Array(count).fill(0);
       while (s.winner === null) {
+        assert.equal(++turns[s.active], s.round);
         s = pilot(s);
-        assert(++turns <= s.rules.rounds * count);
         assert(s.players.every((p) => p.goods.every((n) => Number.isInteger(n) && n >= 0)));
       }
-      assert.equal(turns, s.round * count);
+      assert.deepEqual(turns, Array(count).fill(s.round));
       assert(s.round === s.rules.rounds || s.players.some((_, i) => tally(s, i) >= target));
       const again = move(s, 0, { action: "again" });
       assert.deepEqual(again.rules, s.rules);

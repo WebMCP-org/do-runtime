@@ -1,6 +1,6 @@
 import { config } from "./config";
 import { Agent } from "agents";
-import { lobby, move, practice, pilot, type Game, type Move } from "../src/rules";
+import { lobby, move, practice, practiceSteps, type Game, type Move } from "../src/rules";
 
 type Feedback = { action: "pin" } | { action: "review" } | { action: "note"; message?: string };
 type Table = Game & { deadline: number };
@@ -91,7 +91,7 @@ export class Harbor extends Agent<Cloudflare.Env, Table> {
     if (data.action === "join") {
       this.sql`INSERT INTO captains (token,seat) VALUES (${token},${before.players.length})`;
     }
-    if (next.solo && next.active === 1 && next.winner === null) next = pilot(next);
+    if (next.solo) next = practiceSteps(next).at(-1)!;
     const reset = next.active !== before.active || next.round !== before.round || data.action === "again";
     this.setState({ ...next, deadline: reset ? Date.now() + 120000 : before.deadline });
     return reply();
