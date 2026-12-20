@@ -1,46 +1,38 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as T from "three";
-import { chart, lanes, cargo, colors, type Game } from "./rules";
+import { chart, cargo, colors, type Game } from "./rules";
+import { Cargo } from "./Turn";
 import { models } from "./models";
-import { landscape, quay, drawChart } from "./terrain";
+import { landscape, quay, drawChart, roads, headlands } from "./terrain";
 
-const width = 15.8,
-  height = 10.1;
-const elevation = 0.745;
+const width = 18.9,
+  height = 12.08;
+const elevation = 0.797;
 const pitch = Math.asin(elevation);
-const tint = ["#258051", "#cd7322", "#4588bc", "#193e51"];
+
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-const water = `
+const felt = `
 varying vec2 p;
-uniform float time;
+
 void main(){
-  float swell=sin(p.x*3.+p.y+time)+.6*sin(p.y*5.+time*.8)+.7*cos(p.x-p.y*4.-time*.35);
-  float t=length(p*vec2(.81,1.))-5.6-.26*(sin(p.x*2.+p.y)*cos(p.y*2.2)+.5*sin(4.*p.y-5.*p.x)+.26*cos(8.*p.x+7.*p.y))-.26*sin(.9*p.x-p.y)+.06*swell;
-  float caustic=sin(p.x*7.+p.y*14.+swell+time)+sin(p.y*24.+p.x*3.-time*.7)+sin(19.*p.y-1.6*p.x+swell);
-  vec3 sea=mix(vec3(.02,.54,.53),vec3(.004,.09,.17),smoothstep(-.1,2.3,t));
-  sea+=vec3(.4,.45,.34)*(1.-smoothstep(.0,.047,abs(t-.14-.055*sin(time*1.8+3.*swell))));
-  sea+=vec3(.19)*smoothstep(2.67,2.98,caustic);
-  sea+=.004*swell;
-  float haze=.5+.5*sin(p.y*1.45+sin(p.x*.88)+swell*.42+time*.21);
-  sea+=vec3(.0,.019,.020)*haze;
-  sea*=1.-.32*smoothstep(7.,16.,length(p));
-  gl_FragColor=vec4(sea,1.);
+  float grain=fract(52.982*fract(dot(floor(p*103.),vec2(.06711,.005837))));
+  vec3 felt=mix(vec3(.028,.120,.114),vec3(.006,.024,.047),smoothstep(4.,16.,length(p)));
+  vec2 q=abs(p-vec2(.13,.28));
+  float d=max(.866*q.x+.50*q.y-9.13, max(q.x-9.1,q.y-7.1));
+  felt*=.24+.76*smoothstep(-.25,.33,d);
+  felt+=.009*grain+.002*(sin(300.*p.x)+sin(300.*p.y));
+  gl_FragColor=vec4(felt,1.);
   #include <colorspace_fragment>
 }`;
 
-function Sea() {
-  const uniforms = useMemo(() => ({ time: { value: 0 } }), []);
-  useFrame(({ clock }) => {
-    uniforms.time.value = clock.elapsedTime;
-  });
+function Tablecloth() {
   return (
-    <mesh rotation-x={-Math.PI / 2} receiveShadow>
+    <mesh position-y={-0.47} rotation-x={-Math.PI / 2} receiveShadow>
       <planeGeometry args={[102, 102]} />
       <shaderMaterial
         vertexShader="varying vec2 p;void main(){p=vec2(position.x,-position.y);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}"
-        fragmentShader={water}
-        uniforms={uniforms}
+        fragmentShader={felt}
       />
     </mesh>
   );
@@ -78,7 +70,7 @@ function Model({ name, paint }: { name: keyof typeof models; paint?: string }) {
 function Boat({ id, at, offset }: { id: number; at: number; offset: number }) {
   const boat = useRef<T.Group>(null);
   const [, x, z] = chart[at]!;
-  const target = new T.Vector3(x + 0.51 + offset, quay + 0.12, z + 0.49);
+  const target = new T.Vector3(x + offset, quay + 0.24, z + 0.77);
   const start = useRef(target);
   const progress = useRef(1);
   const launch = useRef(start.current.clone());
@@ -93,12 +85,12 @@ function Boat({ id, at, offset }: { id: number; at: number; offset: number }) {
     node.position.lerpVectors(launch.current, target, t * t * (3 - 2 * t));
     node.position.y += Math.sin(t * Math.PI) * 1.25;
     node.rotation.z = 0.071 * Math.sin(clock.elapsedTime * 2.3 + id);
-    node.rotation.y = -1.05 + 0.15 * Math.sin(clock.elapsedTime * 0.91 + id);
+    node.rotation.y = 0.43 + 0.15 * Math.sin(clock.elapsedTime * 0.91 + id);
   });
   return (
-    <group ref={boat} position={start.current} scale={0.52}>
-      <Model name="cutter" paint={colors[id]} />
-      <mesh rotation-x={-Math.PI / 2} scale={[0.69, 0.82, 1]} position-y={-0.05}>
+    <group ref={boat} position={start.current} scale={0.98}>
+      <Model name="tug" paint={colors[id]} />
+      <mesh rotation-x={-Math.PI / 2} scale={[0.6, 0.435, 1]} position-y={-0.05}>
         <circleGeometry args={[1, 16]} />
         <meshBasicMaterial color={colors[id]} />
       </mesh>
@@ -110,6 +102,63 @@ function Boat({ id, at, offset }: { id: number; at: number; offset: number }) {
 function revealChart(this: T.Mesh, renderer: T.WebGLRenderer) {
   renderer.domElement.dataset.ready = "true";
   this.onAfterRender = T.Mesh.prototype.onAfterRender;
+}
+
+function Village({ index, owner }: { index: number; owner: number }) {
+  const kind = chart[index]![3];
+  if (owner >= 0)
+    return (
+      <group position-y={-0.46}>
+        <Model name="beacon" paint={colors[owner]} />
+      </group>
+    );
+  if (kind < 0)
+    return (
+      <group position-y={-0.46}>
+        <Model name="haven" />
+      </group>
+    );
+  return (
+    <>
+      {kind === 0 ? (
+        <>
+          <group position={[-0.28, 0, 0.13]} rotation-y={0.55} scale={1.05}>
+            <Model name="sawmill" />
+          </group>
+          <group position={[0.49, 0, -0.4]} scale={1.1}>
+            <Model name="grove" />
+          </group>
+          <group position={[-0.8, 0, -0.56]} scale={1.22}>
+            <Model name="pine" />
+          </group>
+        </>
+      ) : kind === 1 ? (
+        <>
+          <group position={[0.17, 0, -0.22]} scale={0.9}>
+            <Model name="peak" />
+          </group>
+          <group position={[-0.15, 0, 0.3]} scale={0.94} rotation-y={0.3}>
+            <Model name="mine" />
+          </group>
+          <group position={[0.97, 0, 0.09]} scale={0.62}>
+            <Model name="pine" />
+          </group>
+        </>
+      ) : (
+        <>
+          <group position={[0.11, 0, -0.35]} scale={1.21}>
+            <Model name="wheat" />
+          </group>
+          <group position={[-0.43, 0, 0]} scale={1.12} rotation-y={-0.28}>
+            <Model name="mill" />
+          </group>
+          <group position={[0.58, 0, 0.25]} rotation-y={-0.53} scale={1.02}>
+            <Model name="house" />
+          </group>
+        </>
+      )}
+    </>
+  );
 }
 
 function MapScene({
@@ -129,7 +178,7 @@ function MapScene({
   useFrame(({ clock }) => {
     marker.current!.rotation.y = clock.elapsedTime * 0.52;
   });
-  const { ground, paths } = useMemo(landscape, []);
+  const ground = useMemo(landscape, []);
   useLayoutEffect(() => {
     camera.zoom = zoom;
     camera.updateProjectionMatrix();
@@ -138,9 +187,9 @@ function MapScene({
   const at = game.players[game.active]?.at;
   return (
     <>
-      <hemisphereLight args={["#ffefd7", "#9dc8d7", 1.5]} />
+      <hemisphereLight args={["#fffbf2", "#bfbbda", 1.55]} />
       <directionalLight
-        position={[6, 9, 4]}
+        position={[-6, 11, 4]}
         color="#fff0ce"
         intensity={2.5}
         castShadow
@@ -149,59 +198,61 @@ function MapScene({
         shadow-camera-right={10}
         shadow-camera-top={9}
         shadow-camera-bottom={-9}
-        shadow-normalBias={0.018}
+        shadow-normalBias={0.009}
         shadow-bias={-0.0004}
         shadow-radius={3}
       />
       <group scale-z={stretch}>
-        <Sea />
+        <Tablecloth />
         <mesh geometry={ground} castShadow receiveShadow onAfterRender={revealChart}>
           <meshStandardMaterial vertexColors roughness={0.9} flatShading />
         </mesh>
-        {paths.map(({ road, marks }, i) => {
-          const [a, b] = lanes[i]!;
+        {headlands.map(([x, z], i) => (
+          <group position={[x, quay, z]} key={i} rotation-y={i * 1.8}>
+            <group scale={1.12}>
+              <Model name={i % 3 ? "grove" : "peak"} />
+            </group>
+            <group position={[-0.7, 0, 0.5]} scale={0.76}>
+              <Model name="pine" />
+            </group>
+            <group position={[0.88, 0, 0.3]} scale={0.68}>
+              <Model name="oak" />
+            </group>
+          </group>
+        ))}
+        {roads.map(({ a, b, x, z, rotation, length }, i) => {
           const bright = (at === a && choices.includes(b)) || (at === b && choices.includes(a));
           return (
-            <group key={i}>
-              <mesh geometry={road}>
-                <meshStandardMaterial color={bright ? "#ffc23b" : "#cf934d"} />
+            <group key={i} position={[x, quay + 0.064, z]} rotation-y={rotation}>
+              <mesh castShadow receiveShadow>
+                <boxGeometry args={[length, 0.155, 0.246]} />
+                <meshStandardMaterial color="#964b27" />
               </mesh>
-              <points position-y={0.062}>
-                <bufferGeometry>
-                  <bufferAttribute attach="attributes-position" args={[marks, 3]} />
-                </bufferGeometry>
-                <pointsMaterial
-                  color={bright ? "#fffde6" : "#ffe495"}
-                  size={bright ? 5 : 3}
-                  sizeAttenuation={false}
+              <mesh position-y={0.087}>
+                <boxGeometry args={[length - 0.046, 0.04, 0.185]} />
+                <meshStandardMaterial
+                  color={bright ? "#ffd219" : "#f8c781"}
+                  emissive={bright ? "#ff7d00" : "#341504"}
                 />
-              </points>
+              </mesh>
             </group>
           );
         })}
-        {chart.map(([, x, z, kind], i) => {
+        {chart.map(([, x, z], i) => {
           const owner = game.owners[i]!;
-          const scale = i === 12 ? 0.93 : owner >= 0 ? 0.76 : 0.86;
           return (
-            <group key={i} position={[x, 0, z]}>
-              <mesh rotation-x={-Math.PI / 2} position={[0, quay + 0.014, 0]} scale={[0.93, 0.81, 1]}>
-                <circleGeometry args={[1, 20]} />
-                <meshBasicMaterial transparent opacity={0.29} color="#66421d" />
+            <group key={i} position={[x, quay, z]}>
+              <mesh rotation-x={-Math.PI / 2} position-y={0.003}>
+                <circleGeometry args={[1.01, 18]} />
+                <meshBasicMaterial color="#3d220f" transparent opacity={0.16} />
               </mesh>
-
-              <group rotation-y={((i % 5) - 2) * 0.23} scale={scale} position-y={quay - 0.46 * scale}>
-                {owner >= 0 ? (
-                  <Model name="beacon" paint={colors[owner]} />
-                ) : (
-                  <Model
-                    name={kind === 0 ? "forest" : kind === 1 ? "quarry" : kind === 2 ? "cove" : "haven"}
-                  />
-                )}
+              <group rotation-y={((i % 5) - 2) * 0.23}>
+                <Village index={i} owner={owner} />
               </group>
               {(owner >= 0 || choices.includes(i)) && (
-                <mesh rotation-x={-Math.PI / 2} scale-y={0.91} position-y={quay + 0.089}>
-                  <ringGeometry args={[0.91, 0.967, 56]} />
-                  <meshBasicMaterial color={owner >= 0 ? colors[owner] : "#fff49c"} />
+                <mesh rotation-x={-Math.PI / 2} position-y={0.013}>
+                  <ringGeometry args={[1.44, 1.62, 6]} />
+                  <meshBasicMaterial color={owner >= 0 ? colors[owner] : "#fff797"} />
                 </mesh>
               )}
             </group>
@@ -220,7 +271,7 @@ function MapScene({
               key={id}
               id={id}
               at={p.at}
-              offset={(grouped.indexOf(p) - (grouped.length - 1) / 2) * 0.67}
+              offset={(grouped.indexOf(p) - (grouped.length - 1) / 2) * 0.92}
             />
           );
         })}
@@ -286,9 +337,10 @@ export function Board({
             key={i}
             style={{
               left: (0.5 + x / width) * 100 + "%",
-              top: (0.5 + (z * elevation - 0.17) / height) * 100 + "%",
+              top: (0.5 + (z * elevation - 0.24) / height) * 100 + "%",
             }}
             className="island"
+            data-owner={owner >= 0}
             data-choice={choices.includes(i)}
             aria-pressed={selected === i}
             onClick={() => select(i)}
@@ -300,8 +352,8 @@ export function Board({
             }
           >
             <span style={{ borderColor: owner >= 0 ? colors[owner] : undefined }}>
-              <i style={{ background: tint[k < 0 ? 3 : k] }} />
-              {name}
+              {k < 0 ? "⚓" : <Cargo kind={k} />}
+              <b>{name}</b>
             </span>
             {ships.length > 0 && (
               <small>
