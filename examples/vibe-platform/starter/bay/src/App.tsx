@@ -5,7 +5,7 @@ import { Board } from "./Board";
 import { Make, Menu, Portrait, Guide, Sail, type Options } from "./Header";
 import { Cargo, Turn } from "./Turn";
 import { useRoom, lastTable } from "./room";
-import { finalRound, readRules, cargo, colors, destinations, tally, tide } from "./rules";
+import { practice, finalRound, readRules, cargo, colors, destinations, tally, tide } from "./rules";
 
 function Invite() {
   const [label, setLabel] = useState("Copy invite link");
@@ -230,6 +230,7 @@ export function App({ home, remix }: Options = {}) {
       {endpoint === "home" ? (
         <>
           <section className="harbor title">
+            <Board game={practice(config)} choices={[]} select={() => {}} showcase />
             <Guide />
             <div className="sign">
               <h1 className={config.title === "Lantern Bay" ? "lettering" : ""}>{config.title}</h1>

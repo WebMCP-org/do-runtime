@@ -102,7 +102,7 @@ def beacon():
 
 # Source models, versions and CC0 notices are in README.md. Sample the common
 # atlas once per face to reuse the offline vertex-color loader in every export.
-def miniature(path):
+def miniature(path, rotor=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if path.suffix == ".stl":
         bpy.ops.wm.stl_import(filepath=str(path))
@@ -123,7 +123,7 @@ def miniature(path):
     bpy.context.view_layer.update()
     palette, points, faces = {}, {}, bytearray()
     for obj in bpy.context.scene.objects:
-        if obj.type != "MESH":
+        if obj.type != "MESH" or ("_fan_" in obj.name) != rotor:
             continue
         mesh = obj.data
         mesh.calc_loop_triangles()
@@ -166,6 +166,7 @@ models = {f.__name__: bake(f) for f in [haven, beacon]}
 models["tug"] = miniature(boat)
 for key, name in {
     "mill": "building_windmill_red",
+    "rotor": "building_windmill_red",
     "house": "building_home_A_blue",
     "mine": "building_mine_yellow",
     "sawmill": "building_lumbermill_red",
@@ -175,7 +176,7 @@ for key, name in {
     "wheat": "building_grain",
     "pine": "tree_single_A",
 }.items():
-    models[key] = miniature(next(kit.rglob(name + ".gltf")))
+    models[key] = miniature(next(kit.rglob(name + ".gltf")), rotor=key == "rotor")
 out = root / "starter/bay/src/models.ts"
 out.write_text(
     "// Built by bay/models.py with Blender. CC0 sources in bay/README.md.\n"

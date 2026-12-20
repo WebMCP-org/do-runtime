@@ -66,6 +66,20 @@ try {
       );
       assert.deepEqual(blocked, []);
     }
+    // Starting a drag on a dock must move its target without picking it.
+    await host.locator("canvas[data-ready]").waitFor();
+    const dock = button(host, /Juniper/);
+    const { x, y, width, height } = await dock.boundingBox();
+    await host.mouse.move(x + width / 2, y + height / 2);
+    await host.mouse.down();
+    await host.mouse.move(x + width / 2 + 220, y + height / 2 - 55, { steps: 4 });
+    await host.mouse.up();
+    await host.waitForFunction(
+      (x) => Math.abs(document.querySelector('[aria-label^="Juniper"]').getBoundingClientRect().x - x) > 20,
+      x,
+    );
+    assert.equal(await dock.getAttribute("aria-pressed"), "false");
+    await button(host, "Reset camera").click();
     const publicView = await read();
     assert.equal(publicView.seat, -1);
     assert.equal(publicView.game.revision, 4);

@@ -42,6 +42,10 @@ export function Guide({ rules = config }: { rules?: Settings }) {
           Light {rules.target} beacons. Everyone finishes that round, with a limit of {rules.rounds} rounds.
           Most beacons wins. Cargo breaks ties, then captains share the win.
         </p>
+        <p>
+          Drag the table to rotate and tilt. Scroll or pinch to zoom. Select a port and press + for a closer
+          look. The cube shows the whole board.
+        </p>
         <h3>1 &nbsp; Sail</h3>
         <p>
           Start at Freeport. Pick a glowing port and sail one route. Every third round, the spring tide lets

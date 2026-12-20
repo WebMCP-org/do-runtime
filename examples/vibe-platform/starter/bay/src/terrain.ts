@@ -25,9 +25,16 @@ for (let col = -3; col <= 3; col++) {
 export function landscape() {
   const points: number[] = [],
     colors: number[] = [];
-  function triangle(a: T.Vector3, b: T.Vector3, c: T.Vector3, paint: T.Color) {
+  function triangle(
+    a: T.Vector3,
+    b: T.Vector3,
+    c: T.Vector3,
+    paint: T.Color,
+    bColor = paint,
+    cColor = paint,
+  ) {
     points.push(...a.toArray(), ...b.toArray(), ...c.toArray());
-    for (let i = 0; i < 3; i++) colors.push(paint.r, paint.g, paint.b);
+    for (const color of [paint, bColor, cColor]) colors.push(color.r, color.g, color.b);
   }
   for (const { x, z, top, land } of tiles) {
     let prev: T.Vector3[] = [];
@@ -73,10 +80,11 @@ export function landscape() {
         }
       }
     }
+    // Shade the foot of each miniature without another pass over the frame.
     const center = new T.Vector3(x, h, z);
-    prev.forEach((v, i) =>
-      triangle(center, prev[(i + 1) % 6]!, v, new T.Color(top).multiplyScalar(1 + (i % 3) * 0.018)),
-    );
+    const base = new T.Color(top);
+    const shade = land ? base.clone().multiplyScalar(0.32) : base;
+    prev.forEach((v, i) => triangle(center, prev[(i + 1) % 6]!, v, shade, base, base));
   }
   const ground = new T.BufferGeometry();
   ground.setAttribute("position", new T.Float32BufferAttribute(points, 3));

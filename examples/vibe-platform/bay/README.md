@@ -2,6 +2,8 @@
 
 [Play with friends](https://do-runtime-tabletop.alexmnahas.workers.dev/). Take a seat, send the invite link to one to three other players, then start. Anyone with the link can claim an open seat before the game or watch afterward. Use nicknames. Keep your browser’s site data to return. There’s no account recovery. Any other captain can skip an idle turn after two minutes.
 
+Drag to orbit and tilt. Scroll or pinch to zoom, or select a port and press **+** to inspect it. The cube shows the whole table. Reset returns to the opening view.
+
 ## Playtest a rule
 
 In a live match, use the pencil to pin the current turn. Write a note while the game continues. The host can open **Review crew notes** and download the comments with their original board snapshots, including nicknames, offers and settings. Only the host can read the whole notebook. Each seat can save one note per move. The table keeps up to 100 notes, ordered by game revision, and one unfinished pin per player.
@@ -14,7 +16,7 @@ In a live match, use the pencil to pin the current turn. Write a note while the 
 
 - [rules.ts](../starter/bay/src/rules.ts) decides every move. Keep port IDs stable for saved games. Everyone finishes the decisive round. The opening has no resource bonus because the first captain otherwise gets first choice of the only bonus dock.
 - [Harbor](../starter/bay/server/agent.ts) runs one [Agent](https://developers.cloudflare.com/agents/) per table. Commands carry the last seen revision. The server looks up the seat in SQLite and commits at most one move at that revision. WebSocket clients receive public snapshots. A reconnect fetches the current state without repeating the last command.
-- [Board.tsx](../starter/bay/src/Board.tsx) displays the pieces in [React Three Fiber](https://r3f.docs.pmnd.rs/api/canvas). [terrain.ts](../starter/bay/src/terrain.ts) builds a tiled board and a flat chart for browsers without WebGL. They share the ports and sailing lanes in the referee.
+- [Board.tsx](../starter/bay/src/Board.tsx) displays the pieces in [React Three Fiber](https://r3f.docs.pmnd.rs/api/canvas). [Camera.tsx](../starter/bay/src/Camera.tsx) projects each port’s HTML button through the camera as it moves. [terrain.ts](../starter/bay/src/terrain.ts) builds a tiled board and a flat chart for browsers without WebGL. They share the ports and sailing lanes in the referee.
 - The harbor, logo, captain portraits, buttons and parchment in [art](art/) were created with OpenAI image generation. [art.css](art.css) embeds the WebP files so the game, preview and exported projects share the same artwork. Button text and controls remain accessible HTML.
 
 ## Rebuild the pieces

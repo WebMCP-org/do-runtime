@@ -316,3 +316,39 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
 .book article{margin:16px 0;border-top:1px solid #a7764f;padding-top:15px;overflow-wrap:anywhere}
 .book summary{margin-top:8px;font-weight:bold}
 .book article p{margin:5px 0 10px}
+
+/* Live tabletop and camera */
+.title{overflow:hidden}
+.title .map{pointer-events:none;position:absolute;left:69%;top:50%;width:100%;height:100%;transform:translate(-50%,-50%);opacity:0}
+.title .map:has(canvas[data-ready]){opacity:1}
+.title .seascape{width:140vw;height:100%}
+.title:has(canvas[data-ready])::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,#071728ed,transparent 69%);z-index:1}
+.title .sign{z-index:2;position:relative}
+.map:not(.paper),.map:not(.paper) .island{touch-action:none;user-select:none;-webkit-user-select:none}
+.map:not(.paper){cursor:grab}
+.map:not(.paper):active{cursor:grabbing}
+.map:not(.paper) .island{min-width:0;min-height:0;width:clamp(32px,9%,95px);height:clamp(30px,9%,72px)}
+.map:not(.paper) .island span{top:35%}
+.island:is(:hover,:focus-visible,[aria-pressed=true]){z-index:2000!important}
+.views{position:absolute;right:20px;bottom:18px;display:flex;gap:8px}
+.views .coin{width:39px;height:39px}
+@media(min-width:1080px) and (min-aspect-ratio:6/5){
+ .views::before{content:"Drag to rotate";position:absolute;bottom:50px;width:100%;text-align:center;font:700 15px var(--serif);text-shadow:0 1px 4px #1f0e08,0 0 8px #0b1523;pointer-events:none}
+}
+@media(prefers-reduced-motion:no-preference){.title .map{transition:opacity .45s}}
+@media(max-aspect-ratio:1/1){
+ .title .map{left:50%;top:49%}
+ .title .seascape{height:110%;width:100%}
+ .title:has(canvas[data-ready])::after{background:linear-gradient(#022235b0,transparent 40%,transparent 60%,#02172bea)}
+}
+@media(max-aspect-ratio:6/5){
+ .views{bottom:-43px;right:3%;gap:6px}
+ .views .coin{width:30px;height:30px;font-size:19px}
+ .journal{width:min(calc(94% - 146px),450px);margin-left:3%;min-height:32px}
+ .journal summary{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .journal details[open]{position:absolute;bottom:0;width:min(94vw,450px)}
+}
+@media(min-aspect-ratio:6/5) and (max-height:590px){
+ .views{right:12px;bottom:14px;display:grid;grid-template-columns:repeat(2,1fr)}
+ .views .coin{width:31px;height:31px;font-size:20px}
+}
