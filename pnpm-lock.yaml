@@ -173,6 +173,9 @@ importers:
       '@codemirror/view':
         specifier: 6.44.3
         version: 6.44.3
+      '@fontsource-variable/fredoka':
+        specifier: 5.2.8
+        version: 5.2.8
       '@mcp-b/do-runtime':
         specifier: workspace:*
         version: link:../..
@@ -206,6 +209,9 @@ importers:
       unenv:
         specifier: 2.0.0-rc.24
         version: 2.0.0-rc.24
+      uqr:
+        specifier: 0.1.2
+        version: 0.1.2
       zod:
         specifier: 4.6.4
         version: 4.6.4
@@ -1091,6 +1097,9 @@ packages:
 
   '@fontsource-variable/dm-sans@5.3.1':
     resolution: {integrity: sha512-0BcrkzE8zG/6tShi1iXIZ2HXRflTtgtKICxRGOOls/+oxrOhDRbDGdmHvRIe4DY6XcDVP6fukIQJGBSmNEygeg==}
+
+  '@fontsource-variable/fredoka@5.2.8':
+    resolution: {integrity: sha512-oIkGpZS+s0eZhoBzALKENP15KDu9031UNIAp2ZNkKzLDg2f6s7Q4lW4atPx9KxLloQCUZMNGkoitXXGyIhRa2Q==}
 
   '@hono/node-server@2.1.4':
     resolution: {integrity: sha512-2g1qeHl4BduwDn6L8nkAvDrPUWPMlkQ//a5NhP/zIyaXKMjZNRV+cG9Csu+BiJFf6+68pqzjf4Hi5sJGKHuS1g==}
@@ -3900,6 +3909,9 @@ packages:
     peerDependencies:
       browserslist: '>= 4.21.0'
 
+  uqr@0.1.2:
+    resolution: {integrity: sha512-MJu7ypHq6QasgF5YRTjqscSzQp/W11zoUk6kvmlH+fmWEs63Y0Eib13hYFwAzagRJcVY8WVnlV+eBDUGMJ5IbA==}
+
   url@0.11.4:
     resolution: {integrity: sha512-oCwdVC7mTuWiPyjLUz/COz5TLk6wgp0RCsN+wHZ2Ekneac9w8uuV0njcbbie2ME+Vs+d6duwmYuR3HgQXs1fOg==}
     engines: {node: '>= 0.4'}
@@ -4938,6 +4950,8 @@ snapshots:
     optional: true
 
   '@fontsource-variable/dm-sans@5.3.1': {}
+
+  '@fontsource-variable/fredoka@5.2.8': {}
 
   '@hono/node-server@2.1.4(hono@4.13.13)':
     dependencies:
@@ -7906,6 +7920,8 @@ snapshots:
       browserslist: 4.29.3
       escalade: 3.2.0
       picocolors: 1.1.1
+
+  uqr@0.1.2: {}
 
   url@0.11.4:
     dependencies:

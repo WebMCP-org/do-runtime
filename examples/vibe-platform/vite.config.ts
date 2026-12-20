@@ -48,6 +48,9 @@ const previewModules = {
   "react-dom": production("react-dom"),
   "react-dom/client": production("react-dom", "react-dom-client"),
   scheduler: production("scheduler"),
+  uqr: buildSync({
+    entryPoints: [resolve("uqr")], format: "cjs", bundle: true, minify: true, write: false,
+  }).outputFiles[0]!.text,
 };
 
 const relayAssets = ["embed.js", "widget.html"].map(

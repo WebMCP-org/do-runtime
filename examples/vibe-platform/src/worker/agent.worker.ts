@@ -18,6 +18,7 @@ import {
 import * as cloudflareWorkers from "cloudflare:workers";
 import { DurableObject, RpcTarget } from "cloudflare:workers";
 import * as agents from "agents";
+import { Flash } from "../../starter/flash/server/agent";
 import {
   AGENTS_GLOBAL,
   CLOUDFLARE_WORKERS_GLOBAL,
@@ -97,7 +98,7 @@ let live:
   | undefined;
 let scopeContainer: ActorContainer | undefined;
 let placing: Promise<NonNullable<typeof live>> | undefined;
-let authoredSource = "";
+let authoredSource: AgentBoot["source"] = "";
 let scopeInstalled = false;
 let shuttingDown = false;
 let pooled: Promise<ReleasableSqliteWasmHost> | undefined;
@@ -120,6 +121,9 @@ async function evaluateActor(): Promise<{
   className: string;
   exports: Record<string, unknown>;
 }> {
+  if (typeof authoredSource !== "string") {
+    return { ActorClass: Flash, className: "Flash", exports: { Flash } };
+  }
   const url = URL.createObjectURL(new Blob([authoredSource], { type: "text/javascript" }));
   let imported: unknown;
   try {
@@ -274,7 +278,7 @@ function isAgentBoot(value: unknown): value is AgentBoot {
     "port" in value &&
     value.port instanceof MessagePort &&
     "source" in value &&
-    typeof value.source === "string"
+    (typeof value.source === "string" || (isRecord(value.source) && value.source.starter === "flash"))
   );
 }
 

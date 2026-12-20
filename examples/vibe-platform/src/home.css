@@ -39,6 +39,8 @@ article { position: relative; min-width: 0; }
 .grid article > :first-child { display: block; width: 100%; }
 .cover { background: #efdfc6 url(/blueprints.webp) 0 0 / 202% 202%; }
 article .cover { border-radius: 13px; aspect-ratio: 1.5; margin-bottom: .75em; }
+[data-kind=flash] .cover { display:grid;place-items:center;background:radial-gradient(circle at 50% 46%,#ff574b 0 20%,#b12d3c 20.5% 24%,#1a283c 24.5% 26%,#fff5d8 26.5% 29%,#1a283c 30% 33%,transparent 34%),#ffcf58; }
+[data-kind=flash] .cover::after {content:"✦";font-size:3em;color:white;transform:translateY(-8%)}
 [data-kind=doubles] .cover { background-position: right top; }
 [data-kind=brief] .cover { background-position: left bottom; }
 [data-kind=game] .cover { background-position: right bottom; }

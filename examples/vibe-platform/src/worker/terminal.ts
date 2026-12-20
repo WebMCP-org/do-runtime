@@ -5,6 +5,8 @@ import agent from "../../guide/agent.md?raw";
 import ui from "../../guide/ui.md?raw";
 import cloud from "../../guide/cloud.md?raw";
 import restaurant from "../../starter/restaurant/guide.md?raw";
+import flash from "../../starter/flash/guide.md?raw";
+import multiplayer from "../../guide/multiplayer.md?raw";
 import bay from "../../starter/bay/guide.md?raw";
 import arcade from "../../starter/arcade/guide.md?raw";
 import game from "../../starter/game/guide.md?raw";
@@ -39,6 +41,11 @@ const output = (text: string) =>
 // Only successful text changes under /project can return to the workspace actor.
 export async function execute({ files, script, kind, cwd = ROOT }: Invocation): Promise<Result> {
   files = { ...files, ...guides };
+  if (kind === "flash" || kind === "bay" || kind === "game" || kind === "arcade") {
+    files["/guide/multiplayer.md"] = multiplayer;
+    files["/AGENTS.md"] += "\nFor shared games, read guide/multiplayer.md before changing the rules.\n";
+  }
+  if (kind === "flash") files["/guide/blueprint.md"] = flash;
   if (kind === "bay") files["/guide/blueprint.md"] = bay;
   if (kind === "arcade")
     files["/guide/blueprint.md"] =

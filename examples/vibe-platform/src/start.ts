@@ -3,7 +3,10 @@ async function start() {
   const project = new URL(location.href).searchParams.get("project");
   if (project === null) {
     const params = new URLSearchParams(location.search);
-    if (params.has("bay") || params.get("blueprint") === "bay" ||
+    if (params.has("flash") || params.get("blueprint") === "flash" ||
+      (import.meta.env.VITE_BLIP === "1" && !["apps", "blueprint", "bay", "arcade"].some((key) => params.has(key)))) {
+      await import("../flash/main");
+    } else if (params.has("bay") || params.get("blueprint") === "bay" ||
       (import.meta.env.VITE_BAY === "1" && !params.has("apps") && !params.has("blueprint") && !params.has("arcade"))) {
       await import("../bay/main");
     } else if (params.has("arcade") || params.get("blueprint") === "arcade" ||
