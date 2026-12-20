@@ -1,5 +1,11 @@
 # Fern and DO Studio
 
+[Share a Fern app](https://do-runtime-fern-share.alexmnahas.workers.dev/).
+Choose **Group signup**, **Team calendar** or **Event invitation**. Edit a private copy,
+review the guest view and approve it. Open the link on another device. Back in **My apps**,
+publish changes under the same link or use **Share** to reset or disable it.
+[How guest links work and how to run the tests](share/README.md).
+
 [Make a restaurant schedule](https://do-runtime-fern.alexmnahas.workers.dev/?blueprint=restaurant).
 Choose a week, service hours and staff. Try the sample names. Clear a shift to see the gap,
 refill it, then tick the two sign-offs to download the week. Sign-off is a manual checklist.
