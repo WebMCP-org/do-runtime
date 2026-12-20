@@ -1,4 +1,4 @@
-import { move, destinations, canBuild, chart } from "../starter/bay/src/rules.ts";
+import { move, pilot, canBuild, chart } from "../starter/bay/src/rules.ts";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 
@@ -195,14 +195,16 @@ try {
     await play({ action: "end" });
     // Play to the end, comparing each live response with the shared referee.
     while (snapshot.winner === null) {
-      const ports = destinations(snapshot);
-      const island =
-        ports.find((id) => canBuild(move(snapshot, snapshot.active, { action: "sail", island: id }))) ??
-        ports[0];
+      const island = pilot(snapshot, () => 0).players[snapshot.active].at;
       await play({ action: "sail", island });
       await play({ action: canBuild(snapshot) ? "build" : "end" });
     }
     await guest.getByText("Voyage complete").waitFor();
+    assert(
+      await guest.locator(".commands").evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight),
+    );
+    await button(guest, "View final board").tap();
+    await button(guest, "Show results").tap();
     await button(host, "Play again").click();
     await guest.getByText("Ada’s turn").waitFor();
     const reset = (await read()).game;
@@ -210,6 +212,48 @@ try {
     assert(reset.owners.every((id) => id === -1));
     assert.equal(reset.players.length, 3);
     console.log("Both browsers saw the result and reset for a rematch");
+    await button(host, /Juniper/).click();
+    await button(host, "Sail to Juniper").click();
+    await button(host, "Trade").click();
+    await button(host, "Offer players").click();
+    await button(guest, /^Counteroffer$/).tap();
+    await button(guest, "Send counteroffer").tap();
+    await button(host, "Accept Bo’s counteroffer").waitFor();
+    const bargaining = (await read()).game;
+    await button(host, "Accept Bo’s counteroffer").click();
+    await button(host, "Ferry").click();
+    assert.equal(await post(c, bargaining.revision, "accept"), 409);
+    assert.deepEqual((await read()).game.players[0].goods, [1, 2, 1]);
+    await button(host, /Bell Rock/).click();
+    await button(host, "Open route").click();
+    await guest.getByText("Set sail").waitFor();
+    await button(guest, /Kettle/).tap();
+    await button(guest, "Sail to Kettle").tap();
+    await button(guest, "Light beacon").tap();
+    await host.getByText("Cy’s turn").waitFor();
+    snapshot = (await read()).game;
+    await play({ action: "sail", island: 8 });
+    await play({ action: "build" });
+    assert.deepEqual(snapshot.order, [0, 2, 1]);
+    await host.reload();
+    await button(host, /Pinewatch/).click();
+    await host.getByText("Pinewatch via Bell Rock").waitFor();
+    await button(host, /^Bell Rock/).click();
+    await host
+      .locator(".gains")
+      .getByText(/You \+1 Timber/)
+      .waitFor();
+    await button(host, "Sail to Bell Rock").click();
+    await button(host, "Light beacon").waitFor();
+    const stock = (await read()).game.players[0].goods;
+    assert.equal(stock[0], 1);
+    await button(host, "Trade").click();
+    await button(host, /Market · 3 for 1/).click();
+    await host.getByRole("combobox", { name: "You receive" }).selectOption("0");
+    await button(host, "Swap now").click();
+    await button(host, "Trade").waitFor({ state: "hidden" });
+    assert.deepEqual((await read()).game.players[0].goods, [2, stock[1] - 3, 1]);
+    console.log("A touch counteroffer funded a ferry, with its shortcut and payout intact after reload");
     await guest.close();
   }
   if (!process.env.TABLE_ONLY) {

@@ -4,6 +4,14 @@
 
 Drag to orbit and tilt. Scroll or pinch to zoom, or select a port and press **+** to inspect it. The cube shows the whole table. Reset returns to the opening view.
 
+## Try two openings
+
+Start at Juniper for two timber. Light a beacon now to score, or spend one timber on a ferry to Bell Rock. With the ferry you can reach Pinewatch next turn. From round two, anyone docking at Juniper gives you a brass from Bell Rock. A visit to Bell Rock gives you a timber. Only the final stop pays out.
+
+Watch the next bonus and the other ships. Your second and third beacons cost more local cargo. Offer a swap before building, counter an offer, or use the market at its posted rate. Next round the fewest beacons go first, then the least cargo. Tied captains reverse their order. Everyone finishes the decisive round. Most beacons wins, then most cargo.
+
+[Practice with Pip](https://do-runtime-tabletop.alexmnahas.workers.dev/?bay&practice) to try both sides of a negotiation. Saved tables that predate ferries keep their old prices, routes and turn order until a rematch.
+
 ## Playtest a rule
 
 In a live match, use the pencil to pin the current turn. Write a note while the game continues. The host can open **Review crew notes** and download the comments with their original board snapshots, including nicknames, offers and settings. Only the host can read the whole notebook. Each seat can save one note per move. The table keeps up to 100 notes, ordered by game revision, and one unfinished pin per player.
@@ -39,4 +47,4 @@ pnpm exec wrangler dev -c bay/wrangler.jsonc --local --port 8796
 node bay/e2e.mjs
 ```
 
-The browser test creates two unlisted tables on the selected host. It disconnects a touch client, races two accepts while a player takes a note, verifies the host receives the earlier position, compares the finished match to the referee, opens a rematch, edits via WebMCP and downloads the result. To check a self-hosted ZIP, save it with `BAY_ZIP=/tmp/bay.zip node bay/e2e.mjs`. Unzip, install dependencies, run Wrangler on port 8797 and use `TABLE_ONLY=1 node bay/e2e.mjs http://127.0.0.1:8797`. The ordinary `pnpm e2e` suite covers practice and two to four seats without a deployment.
+The browser test negotiates a ferry in a rematch and checks its shortcut and payout after reload. It creates two unlisted tables on the selected host. It disconnects a touch client, races two accepts while a player takes a note, verifies the host receives the earlier position, compares the finished match to the referee, opens a rematch, edits via WebMCP and downloads the result. To check a self-hosted ZIP, save it with `BAY_ZIP=/tmp/bay.zip node bay/e2e.mjs`. Unzip, install dependencies, run Wrangler on port 8797 and use `TABLE_ONLY=1 node bay/e2e.mjs http://127.0.0.1:8797`. The ordinary `pnpm e2e` suite covers practice and two to four seats without a deployment.
