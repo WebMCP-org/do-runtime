@@ -1,0 +1,428 @@
+import { useCallback, useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { AppView, blueprints, descriptions, offset } from "./AppView";
+import { Details, Dialog, Field, field, Share, ShiftForm, type Appointment } from "./Dialogs";
+import { Brand, Icon } from "./icons";
+import { drafts, load, prefix, save, useLive, type Draft } from "./live";
+import { randomKey, type App, type Reply } from "./model";
+import { DraftTools } from "./WebMCP/DraftTools";
+
+const storageError = "Fern couldn’t save this draft. Check that site storage is enabled and has space.";
+function Home() {
+  const [error, setError] = useState("");
+  const [saved] = useState(() => {
+    try {
+      return drafts().flatMap((id) => {
+        const d = load(id);
+        return d ? [{ id, title: d.app.title }] : [];
+      });
+    } catch {
+      return [];
+    }
+  });
+  function create(app: App) {
+    const id = randomKey();
+    try {
+      save(id, { owner: randomKey(), app });
+      location.hash = "draft/" + id;
+    } catch {
+      setError(storageError);
+    }
+  }
+  return (
+    <div className="landing">
+      <header>
+        <Brand />
+        {!!saved.length && (
+          <a className="btn light" href="#apps">
+            My apps · {saved.length}
+          </a>
+        )}
+      </header>
+      <div className="intro">
+        <h1>Make a live app for your group.</h1>
+        <p>Choose a blueprint. Edit your private copy, then share one link.</p>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      <div className="picks">
+        {blueprints.map(({ app, name, features }) => (
+          <article key={name} className={"pick " + app.kind + "Card"}>
+            <div className="stage" aria-hidden="true" inert>
+              <div className="mini">
+                <AppView app={app} samples />
+              </div>
+            </div>
+            <div className="features">
+              <h2>{name}</h2>
+              <ul>
+                {features.map((t) => (
+                  <li key={t}>
+                    <Icon name="check" />
+                    {t}
+                  </li>
+                ))}
+              </ul>
+              <button className="btn start" aria-label={"Use blueprint · " + name} onClick={() => create(app)}>
+                Use blueprint <Icon name="right" />
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+      <p className="helper">
+        <Icon name="lock" />
+        Your draft stays in this browser until you approve it.
+      </p>
+      {!!saved.length && (
+        <section id="apps">
+          <h2>My apps</h2>
+          <div className="flex wrap">
+            {saved.map(({ id, title }) => (
+              <a key={id} className="btn light" href={"#draft/" + id}>
+                {title}
+                <Icon name="right" />
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Message({ title, note }: { title: string; note: string }) {
+  return (
+    <div className="manage message">
+      <Brand />
+      <h1>{title}</h1>
+      <p>{note}</p>
+    </div>
+  );
+}
+
+function Guest({ id, access }: { id: string; access: string }) {
+  const live = useLive(id, access, true, true);
+  const { view, busy } = live;
+  const [choice, setChoice] = useState<Reply["answer"] | "join">();
+  const [week, setWeek] = useState<number>();
+  useEffect(() => {
+    document.title = !live.closed && view ? view.app.title + " · Fern" : "Fern";
+  }, [view, live.closed]);
+  if (live.closed)
+    return (
+      <Message title="This link is no longer available" note="Ask the person who shared it for a new link." />
+    );
+  if (!view) return <Message title="Opening app…" note="Check your connection if this takes a while." />;
+  const { app, replies, edition } = view;
+  const close = () => {
+    setChoice(undefined);
+    live.clear();
+  };
+  const mine = view.mine ?? -1;
+  function respond(answer?: Reply["answer"]) {
+    if (mine >= 0) void live.change({ action: "leave", edition });
+    else if (answer && replies[0]) void live.change({ action: "rsvp", name: replies[0].name, answer, edition });
+    else setChoice(answer ?? "join");
+  }
+  const first = app.kind === "week" && app.shifts[0];
+  return (
+    <>
+      <header className="top row">
+        <Brand />
+        <span className="badge">
+          <Icon name="live" />
+          {live.online ? "Live" : "Reconnecting…"}
+        </span>
+      </header>
+      <div className="manage">
+        <AppView
+          app={app}
+          replies={replies}
+          mine={mine}
+          week={week ?? (first ? offset(first.date) : 0)}
+          move={setWeek}
+          respond={respond}
+          busy={busy}
+        />
+        {!choice && live.error && <p role="alert">{live.error}</p>}
+      </div>
+      {choice && (
+        <Dialog title={choice === "join" ? "Join the roster" : "Your RSVP · " + choice} close={close}>
+          <p>
+            {choice === "join"
+              ? "Everyone with the link can see your name."
+              : "Only the host will see your reply."}{" "}
+            Use this browser to change it later.
+          </p>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const name = field(new FormData(e.currentTarget), "name");
+              const result = await live.change(
+                choice === "join"
+                  ? { action: "join", name, edition }
+                  : { action: "rsvp", name, answer: choice, edition },
+              );
+              if (result) close();
+            }}
+          >
+            <Field name="name" label="Your name" max={32} />
+            <button className="btn green" disabled={busy}>
+              {choice === "join" ? "Join" : "Send RSVP"}
+            </button>
+          </form>
+          {live.error && <p role="alert">{live.error}</p>}
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+function Editor({ id, initial }: { id: string; initial: Draft }) {
+  const [draft, setDraft] = useState(initial);
+  const [week, move] = useState(0);
+  const [review, setReview] = useState<number>();
+  const [panel, setPanel] = useState<"share" | "assistant" | "edit" | Appointment>();
+  const [error, setError] = useState("");
+  const live = useLive(id, draft.owner, false, !!draft.started);
+  const { view, busy } = live;
+  // A second creator tab must not overwrite a newer draft or forget that it went live.
+  useEffect(() => {
+    function sync(event: StorageEvent) {
+      if (event.key !== prefix + id || !event.newValue) return;
+      const latest = load(id);
+      if (latest) {
+        setDraft(latest);
+        setPanel(undefined);
+        setReview(undefined);
+      }
+    }
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [id]);
+  const { app } = draft;
+  const editing = review === undefined;
+  const close = () => {
+    setPanel(undefined);
+    setError("");
+    live.clear();
+  };
+  const update = useCallback(
+    (value: App) => {
+      const next = { ...draft, app: value };
+      if (value.kind === "week" && panel === "assistant" && value.shifts[0]) move(offset(value.shifts[0].date));
+      try {
+        save(id, next);
+        setDraft(next);
+        setError("");
+        if (panel !== "assistant") setPanel(undefined);
+      } catch {
+        setError(storageError);
+        if (panel === "assistant") throw new Error(storageError);
+      }
+    },
+    [draft, id, panel],
+  );
+  useEffect(() => {
+    document.title = app.title + " · Fern";
+  }, [app.title]);
+
+  async function approve() {
+    if (review === undefined) return;
+    // Keep the key recoverable across reloads even if the response is lost.
+    const next = { ...draft, started: true };
+    try {
+      save(id, next);
+    } catch {
+      return setError(storageError);
+    }
+    const result = await live.change({ action: "publish", app, edition: review });
+    if (result) {
+      setDraft((current) => ({ ...current, started: true }));
+      setReview(undefined);
+      setPanel("share");
+    }
+  }
+  const empty = app.kind === "week" && !app.shifts.length;
+  const warning = error || live.error;
+  const reviewLabel = view?.link ? "Review changes" : "Review & publish";
+  function guidance() {
+    if (!editing)
+      return (
+        <>
+          <b>What guests will see</b> · {descriptions[app.kind]}
+        </>
+      );
+    if (draft.started && !live.online && !live.closed) return "Connecting to the published app…";
+    if (view?.link) return "Your changes stay private until you approve an update.";
+    if (empty) return "Add your first shift, then review the schedule.";
+    return "Make this yours. Edit the details here or use your own assistant.";
+  }
+  return (
+    <>
+      <header className="top row">
+        <div className="flex">
+          <Brand />
+          <span className="sep" />
+          <span className="badge">
+            <Icon name={editing ? "lock" : "people"} />
+            {editing ? "Private draft" : "Guest preview"}
+          </span>
+        </div>
+        <div className="flex">
+          {editing ? (
+            <>
+              {view && (
+                <button className="btn light" onClick={() => setPanel("share")}>
+                  <Icon name="link" />
+                  {view.link ? "Share" : "Sharing off"}
+                </button>
+              )}
+              <button className="btn light" onClick={() => setPanel("assistant")}>
+                Use my assistant
+              </button>
+              <button
+                className="btn green"
+                disabled={empty || (draft.started && !view && !live.closed)}
+                onClick={() => {
+                  if (app.kind === "week") move(offset(app.shifts[0]!.date));
+                  setReview(view?.edition ?? 0);
+                  live.clear();
+                }}
+              >
+                {reviewLabel} <Icon name="right" />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                className="btn light"
+                disabled={busy}
+                onClick={() => {
+                  setReview(undefined);
+                  live.clear();
+                }}
+              >
+                <Icon name="left" />
+                Edit draft
+              </button>
+              <button className="btn green" disabled={busy} onClick={approve}>
+                <Icon name="check" />
+                {busy ? "Publishing…" : view?.link ? "Approve update" : "Approve & publish"}
+              </button>
+            </>
+          )}
+        </div>
+      </header>
+      <div className="manage">
+        <p className="welcome flex">
+          <Icon name={editing ? "check" : "info"} />
+          <span>{guidance()}</span>
+        </p>
+        {!panel && warning && <p role="alert">{warning}</p>}
+        <AppView
+          app={app}
+          week={week}
+          move={move}
+          replies={app.kind === "signup" ? (view?.replies ?? []) : []}
+          {...(editing && {
+            edit: () => setPanel("edit"),
+            shift: (date: string, old?: Appointment["old"]) => setPanel({ date, old }),
+          })}
+        />
+        {editing && view && app.kind === "invite" && (
+          <section className="responses">
+            <div className="row">
+              <h2>Replies · {view.replies.length}</h2>
+              <span className="badge">
+                <Icon name="lock" />
+                Only you
+              </span>
+            </div>
+            {view.replies.map(({ name, answer }, i) => (
+              <div className="person flex" key={i}>
+                {name}
+                <span>{answer}</span>
+              </div>
+            ))}
+          </section>
+        )}
+        <p className="helper">
+          <Icon name={editing ? "lock" : "info"} />
+          {editing
+            ? "Draft saved in this browser"
+            : "Anyone can forward the link. Leave out sensitive details."}
+        </p>
+      </div>
+      {panel && (
+        <Dialog
+          title={
+            panel === "share"
+              ? "Share your app"
+              : panel === "assistant"
+                ? "Use your own assistant"
+                : panel === "edit"
+                  ? "Edit details"
+                  : panel.old
+                    ? "Edit shift"
+                    : "Add a shift"
+          }
+          close={close}
+        >
+          {panel === "share" && view && (
+            <Share
+              key={view.edition}
+              view={view}
+              id={id}
+              busy={busy}
+              change={async (action) => !!(await live.change({ action, edition: view.edition }))}
+            />
+          )}
+          {panel === "assistant" && <DraftTools app={app} save={update} />}
+          {panel === "edit" && <Details app={app} update={update} />}
+          {typeof panel === "object" && app.kind === "week" && (
+            <ShiftForm
+              slot={panel}
+              update={(value) => {
+                const shifts = app.shifts.filter((s) => s !== panel.old);
+                if (value) {
+                  if (shifts.length >= 150) return setError("A calendar holds up to 150 shifts.");
+                  shifts.push(value);
+                  move(offset(value.date));
+                }
+                update({ ...app, shifts: shifts.sort((a, b) => a.date.localeCompare(b.date)) });
+              }}
+            />
+          )}
+          {warning && <p role="alert">{warning}</p>}
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+const root = createRoot(document.getElementById("root")!);
+function route() {
+  document.title = "Fern · Make a live app for your group";
+  const guest = /^#s\/([a-f0-9]{32})\/([a-f0-9]{32})$/.exec(location.hash);
+  const id = /^#draft\/([a-f0-9]{32})$/.exec(location.hash)?.[1];
+  if (guest) root.render(<Guest key={location.hash} id={guest[1]!} access={guest[2]!} />);
+  else if (id) {
+    let draft;
+    try {
+      draft = load(id);
+    } catch {
+      /* Storage may be unavailable. */
+    }
+    root.render(
+      draft ? (
+        <Editor key={id} initial={draft} id={id} />
+      ) : (
+        <Message title="Draft unavailable" note="Open this draft in the browser where you created it." />
+      ),
+    );
+  } else root.render(<Home />);
+  if (location.hash !== "#apps") window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", route);
+route();
