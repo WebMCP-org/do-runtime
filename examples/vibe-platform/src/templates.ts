@@ -1,5 +1,6 @@
 // Metadata only. Opening the gallery never imports or runs an app.
 export const templates = {
+  flash: { title: "Blip!", description: "Tap on green. Beat the buzzer." },
   restaurant: {
     title: "Restaurant schedule",
     description: "Plan shifts and collect sign-off.",

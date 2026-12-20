@@ -122,6 +122,7 @@ if (requestedProject === null) {
 const project = requestedProject;
 const kind = templateFor(project);
 const has3D = kind === "game" || kind === "arcade" || kind === "bay";
+if (kind === "flash") $<HTMLAnchorElement>(".home-link").href = "/?flash";
 if (kind === "bay") $<HTMLAnchorElement>(".home-link").href = "/?bay";
 if (kind === "arcade") $<HTMLAnchorElement>(".home-link").href = "/?arcade";
 const setupKey = "fern:setup:" + project;
@@ -291,7 +292,9 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
     if (first === undefined) throw new Error("rolldown produced no output chunk");
     if (entry === ENTRY && files["/src/style.css"]) {
       const { stylesheet } = await import("./styles");
-      const art = kind === "bay" ? (await import("../bay/art.css?inline")).default : "";
+      let art = "";
+      if (kind === "bay") art = (await import("../bay/art.css?inline")).default;
+      if (kind === "flash") art = (await import("../flash/font.css?inline")).default;
       const css = await stylesheet(files["/src/style.css"], Object.entries(files)
         .filter(([path]) => /\.[jt]sx?$/.test(path)).map(([, text]) => text));
       return `document.head.appendChild(document.createElement("style")).textContent = ${JSON.stringify(art + css)};\n${first.code}`;
@@ -604,17 +607,22 @@ async function exportProject(): Promise<void> {
   const sources = Object.entries(await readProject()).map(([path, text]): ZipEntry => [path.slice(1), text]);
   const app = await build();
   const bay = kind === "bay";
-  const worker = bay
-    ? `export { ${agentClassName} } from "./server/agent";\n${(await import("../bay/router.ts?raw")).default}`
+  const flash = kind === "flash";
+  const router = flash ? (await import("../flash/router.ts?raw")).default
+    : bay ? (await import("../bay/router.ts?raw")).default : undefined;
+  const worker = router
+    ? `export { ${agentClassName} } from "./server/agent";\n${router}`
     : exportedWorker(agentClassName);
   const wrangler = `${JSON.stringify(
     {
       $schema: "node_modules/wrangler/config-schema.json",
       name: `studio-${crypto.randomUUID()}`,
       main: "worker.ts",
-      ratelimits: bay
-        ? [{ name: "LIMIT", namespace_id: "724021", simple: { limit: 120, period: 60 } }]
-        : undefined,
+      ratelimits: flash
+        ? [{ name: "LIMIT", namespace_id: "724025", simple: { limit: 240, period: 60 } }]
+        : bay
+          ? [{ name: "LIMIT", namespace_id: "724021", simple: { limit: 120, period: 60 } }]
+          : undefined,
       compatibility_date: "2026-08-20",
       compatibility_flags: ["nodejs_compat"],
       durable_objects: {
@@ -653,7 +661,7 @@ Use sample data until you have added access controls. Local database rows are no
   const bytes = storeZip([
     ...sources,
     ["worker.ts", worker],
-    ["public/index.html", bay ? publicHtml.replace("<body>", "<body data-bay>") : publicHtml],
+    ["public/index.html", router ? publicHtml.replace("<body>", `<body data-${kind}>`) : publicHtml],
     ["public/app.js", app],
     ["wrangler.jsonc", wrangler],
     ["package.json", packageJson],
@@ -675,6 +683,8 @@ const output = $<HTMLElement>("#output");
 const logsTab = $<HTMLButtonElement>("#logsTab");
 const terminalTab = $<HTMLButtonElement>("#terminalTab");
 const publish = $<HTMLButtonElement>("#publish");
+// The generic publisher has one actor. Blip needs the per-room router in the project ZIP.
+if (kind === "flash") publish.hidden = true;
 const share = $<HTMLButtonElement>("#share");
 const sharing = $<HTMLDialogElement>("#sharing");
 if (kind === "game" && import.meta.env.VITE_GAME_HOST) {
@@ -697,6 +707,19 @@ share.onclick = async () => {
       : "Custom code requires a project download. This link opens the original arcade.";
     link.value = course ? linkFor(course, shared) : location.origin + "/?arcade";
     copyLink.textContent = shared && course ? "Copy challenge link" : "Copy link";
+  }
+  if (kind === "flash") {
+    const { roomLink } = await import("../flash/links");
+    const shared = import.meta.env.VITE_BLIP === "1" && roomLink((await readProject())["/server/config.ts"]);
+    $("#fresh h3").textContent = shared ? "Play a friend" : "Send a blueprint";
+    $("#fresh p").textContent = shared
+      ? "Open the link first to take a seat. The title, score goal and purple rule travel with it. Download the project to host other code changes."
+      : "This opens the original game. Download the project to host your changes.";
+    link.value = shared || location.origin + "/?flash";
+    const play = $<HTMLAnchorElement>("#openGame");
+    play.hidden = !shared;
+    play.href = link.value;
+    copyLink.textContent = shared ? "Copy game link" : "Copy link";
   }
   if (kind === "bay") {
     const { tableLink } = await import("../bay/links");
@@ -823,7 +846,7 @@ async function save(changes: Record<string, string | null>, report?: Report) {
   }
   document.body.classList.remove("ready");
   const affectsAgent = (path: string) =>
-    path.startsWith("/server/") || (kind === "bay" && path === "/src/rules.ts");
+    path.startsWith("/server/") || ((kind === "bay" || kind === "flash") && path === "/src/rules.ts");
   if (!agent || Object.keys(changes).some(affectsAgent)) await restartAgent();
   await rebuild();
 }

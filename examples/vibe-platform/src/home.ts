@@ -55,6 +55,7 @@ function card(kind: string, label: string, description: string, id?: string) {
   open.append(cover, title, detail);
   tile.append(open);
   if (open instanceof HTMLAnchorElement) open.href = "/?project=" + id;
+  else if (kind === "flash") open.onclick = () => location.assign("/?flash");
   else if (isTemplate(kind)) open.onclick = () => setup(kind);
   return tile;
 }

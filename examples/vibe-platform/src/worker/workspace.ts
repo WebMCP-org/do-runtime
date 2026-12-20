@@ -62,9 +62,10 @@ function starter({ project, setup }: WorkspaceEnv): Record<string, string> {
   const common = { "/src/main.tsx": entry, "/src/style.css": style };
   if (kind === "idea") return { ...common, "/src/App.tsx": idea, "/server/agent.ts": ideaAgent };
   // Never splice form input directly into executable source.
-  const config = { ...(kind === "arcade" || kind === "bay" ? {} : templates[kind]), ...(setup ? JSON.parse(setup) : {}) };
+  const custom = kind === "arcade" || kind === "bay" || kind === "flash";
+  const config = { ...(custom ? {} : templates[kind]), ...(setup ? JSON.parse(setup) : {}) };
   const settings = JSON.stringify(config, null, 2);
-  if (kind === "restaurant" || kind === "game" || kind === "arcade" || kind === "bay") {
+  if (custom || kind === "restaurant" || kind === "game") {
     if (!setup)
       throw new Error("This app lives in a different browser. Start a fresh copy from Blueprints.");
     const prefix = `../../starter/${kind}`;

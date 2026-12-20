@@ -85,7 +85,7 @@ export type WorkspaceBoot = {
 /** The evaluated source is a Rolldown IIFE exporting its module record as default. */
 export type AgentBoot = {
   port: MessagePort;
-  source: string;
+  source: string | { starter: "flash" };
 };
 
 /** The global Rolldown uses for the browser's `cloudflare:workers` external. */
