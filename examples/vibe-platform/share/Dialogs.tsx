@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./icons";
+import { defaultEnd, details } from "./schedule";
 import { descriptions } from "./AppView";
 import type { App, Shift, View } from "./model";
 
@@ -53,7 +54,14 @@ export function Details({ app, update }: { app: App; update: (next: App) => void
         if (app.kind === "week") return update({ ...app, title });
         const details = { title, when: field(data, "when"), where: field(data, "where") };
         update(
-          app.kind === "signup" ? { ...app, ...details, max: Number(data.get("max")) } : { ...app, ...details },
+          app.kind === "signup"
+            ? {
+                ...app,
+                ...details,
+                max: Number(data.get("max")),
+                cover: data.get("cover") === "stripes" ? "stripes" : "pitch",
+              }
+            : { ...app, ...details, cover: data.get("cover") === "flowers" ? "flowers" : "lunch" },
         );
       }}
     >
@@ -70,31 +78,89 @@ export function Details({ app, update }: { app: App; update: (next: App) => void
           <input name="max" type="number" min="1" max="200" required defaultValue={app.max} />
         </label>
       )}
+      {app.kind !== "week" && (
+        <fieldset className="covers">
+          <legend>Cover design</legend>
+          {(app.kind === "signup"
+            ? [
+                ["pitch", "Soccer field"],
+                ["stripes", "Club stripes"],
+              ]
+            : [
+                ["lunch", "Garden table"],
+                ["flowers", "Wildflowers"],
+              ]
+          ).map(([id, label], i) => (
+            <label key={id}>
+              <span className={"swatch " + id} />
+              <input
+                name="cover"
+                type="radio"
+                value={id}
+                defaultChecked={app.cover ? app.cover === id : i === 0}
+              />
+              {label}
+            </label>
+          ))}
+        </fieldset>
+      )}
       <button className="btn green">Save changes</button>
     </form>
   );
 }
 
-export type Appointment = { date: string; old?: Shift | undefined };
+export type Appointment = { date: string; old?: Shift | undefined; time?: string | undefined };
 export function ShiftForm({ slot, update }: { slot: Appointment; update: (value?: Shift) => void }) {
+  const { name, role } = slot.old ? details(slot.old) : { name: "", role: "" };
+  const [start, setStart] = useState(slot.old?.time ?? slot.time ?? "09:00");
+  const [manualEnd, setEnd] = useState(slot.old ? (slot.old.end ?? "") : undefined);
+  const end = manualEnd ?? defaultEnd(start);
+  const invalid = !!end && end <= start;
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
+        if (invalid) return;
         const data = new FormData(e.currentTarget);
-        update({ name: field(data, "name"), date: field(data, "date"), time: field(data, "time") });
+        const role = field(data, "role");
+        update({
+          name: field(data, "name"),
+          ...(role && { role }),
+          date: field(data, "date"),
+          time: start,
+          ...(end && { end }),
+        });
       }}
     >
-      <Field label="Name and role" name="name" value={slot.old?.name ?? ""} />
+      <Field label="Team member" name="name" value={name} />
+      <label>
+        Role
+        <input name="role" maxLength={55} defaultValue={role} placeholder="e.g. Dinner service" />
+      </label>
       <label>
         Date
         <input name="date" type="date" required defaultValue={slot.date} min="2000-01-01" max="2099-12-31" />
       </label>
-      <label>
-        Starts at
-        <input name="time" type="time" required defaultValue={slot.old?.time ?? "17:00"} />
-      </label>
-      <button className="btn green">Save shift</button>
+      <div className="times">
+        <label>
+          Starts at
+          <input name="time" type="time" required value={start} onChange={(e) => setStart(e.target.value)} />
+        </label>
+        <label>
+          Ends at
+          <input
+            name="end"
+            type="time"
+            value={end}
+            aria-invalid={invalid}
+            onChange={(e) => setEnd(e.target.value)}
+          />
+        </label>
+      </div>
+      {invalid && <p role="alert">Choose a later end time on the same day or leave it blank.</p>}
+      <button className="btn green" disabled={invalid}>
+        Save shift
+      </button>
       {slot.old && (
         <button type="button" className="btn danger" onClick={() => update()}>
           Delete shift

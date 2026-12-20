@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AppView, blueprints, descriptions, offset } from "./AppView";
+import { AppView, blueprints, descriptions } from "./AppView";
 import { Details, Dialog, Field, field, Share, ShiftForm, type Appointment } from "./Dialogs";
+import { iso, openingDate } from "./schedule";
 import { Brand, Icon } from "./icons";
 import { drafts, load, prefix, save, useLive, type Draft } from "./live";
-import { randomKey, type App, type Reply } from "./model";
+import { maxShifts, randomKey, type App, type Reply, type Shift } from "./model";
 import { DraftTools } from "./WebMCP/DraftTools";
 
 const storageError = "Fern couldn’t save this draft. Check that site storage is enabled and has space.";
@@ -23,7 +24,7 @@ function Home() {
   function create(app: App) {
     const id = randomKey();
     try {
-      save(id, { owner: randomKey(), app });
+      save(id, { owner: randomKey(), app, example: app.kind === "week" });
       location.hash = "draft/" + id;
     } catch {
       setError(storageError);
@@ -104,7 +105,7 @@ function Guest({ id, access }: { id: string; access: string }) {
   const live = useLive(id, access, true, true);
   const { view, busy } = live;
   const [choice, setChoice] = useState<Reply["answer"] | "join">();
-  const [week, setWeek] = useState<number>();
+  const [cursor, move] = useState<string>();
   useEffect(() => {
     document.title = !live.closed && view ? view.app.title + " · Fern" : "Fern";
   }, [view, live.closed]);
@@ -124,7 +125,6 @@ function Guest({ id, access }: { id: string; access: string }) {
     else if (answer && replies[0]) void live.change({ action: "rsvp", name: replies[0].name, answer, edition });
     else setChoice(answer ?? "join");
   }
-  const first = app.kind === "week" && app.shifts[0];
   return (
     <>
       <header className="top row">
@@ -134,13 +134,13 @@ function Guest({ id, access }: { id: string; access: string }) {
           {live.online ? "Live" : "Reconnecting…"}
         </span>
       </header>
-      <div className="manage">
+      <div className={"manage " + app.kind + "-page"}>
         <AppView
           app={app}
           replies={replies}
           mine={mine}
-          week={week ?? (first ? offset(first.date) : 0)}
-          move={setWeek}
+          cursor={cursor ?? (app.kind === "week" ? openingDate(app.shifts) : iso(new Date()))}
+          move={move}
           respond={respond}
           busy={busy}
         />
@@ -180,7 +180,9 @@ function Guest({ id, access }: { id: string; access: string }) {
 
 function Editor({ id, initial }: { id: string; initial: Draft }) {
   const [draft, setDraft] = useState(initial);
-  const [week, move] = useState(0);
+  const [cursor, move] = useState(() =>
+    initial.app.kind === "week" ? openingDate(initial.app.shifts) : iso(new Date()),
+  );
   const [review, setReview] = useState<number>();
   const [panel, setPanel] = useState<"share" | "assistant" | "edit" | Appointment>();
   const [error, setError] = useState("");
@@ -209,8 +211,9 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
   };
   const update = useCallback(
     (value: App) => {
-      const next = { ...draft, app: value };
-      if (value.kind === "week" && panel === "assistant" && value.shifts[0]) move(offset(value.shifts[0].date));
+      // Renaming a calendar keeps the example visible until the first schedule change.
+      const next = { ...draft, app: value, example: panel === "edit" && !!draft.example };
+      if (value.kind === "week" && panel === "assistant") move(openingDate(value.shifts));
       try {
         save(id, next);
         setDraft(next);
@@ -255,7 +258,10 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
       );
     if (draft.started && !live.online && !live.closed) return "Connecting to the published app…";
     if (view?.link) return "Your changes stay private until you approve an update.";
-    if (empty) return "Add your first shift, then review the schedule.";
+    if (empty)
+      return draft.example
+        ? "Use the example or add your own shifts. You’ll review them before sharing."
+        : "Add a shift to start your schedule.";
     return "Make this yours. Edit the details here or use your own assistant.";
   }
   return (
@@ -285,7 +291,7 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
                 className="btn green"
                 disabled={empty || (draft.started && !view && !live.closed)}
                 onClick={() => {
-                  if (app.kind === "week") move(offset(app.shifts[0]!.date));
+                  if (app.kind === "week") move(openingDate(app.shifts));
                   setReview(view?.edition ?? 0);
                   live.clear();
                 }}
@@ -314,21 +320,27 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
           )}
         </div>
       </header>
-      <div className="manage">
+      <div className={"manage " + app.kind + "-page"}>
         <p className="welcome flex">
           <Icon name={editing ? "check" : "info"} />
           <span>{guidance()}</span>
         </p>
         {!panel && warning && <p role="alert">{warning}</p>}
         <AppView
+          key={editing ? "editor" : "review"}
           app={app}
-          week={week}
+          cursor={cursor}
           move={move}
           replies={app.kind === "signup" ? (view?.replies ?? []) : []}
           {...(editing && {
             edit: () => setPanel("edit"),
-            shift: (date: string, old?: Appointment["old"]) => setPanel({ date, old }),
+            shift: (date: string, old?: Appointment["old"], time?: string) => setPanel({ date, old, time }),
           })}
+          samples={editing && empty && !!draft.example}
+          {...(editing &&
+            app.kind === "week" && {
+              setShifts: (shifts: Shift[]) => update({ ...app, shifts }),
+            })}
         />
         {editing && view && app.kind === "invite" && (
           <section className="responses">
@@ -386,9 +398,10 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
               update={(value) => {
                 const shifts = app.shifts.filter((s) => s !== panel.old);
                 if (value) {
-                  if (shifts.length >= 150) return setError("A calendar holds up to 150 shifts.");
+                  if (shifts.length >= maxShifts)
+                    return setError(`A calendar holds up to ${maxShifts} shifts.`);
                   shifts.push(value);
-                  move(offset(value.date));
+                  move(value.date);
                 }
                 update({ ...app, shifts: shifts.sort((a, b) => a.date.localeCompare(b.date)) });
               }}

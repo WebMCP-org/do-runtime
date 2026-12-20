@@ -5,9 +5,15 @@ Try **Group signup** with a player limit of one. Publish, then open the guest li
 two separate browsers. Join from both and leave from the first. The second player
 moves off the waitlist automatically.
 
-The gallery shows the same components as the shared apps with example data. Your
-copy starts with an empty list. **Use my assistant** exposes only the open draft to
-WebMCP while the dialog is open. The creator reviews the result before publishing.
+The gallery renders the shared apps with example data. Signups and invitations
+start with no responses. Change the cover in **Edit details**. On **Team calendar**,
+choose **Use these shifts** to keep the example week or **Start empty** to build your
+own. Move to the next empty week to copy the previous schedule and edit what changed.
+Filter by person in Week, Month or Agenda. Shift times follow the venue’s clock.
+End times are optional and must fall on the same day.
+
+**Use my assistant** exposes only the open draft to WebMCP while the dialog is open.
+The creator reviews the result before publishing.
 
 ## Who can do what
 

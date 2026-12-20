@@ -2,13 +2,31 @@ import { z } from "zod";
 
 const text = z.string().trim().min(1).max(55);
 const details = { title: text, when: text, where: text };
-const shift = z.strictObject({ name: text, date: z.iso.date(), time: z.iso.time({ precision: -1 }) });
+export const maxShifts = 150;
+const time = z.iso.time({ precision: -1 });
+export const shift = z
+  .strictObject({
+    name: text,
+    role: text.optional(),
+    date: z.iso.date(),
+    time,
+    end: time.optional(),
+  })
+  .refine((s) => !s.end || s.end > s.time, {
+    path: ["end"],
+    message: "Choose an end time later on the same day.",
+  });
 
 // Only these fields can leave a draft. The service never runs uploaded code.
 export const blueprint = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("signup"), ...details, max: z.int().min(1).max(200) }),
-  z.strictObject({ kind: z.literal("invite"), ...details }),
-  z.strictObject({ kind: z.literal("week"), title: text, shifts: z.array(shift).min(1).max(150) }),
+  z.strictObject({
+    kind: z.literal("signup"),
+    ...details,
+    cover: z.enum(["pitch", "stripes"]).optional(),
+    max: z.int().min(1).max(200),
+  }),
+  z.strictObject({ kind: z.literal("invite"), ...details, cover: z.enum(["lunch", "flowers"]).optional() }),
+  z.strictObject({ kind: z.literal("week"), title: text, shifts: z.array(shift).min(1).max(maxShifts) }),
 ]);
 
 export type App = z.infer<typeof blueprint>;

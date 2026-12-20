@@ -152,9 +152,13 @@ async function signup(host) {
 async function invitation(host) {
   await host.goto(origin);
   await click(host, "Use blueprint · Event invitation");
+  await click(host, "Edit details");
+  await host.getByLabel("Wildflowers").check();
+  await click(host, "Save changes");
   const url = await publish(host);
   await click(host, "Close");
   const guest = await open(phone, url);
+  await guest.locator('.invite[data-cover="flowers"]').waitFor();
   await click(guest, "I’m in");
   await fill(guest, "Your name", "Taylor");
   await click(guest, "Send RSVP");
@@ -180,13 +184,63 @@ async function calendar(host) {
   await host.goto(origin);
   await click(host, "Use blueprint · Team calendar");
   assert(await button(host, "Review & publish").isDisabled());
+  await seen(host, "Example week");
+  await host.getByLabel("Filter by team member").selectOption("Mia");
+  assert.equal(await host.locator(".slot").count(), 3);
+  await click(host, "Month");
+  await click(host, "Next month");
+  await click(host, "Today");
+  await click(host, "Agenda");
+  await click(host, "Use these shifts");
+  assert(await button(host, "Review & publish").isEnabled());
+  const count = await host.locator(".slot").count();
+  assert(count > 3);
+  await click(host, "Next week");
+  await click(host, "Copy last week");
+  assert.equal(await host.locator(".slot").count(), count);
+  await click(host, "Undo");
+  assert.equal(await host.locator(".slot").count(), 0);
+  await click(host, "Copy last week");
+  await click(host, "Previous week");
+  assert.equal(await host.locator(".slot").count(), count);
+  await host.reload();
+  await host.locator(".slot").first().waitFor();
+  assert.equal(await host.locator(".slot").count(), count);
+
+  // Starting fresh must not publish the names on the example week.
+  await host.goto(origin);
+  await click(host, "Use blueprint · Team calendar");
+  await click(host, "Start empty");
+  await host.reload();
+  await click(host, "Use my assistant");
+  await host.getByText(/Draft tools ready/).waitFor();
+  await click(host, "Close");
+  assert.equal(await host.locator(".slot").count(), 0);
   await click(host, "Add shift");
-  await fill(host, "Name and role", "Mia · Dinner");
+  await fill(host, "Team member", "Mia");
+  await fill(host, "Role", "Dinner");
+  await fill(host, "Starts at", "16:30");
+  await fill(host, "Ends at", "15:30");
+  assert(await button(host, "Save shift").isDisabled());
+  await fill(host, "Ends at", "20:30");
   await click(host, "Save shift");
+  await click(host, "Add shift");
+  await fill(host, "Team member", "Kai");
+  await fill(host, "Starts at", "17:00");
+  await click(host, "Save shift");
+  const [a, b] = await host
+    .locator(".slot")
+    .evaluateAll((slots) => slots.map((el) => el.getBoundingClientRect().toJSON()));
+  assert(a.right <= b.left && a.bottom > b.top, "Concurrent shifts must use separate columns");
+  await host.locator(".slot").filter({ hasText: "Kai" }).click();
+  await click(host, "Delete shift");
   const url = await publish(host);
   await click(host, "Close");
   const guest = await open(phone, url);
   await guest.locator(".slot").waitFor();
+  await seen(guest, "4:30pm – 8:30pm");
+  assert.equal(await guest.locator(".slot").count(), 1);
+  assert.equal(await button(guest, "Add shift").count(), 0);
   assert(await guest.locator(".slot").isDisabled());
   const [, id, access] = new URL(url).hash.split("/");
   const write = await guest.request.post(origin + "/api/" + id, {
@@ -196,7 +250,7 @@ async function calendar(host) {
   assert.equal(write.status(), 403);
   await shot(guest, "week");
   await host.locator(".slot").click();
-  await fill(host, "Name and role", "Leo · Dinner");
+  await fill(host, "Team member", "Leo");
   await click(host, "Save shift");
   assert.match(await guest.locator(".slot").innerText(), /Mia/);
   assert.equal(await publish(host, true), url);

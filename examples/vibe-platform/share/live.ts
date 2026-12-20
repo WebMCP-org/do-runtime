@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { randomKey, type App, type Command, type View } from "./model";
 
-export type Draft = { app: App; owner: string; started?: boolean };
+export type Draft = { app: App; owner: string; started?: boolean; example?: boolean };
 export const prefix = "fern.draft.";
 export function save(id: string, draft: Draft) {
   localStorage.setItem(prefix + id, JSON.stringify(draft));
