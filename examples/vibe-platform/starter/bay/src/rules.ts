@@ -15,19 +15,19 @@ export const cargo = ["Timber", "Brass", "Glass"] as const;
 export const colors = ["#df4c2b", "#166abb", "#13836c", "#8d4cb1"];
 // Clockwise outer chain, inner docks, then the free port. Numbers are stable save IDs.
 export const chart = [
-  ["Pinewatch", -4.82, -3.06, 0],
-  ["Bell Rock", 0.26, -4.24, 1],
-  ["Pearl Key", 4.53, -3.35, 2],
-  ["Cedar Isle", 5.78, 0.12, 0],
-  ["Forge Cove", 4.46, 3.51, 1],
-  ["Blue Shoal", 0.18, 4.34, 2],
-  ["Foxwood", -4.13, 3.63, 0],
-  ["Copper Cape", -5.82, -0.08, 1],
-  ["Seafoam", -2.13, -1.66, 2],
-  ["Juniper", 2.06, -1.76, 0],
-  ["Kettle", 2.11, 1.82, 1],
-  ["Moon Pool", -1.96, 1.88, 2],
-  ["Freeport", 0, 0, -1],
+  ["Pinewatch", -5.1, -2.944, 0],
+  ["Bell Rock", 0.0, -2.944, 1],
+  ["Pearl Key", 5.1, -2.944, 2],
+  ["Cedar Isle", 5.1, 0.0, 0],
+  ["Forge Cove", 5.1, 2.944, 1],
+  ["Blue Shoal", 0.0, 2.944, 2],
+  ["Foxwood", -5.1, 2.944, 0],
+  ["Copper Cape", -5.1, 0.0, 1],
+  ["Seafoam", -2.55, -1.472, 2],
+  ["Juniper", 2.55, -1.472, 0],
+  ["Kettle", 2.55, 1.472, 1],
+  ["Moon Pool", -2.55, 1.472, 2],
+  ["Freeport", 0.0, 0.0, -1],
 ] as const;
 export const lanes = [
   [0, 1],
