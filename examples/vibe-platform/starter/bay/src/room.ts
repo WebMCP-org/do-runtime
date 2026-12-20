@@ -1,6 +1,6 @@
 import { config } from "../server/config";
 import { useEffect, useRef, useState } from "react";
-import { move, pilot, practice, type Game, type Move } from "./rules";
+import { move, practiceSteps, practice, type Game, type Move } from "./rules";
 
 export type Table = Game & { deadline?: number };
 type View = { game: Table; seat: number };
@@ -42,8 +42,13 @@ export function useRoom(endpoint: string) {
       if (solo) {
         if (!command || !view) return;
         const game = move(view.game, 0, command);
-        if (game)
-          setView({ game: game.active === 1 && game.winner === null ? pilot(game) : game, seat: 0 });
+        if (!game) return;
+        const animate = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+        for (const step of practiceSteps(game)) {
+          if (step !== game && animate) await new Promise((resolve) => setTimeout(resolve, 750));
+          if (!alive.current) return;
+          setView({ game: step, seat: 0 });
+        }
         return;
       }
       const response = await fetch(endpoint, {

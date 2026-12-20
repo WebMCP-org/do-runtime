@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { Options } from "./Header";
 import { sessionKey } from "./room";
-import { cargo, chart, type Game } from "./rules";
+import { describe, cargo, chart, type Game } from "./rules";
 
 type Note = { seat: number; message: string; snapshot: Game };
 function Moment({ game }: { game: Game }) {
@@ -13,9 +13,7 @@ function Moment({ game }: { game: Game }) {
       </div>
       <p>
         {player.name} at {chart[player.at]![0]} ·{" "}
-        {game.offer
-          ? `Offering ${cargo[game.offer.give]} for ${cargo[game.offer.want]}`
-          : (game.history[0] ?? "Ready to sail")}
+        {game.offer ? `Offering ${describe(game.offer)}` : (game.history[0] ?? "Ready to sail")}
       </p>
     </>
   );

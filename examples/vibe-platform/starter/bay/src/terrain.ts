@@ -1,5 +1,5 @@
 import * as T from "three";
-import { chart, lanes } from "./rules";
+import { chart, lanes, colors, passages, type Game } from "./rules";
 
 export const quay = 0.46;
 export const headlands = [
@@ -106,7 +106,23 @@ export const roads = lanes.map(([a, b]) => {
   };
 });
 
-export function drawChart(canvas: HTMLCanvasElement, elevation: number) {
+export type Route = { owner?: string; lit: boolean; focus: boolean };
+export function routeStyle(game: Game, choices: number[], selected?: number): Route[] {
+  const from = game.players[game.active]?.at;
+  const to = selected !== undefined && choices.includes(selected) ? selected : undefined;
+  const via = to === undefined || game.landed ? null : passages(game).get(to);
+  return roads.map(({ a, b }, i) => {
+    const owner = game.ferries?.find((f) => f.lane === i)?.owner;
+    const touches = (port?: number) => port === a || port === b;
+    const focus =
+      via == null ? touches(from) && touches(to) : touches(via) && (touches(from) || touches(to));
+    const lit =
+      to === undefined && ((a === from && choices.includes(b)) || (b === from && choices.includes(a)));
+    return { owner: owner === undefined ? undefined : colors[owner], lit, focus };
+  });
+}
+
+export function drawChart(canvas: HTMLCanvasElement, elevation: number, links: Route[]) {
   const c = canvas.getContext("2d");
   if (!c) return;
   c.reset();
@@ -122,14 +138,15 @@ export function drawChart(canvas: HTMLCanvasElement, elevation: number) {
     c.fill();
     c.stroke();
   }
-  for (const [a, b] of lanes) {
+  for (const [i, [a, b]] of lanes.entries()) {
+    const { owner, focus, lit } = links[i]!;
     c.beginPath();
     c.moveTo(chart[a][1], chart[a][2]);
     c.lineTo(chart[b][1], chart[b][2]);
-    c.strokeStyle = "#ae592c";
-    c.lineWidth = 0.15;
+    c.strokeStyle = owner ?? "#ae592c";
+    c.lineWidth = owner ? 0.38 : 0.18;
     c.stroke();
-    c.strokeStyle = "#ffdc92";
+    c.strokeStyle = focus ? "#17ffeb" : lit ? "#ffce00" : "#ffdc92";
     c.lineWidth = 0.065;
     c.stroke();
   }

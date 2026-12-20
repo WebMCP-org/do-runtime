@@ -3,9 +3,21 @@ import { config } from "../server/config";
 import { Notebook } from "./Notebook";
 import { Board } from "./Board";
 import { Make, Menu, Portrait, Guide, Sail, type Options } from "./Header";
-import { Cargo, Turn } from "./Turn";
+import { Cargo } from "./Trade";
+import { Turn } from "./Turn";
 import { useRoom, lastTable } from "./room";
-import { practice, finalRound, readRules, cargo, colors, destinations, tally, tide } from "./rules";
+import {
+  practice,
+  finalRound,
+  readRules,
+  cargo,
+  colors,
+  destinations,
+  ferryPorts,
+  tally,
+  tide,
+  turnOrder,
+} from "./rules";
 
 function Invite() {
   const [label, setLabel] = useState("Copy invite link");
@@ -27,7 +39,7 @@ function Invite() {
 }
 function Panel({ endpoint, initial = config, ...options }: { endpoint: string } & Options) {
   const { view, send, pending, error, online } = useRoom(endpoint);
-  const [picked, setPicked] = useState<{ id: number; revision: number }>();
+  const [picked, setPicked] = useState<{ id?: number; revision: number; ferry: boolean }>();
   if (!view)
     return (
       <section className="harbor loading">
@@ -39,8 +51,12 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
   const rules = game.players.length ? game.rules : initial;
   const mine = game.players[seat];
   const started = game.round > 0;
-  const choices =
-    started && seat === game.active && !game.landed && game.winner === null ? destinations(game) : [];
+  const planning = !!picked?.ferry && picked.revision === game.revision;
+  const choices = planning
+    ? ferryPorts(game)
+    : started && seat === game.active && !game.landed && game.winner === null
+      ? destinations(game)
+      : [];
   const selected = picked?.revision === game.revision ? picked.id : undefined;
   const shared = endpoint.startsWith("/api/bay/");
 
@@ -53,7 +69,7 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
   const controls = (
     <nav>
       <Menu {...options} initial={rules} />
-      <Guide rules={rules} />
+      <Guide rules={rules} ferries={!!game.ferries} beaconYield={!!game.beaconYield} />
       {started && shared && mine && (
         <Notebook remix={options.remix} game={game} endpoint={endpoint} host={seat === 0} />
       )}
@@ -140,6 +156,11 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
             </span>
           )}
           {game.round % 3 === 0 && <b>Spring tide</b>}
+          {!finalRound(game) && (
+            <span className="forecast" aria-label={"Next round bonus " + cargo[tide(game, game.round + 1)]}>
+              Next <Cargo kind={tide(game, game.round + 1)} />
+            </span>
+          )}
         </div>
         {mine && (
           <div className="hold">
@@ -153,38 +174,41 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
         )}
       </div>
       <div className="crew">
-        {game.players.map((player, i) => (
-          <div key={player.name} data-turn={game.active === i} style={{ borderColor: colors[i] }}>
-            <Portrait seat={i} />
-            <div>
-              <b title={player.name}>
-                {game.solo && seat === i ? "You" : player.name}
-                {seat === i && !game.solo ? " (you)" : ""}
-              </b>
-              <span
-                className="stock"
-                aria-label={player.goods.map((n, j) => n + " " + cargo[j]).join(", ")}
-              >
-                {player.goods.map((n, j) => (
-                  <span key={j}>
-                    <Cargo kind={j} />
-                    {n}
-                  </span>
-                ))}
-              </span>
+        {turnOrder(game).map((i) => {
+          const player = game.players[i]!;
+          return (
+            <div key={player.name} data-turn={game.active === i} style={{ borderColor: colors[i] }}>
+              <Portrait seat={i} />
+              <div>
+                <b title={player.name}>
+                  {game.solo && seat === i ? "You" : player.name}
+                  {seat === i && !game.solo ? " (you)" : ""}
+                </b>
+                <span
+                  className="stock"
+                  aria-label={player.goods.map((n, j) => n + " " + cargo[j]).join(", ")}
+                >
+                  {player.goods.map((n, j) => (
+                    <span key={j}>
+                      <Cargo kind={j} />
+                      {n}
+                    </span>
+                  ))}
+                </span>
+              </div>
+              <strong title="Beacons">
+                {tally(game, i)}/{rules.target}
+              </strong>
             </div>
-            <strong title="Beacons">
-              {tally(game, i)}/{rules.target}
-            </strong>
-          </div>
-        ))}
+          );
+        })}
       </div>
       <div className="ocean">
         <Board
           game={game}
           choices={choices}
           selected={selected}
-          select={(id) => setPicked({ id, revision: game.revision })}
+          select={(id) => setPicked({ id, revision: game.revision, ferry: planning })}
         />
       </div>
       <div className="journal">
@@ -199,7 +223,15 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
       </div>
       <fieldset className="commands" disabled={pending}>
         {status}
-        <Turn key={game.revision} game={game} seat={seat} send={send} selected={selected} />
+        <Turn
+          key={game.round + "-" + game.active}
+          planning={planning}
+          plan={(ferry) => setPicked({ ferry, revision: game.revision })}
+          game={game}
+          seat={seat}
+          send={send}
+          selected={selected}
+        />
       </fieldset>
     </section>
   );

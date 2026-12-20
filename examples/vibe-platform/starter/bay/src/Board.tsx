@@ -1,11 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
 import * as T from "three";
-import { chart, cargo, colors, type Game } from "./rules";
+import { chart, cargo, colors, passages, type Game } from "./rules";
 import { Lens, TableView, ViewTools, reduced } from "./Camera";
-import { Cargo } from "./Turn";
+import { Cargo } from "./Trade";
 import { models } from "./models";
-import { landscape, quay, drawChart, roads, headlands } from "./terrain";
+import { landscape, quay, drawChart, roads, headlands, routeStyle, type Route } from "./terrain";
 
 const width = 18.9,
   height = 12.08;
@@ -90,7 +90,10 @@ function Model({ name, paint }: { name: keyof typeof models; paint?: string }) {
   );
 }
 
-function Boat({ id, at, slot, count }: { id: number; at: number; slot: number; count: number }) {
+function Boat({ game, id, slot, count }: { game: Game; id: number; slot: number; count: number }) {
+  const at = game.players[id]!.at;
+  const previous = useRef(at);
+  const waypoint = useRef<T.Vector3 | null>(null);
   const boat = useRef<T.Group>(null);
   const [, x, z] = chart[at]!;
   const scale = Math.min(1, 2.08 / count);
@@ -100,14 +103,28 @@ function Boat({ id, at, slot, count }: { id: number; at: number; slot: number; c
   const progress = useRef(1);
   const launch = useRef(start.current.clone());
   useLayoutEffect(() => {
+    // A tug actually visits the highlighted crossing on a two-leg trip.
+    const via =
+      id === game.active && game.landed && previous.current !== at
+        ? passages(game, previous.current).get(at)
+        : null;
+    waypoint.current =
+      via == null ? null : new T.Vector3(chart[via]![1], quay + 0.92, chart[via]![2] + 0.82);
+    previous.current = at;
     launch.current.copy(boat.current!.position);
     progress.current = reduced || launch.current.distanceTo(target) < 0.01 ? 1 : 0;
   }, [at, offset, scale]);
   useFrame(({ clock }, dt) => {
     const node = boat.current!;
-    progress.current = Math.min(1, progress.current + dt * 1.65);
-    const t = progress.current;
-    node.position.lerpVectors(launch.current, target, t * t * (3 - 2 * t));
+    const via = waypoint.current;
+    progress.current = Math.min(1, progress.current + dt * (via ? 1.12 : 1.65));
+    const first = via && progress.current < 0.5;
+    const t = via ? progress.current * 2 - (first ? 0 : 1) : progress.current;
+    node.position.lerpVectors(
+      first ? launch.current : (via ?? launch.current),
+      first ? via : target,
+      t * t * (3 - 2 * t),
+    );
     node.position.y += Math.sin(t * Math.PI) * 1.25;
     node.rotation.z = 0.16 * Math.sin(t * Math.PI * 2);
     node.rotation.y = 0.43 + 0.15 * Math.sin(clock.elapsedTime * 0.91 + id);
@@ -207,13 +224,42 @@ function Village({ index, owner }: { index: number; owner: number }) {
   );
 }
 
-function MapScene({ game, choices }: { game: Game; choices: number[] }) {
+// Keep the crown above the houses so ownership reads from low angles.
+function Ferry({ color, focus }: { color?: string; focus: boolean }) {
+  const paint = color ?? "#0ee6dc";
+  return (
+    <group>
+      {[-0.48, 0.48].map((x) => (
+        <group key={x} position-x={x}>
+          <mesh position-y={0.67} castShadow>
+            <cylinderGeometry args={[0.086, 0.12, 1.24, 8]} />
+            <meshStandardMaterial color="#653526" />
+          </mesh>
+          <mesh position-y={1.4}>
+            <sphereGeometry args={[0.137, 10, 8]} />
+            <meshStandardMaterial color="#ffce62" />
+          </mesh>
+        </group>
+      ))}
+      <mesh position-y={1.12} castShadow>
+        <boxGeometry args={[1.29, 0.38, 0.23]} />
+        <meshStandardMaterial color={paint} emissive={paint} emissiveIntensity={0.44} />
+      </mesh>
+      <mesh position-y={1.31}>
+        <boxGeometry args={[1.31, 0.06, 0.27]} />
+        <meshBasicMaterial color={focus ? "#64fff1" : "#ffe7a3"} />
+      </mesh>
+    </group>
+  );
+}
+
+function MapScene({ game, choices, links }: { game: Game; choices: number[]; links: Route[] }) {
   const marker = useRef<T.Group>(null);
   useFrame(({ clock }) => {
     marker.current!.rotation.y = clock.elapsedTime * 0.52;
   });
   const ground = useMemo(landscape, []);
-  const at = game.players[game.active]?.at;
+
   return (
     <>
       <color attach="background" args={["#180f1b"]} />
@@ -251,19 +297,38 @@ function MapScene({ game, choices }: { game: Game; choices: number[] }) {
           </group>
         </group>
       ))}
-      {roads.map(({ a, b, x, z, rotation, length }, i) => {
-        const bright = (at === a && choices.includes(b)) || (at === b && choices.includes(a));
+      {roads.map(({ x, z, rotation, length }, i) => {
+        const { lit, owner, focus } = links[i]!;
         return (
           <group key={i} position={[x, quay + 0.064, z]} rotation-y={rotation}>
             <mesh castShadow receiveShadow>
               <boxGeometry args={[length, 0.155, 0.246]} />
               <meshStandardMaterial color="#964b27" />
             </mesh>
+            {focus && !game.landed && (
+              <mesh>
+                <tubeGeometry
+                  args={[
+                    new T.QuadraticBezierCurve3(
+                      new T.Vector3(-length / 2, 0.4, 0),
+                      new T.Vector3(0, 3.6, 0),
+                      new T.Vector3(length / 2, 0.4, 0),
+                    ),
+                    22,
+                    0.055,
+                    6,
+                    false,
+                  ]}
+                />
+                <meshBasicMaterial color="#fff99e" />
+              </mesh>
+            )}
+            {(owner || (focus && game.landed)) && <Ferry color={owner} focus={focus} />}
             <mesh position-y={0.087}>
-              <boxGeometry args={[length - 0.046, 0.04, 0.185]} />
+              <boxGeometry args={[length - 0.046, 0.04, focus || owner ? 0.31 : 0.185]} />
               <meshStandardMaterial
-                color={bright ? "#ffd219" : "#f8c781"}
-                emissive={bright ? "#ff7d00" : "#341504"}
+                color={focus ? "#fffdd5" : lit ? "#ffd219" : (owner ?? "#f8c781")}
+                emissive={focus ? "#15fee0" : lit ? "#ff7d00" : "#341504"}
               />
             </mesh>
           </group>
@@ -293,15 +358,15 @@ function MapScene({ game, choices }: { game: Game; choices: number[] }) {
       </group>
       {game.players.map((p, id) => {
         const grouped = game.players.filter((q) => q.at === p.at);
-        return <Boat key={id} id={id} at={p.at} slot={grouped.indexOf(p)} count={grouped.length} />;
+        return <Boat key={id} id={id} game={game} slot={grouped.indexOf(p)} count={grouped.length} />;
       })}
     </>
   );
 }
 
-function Chart() {
+function Chart({ links }: { links: Route[] }) {
   const paper = useRef<HTMLCanvasElement>(null);
-  useLayoutEffect(() => drawChart(paper.current!, elevation), []);
+  useLayoutEffect(() => drawChart(paper.current!, elevation, links), [links]);
   return <canvas aria-hidden="true" ref={paper} width={width * 100} height={height * 100} />;
 }
 
@@ -318,6 +383,7 @@ export function Board({
   select: (i: number) => void;
   selected?: number;
 }) {
+  const links = routeStyle(game, choices, selected);
   const [view] = useState(() => new TableView());
   const board = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<DOMRectReadOnly>();
@@ -342,7 +408,7 @@ export function Board({
           if (e.detail && view.dragged) e.stopPropagation();
         }}
       >
-        {!webGL && <Chart />}
+        {!webGL && <Chart links={links} />}
         {webGL && size && size.width > 0 && (
           <div className="seascape">
             <Canvas
@@ -352,7 +418,7 @@ export function Board({
               camera={{ near: 0.15, far: 115 }}
             >
               <Lens view={view} board={board} box={size} showcase={showcase} />
-              <MapScene game={game} choices={choices} />
+              <MapScene game={game} choices={choices} links={links} />
             </Canvas>
           </div>
         )}
