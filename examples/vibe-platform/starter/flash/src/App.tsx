@@ -101,7 +101,15 @@ export function App({ local, invite, temporary, remix }: Props = {}) {
   const last = local && invite ? lastRoom() : null;
   const ready = phase === "ready";
   const over = game && complete(game);
-  const disabled = !game || !!error || observer || !online || sending || (ready && joined);
+  const [canStart, setCanStart] = useState(true);
+  // A late tap aimed at green must not start the next round when the other player wins.
+  useEffect(() => {
+    if (!ready) return setCanStart(false);
+    if (canStart) return;
+    const timer = window.setTimeout(() => setCanStart(true), 500);
+    return () => clearTimeout(timer);
+  }, [ready, canStart]);
+  const disabled = !game || !!error || observer || !online || sending || (ready && (joined || !canStart));
   function buttonLabel() {
     if (observer) return "Watching";
     if (!online) return "…";
