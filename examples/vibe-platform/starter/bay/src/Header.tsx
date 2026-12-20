@@ -20,7 +20,15 @@ export function Sail() {
   );
 }
 
-export function Guide({ rules = config }: { rules?: Settings }) {
+export function Guide({
+  rules = config,
+  ferries = true,
+  beaconYield = true,
+}: {
+  rules?: Settings;
+  ferries?: boolean;
+  beaconYield?: boolean;
+}) {
   const modal = useRef<HTMLDialogElement>(null);
   return (
     <>
@@ -40,8 +48,9 @@ export function Guide({ rules = config }: { rules?: Settings }) {
         <h2 id="guide">Light the bay</h2>
         <p>
           Light {rules.target} beacons. Everyone finishes that round, with a limit of {rules.rounds} rounds.
-          Most beacons wins. Cargo breaks ties, then captains share the win. At each new round the fewest
-          beacons go first, then the least cargo. Tied players reverse their order.
+          Most beacons wins. Cargo breaks ties, then captains share the win.
+          {ferries &&
+            " At each new round the fewest beacons go first, then the least cargo. Tied players reverse their order."}
         </p>
         <p>
           Drag the table to rotate and tilt. Scroll or pinch to zoom. Select a port and press + for a closer
@@ -55,6 +64,8 @@ export function Guide({ rules = config }: { rules?: Settings }) {
         <p>
           Each visit earns two cargo. From round two, the bonus resource earns three. At Freeport, get one
           of your scarcest cargo instead. Visiting a rival beacon also gives its owner one cargo.
+          {beaconYield &&
+            " Once turn order is set, each beacon matching the new bonus pays its owner one crate. Check Next before you build."}
         </p>
         <h3>2 &nbsp; Trade if you like</h3>
         <p>
@@ -64,17 +75,23 @@ export function Guide({ rules = config }: { rules?: Settings }) {
         </p>
         <h3>3 &nbsp; Build or end your turn</h3>
         <p>
-          Light a beacon at an unclaimed port. Pay one of each other cargo and two of the local kind. Each
-          beacon you own adds one to the local cost.
+          Light a beacon at an unclaimed port to score and end your turn. Pay one of each other cargo and
+          two of the local kind.
+          {ferries && " Each beacon you own adds one to the local cost."}
         </p>
-        <p>
-          Or open a ferry for one local cargo. Pick a neighboring port outside Freeport. You can run two
-          ferries, one per route. Either build ends your turn.
-        </p>
-        <p>
-          From round two, whenever anyone docks at one end, you get one cargo from the other. When you sail
-          from either end, the ferry gives you a free first crossing. You collect only at your final stop.
-        </p>
+        {ferries && (
+          <>
+            <p>
+              Or open a ferry for one local cargo. Pick a neighboring port outside Freeport. You can run two
+              ferries, one per route. Either build ends your turn.
+            </p>
+            <p>
+              From round two, whenever anyone docks at one end, you get one cargo from the other. When you
+              sail from either end, the ferry gives you a free first crossing. You collect only at your
+              final stop.
+            </p>
+          </>
+        )}
         <p>Friends can skip a turn after two minutes. Keep this browser’s site data to rejoin your seat.</p>
         <button className="primary" onClick={() => modal.current?.close()}>
           Got it

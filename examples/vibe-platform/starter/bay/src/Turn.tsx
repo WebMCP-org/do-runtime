@@ -6,6 +6,8 @@ import {
   cargo,
   chart,
   canBuild,
+  goodsTotal,
+  paysNext,
   destinations,
   price,
   turnOrder,
@@ -59,19 +61,22 @@ function Choice({ game, selected, sailing = false }: { game: Game; selected: num
       ) : kind === -1 ? (
         <span>Market · 1 for 1</span>
       ) : (
-        <small>
-          {sailing && fundsBeacon(game, selected, stock) ? "Can build" : "Beacon costs"}
-          {price(game, selected).map((n, i) => (
-            <span
-              key={i}
-              className={sailing && stock[i]! < n ? "missing" : ""}
-              aria-label={n + " " + cargo[i]}
-            >
-              {n}
-              <Cargo kind={i} />
-            </span>
-          ))}
-        </small>
+        <>
+          {sailing && paysNext(game, selected) && <span>Beacon earns +1 {cargo[kind]} next round</span>}
+          <small>
+            {sailing && fundsBeacon(game, selected, stock) ? "Can build" : "Beacon costs"}
+            {price(game, selected).map((n, i) => (
+              <span
+                key={i}
+                className={sailing && stock[i]! < n ? "missing" : ""}
+                aria-label={n + " " + cargo[i]}
+              >
+                {n}
+                <Cargo kind={i} />
+              </span>
+            ))}
+          </small>
+        </>
       )}
     </div>
   );
@@ -124,7 +129,7 @@ export function Turn({
             <div key={i} data-victor={winners.includes(i)}>
               <b>{q.name}</b>
               <span>
-                {scores[i]} lit · {q.goods.reduce((a, b) => a + b)} cargo
+                {scores[i]} lit · {goodsTotal(q.goods)} cargo
               </span>
             </div>
           ))}
@@ -214,7 +219,11 @@ export function Turn({
               <p>Freeport swaps cargo one for one.</p>
             ) : (
               <div className="build">
-                {short ? "Need" : <span>Beacon cost</span>}
+                {short ? (
+                  "Need"
+                ) : (
+                  <span>{paysNext(game, p.at) ? "Cost · earns +1 next" : "Beacon cost"}</span>
+                )}
                 {cost.map((n, i) => {
                   const count = short ? n - p.goods[i]! : n;
                   if (count <= 0) return null;

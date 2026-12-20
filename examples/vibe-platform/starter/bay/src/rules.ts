@@ -67,6 +67,7 @@ export type Game = {
   // Tables saved before ferries keep their original rules until the rematch.
   ferries?: { lane: number; owner: number }[];
   forecast?: number[];
+  beaconYield?: boolean;
   active: number;
   order?: number[];
   round: number;
@@ -99,6 +100,7 @@ export function lobby(rules: Settings): Game {
     revision: 0,
     ferries: [],
     forecast: forecast(),
+    beaconYield: true,
     players: [],
     owners: chart.map(() => -1),
     active: 0,
@@ -115,6 +117,14 @@ const sailor = (name: string): Player => ({ name, at: 12, goods: [1, 1, 1] });
 export const tally = (state: Game, id: number) => state.owners.filter((owner) => owner === id).length;
 export const tide = (state: Game, round = state.round) =>
   round <= 1 ? -1 : (state.forecast?.[round - 2] ?? (round - 1) % 3);
+export function paysNext(s: Game, at: number) {
+  return (
+    s.beaconYield &&
+    !finalRound(s) &&
+    tally(s, s.active) + 1 < s.rules.target &&
+    chart[at]![3] === tide(s, s.round + 1)
+  );
+}
 export function price(s: Game, at: number) {
   const local = 2 + (s.ferries ? tally(s, s.active) : 0);
   return cargo.map((_, i) => (chart[at]![3] === i ? local : 1));
@@ -178,8 +188,8 @@ export function arrival(s: Game, at: number) {
   }
   return gains;
 }
-function goodsTotal(p: Player) {
-  return p.goods.reduce((a, b) => a + b, 0);
+export function goodsTotal(goods: number[]) {
+  return goods.reduce((a, b) => a + b, 0);
 }
 export function fundsBeacon(s: Game, at: number, stock: number[]) {
   return at !== 12 && s.owners[at] === -1 && price(s, at).every((cost, i) => stock[i]! >= cost);
@@ -201,10 +211,17 @@ export function finalRound(s: Game) {
 export function leaders(s: Game) {
   const maxBeacons = Math.max(...s.players.map((_, i) => tally(s, i)));
   const tied = s.players.map((_, i) => i).filter((i) => tally(s, i) === maxBeacons);
-  const high = Math.max(...tied.map((i) => goodsTotal(s.players[i]!)));
-  return tied.filter((i) => goodsTotal(s.players[i]!) === high);
+  const high = Math.max(...tied.map((i) => goodsTotal(s.players[i]!.goods)));
+  return tied.filter((i) => goodsTotal(s.players[i]!.goods) === high);
 }
 export const turnOrder = (s: Game) => s.order ?? s.players.map((_, id) => id);
+// The forecast applies after turn order locks. All matching beacons
+// produce once, even on a round where the same captain sails again.
+function beaconIncome(s: Game, seat: number, kind: number) {
+  if (!s.beaconYield || kind < 0) return 0;
+  return s.owners.filter((owner, i) => owner === seat && chart[i]![3] === kind).length;
+}
+
 function advance(s: Game) {
   s.landed = s.traded = false;
   s.offer = null;
@@ -215,9 +232,18 @@ function advance(s: Game) {
     if (s.ferries)
       s.order = order
         .reverse()
-        .sort((a, b) => tally(s, a) - tally(s, b) || goodsTotal(s.players[a]!) - goodsTotal(s.players[b]!));
+        .sort(
+          (a, b) =>
+            tally(s, a) - tally(s, b) || goodsTotal(s.players[a]!.goods) - goodsTotal(s.players[b]!.goods),
+        );
     s.active = s.order?.[0] ?? 0;
     s.round++;
+    const kind = tide(s);
+    const payouts = s.players.flatMap((player, i) => {
+      const count = beaconIncome(s, i, kind);
+      return count ? [player.name + " +" + award(player, kind, count)] : [];
+    });
+    if (payouts.length) note(s, "Beacon income · " + payouts.join(" · "));
   } else {
     // Finish the round so every seat gets the same number of turns.
     const winners = leaders(s);
@@ -442,31 +468,35 @@ function plan(s: Game, random: () => number) {
   });
   // Prefer scoring now, then count next-turn building sites. Assume rivals
   // hold their cargo rather than relying on a trade or a ferry payment.
-  const rank = (result: Game) => {
+  const rank = ({ game: result, landing }: (typeof turns)[number]) => {
     const player = result.players[s.active]!;
     const score = tally(result, s.active) * (s.round === 1 ? 24 : 100);
-    if (finalRound(s)) return score + goodsTotal(player);
+    if (finalRound(s)) return score + goodsTotal(player.goods);
     const next = { ...result, round: s.round + 1, active: s.active };
+    // The last captain's simulated move has already opened the new round.
+    const goods = player.goods.slice();
+    const kind = tide(next);
+    if (result.round === s.round) goods[kind]! += beaconIncome(result, s.active, kind);
     const sites = destinations(next).filter((at) => {
       if (at === 12 || next.owners[at] !== -1) return false;
-      const stock = player.goods.slice();
+      const stock = goods.slice();
       for (const { seat, kind, count } of arrival(next, at)) if (seat === s.active) stock[kind]! += count;
       return fundsBeacon(next, at, stock);
     });
-    const paid = result.players.reduce(
-      (n, p, i) => (i === s.active ? n : n + goodsTotal(p) - goodsTotal(s.players[i]!)),
+    const paid = landing.players.reduce(
+      (n, p, i) => (i === s.active ? n : n + goodsTotal(p.goods) - goodsTotal(s.players[i]!.goods)),
       0,
     );
     return (
       score +
       Math.min(3, sites.length) * 6 +
-      Math.min(...player.goods) * 3 +
-      goodsTotal(player) +
+      Math.min(...goods) * 3 +
+      goodsTotal(goods) +
       2 * (result.ferries?.length ?? 0) -
       paid
     );
   };
-  const ranked = turns.map((turn) => ({ ...turn, value: rank(turn.game) }));
+  const ranked = turns.map((turn) => ({ ...turn, value: rank(turn) }));
   const best = Math.max(...ranked.map((t) => t.value));
   const pool = ranked.filter((t) => t.value >= best - (s.round === 1 && s.rules.target > 2 ? 5 : 0));
   return pool[Math.floor(random() * pool.length)]!;

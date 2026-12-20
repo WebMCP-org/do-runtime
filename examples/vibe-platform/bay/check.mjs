@@ -30,7 +30,16 @@ function opening() {
   const guest = move(route, 1, { action: "sail", island: 9 });
   assert.deepEqual(guest.players[0].goods, [2, 1, 1]); // No payouts in the opening round.
   assert.equal(move(guest, 1, ferry), undefined);
-  const next = move(guest, 1, { action: "build" });
+  // The same turn pays once on the matching tide. A saved table keeps
+  // the economy it started with until the host starts a rematch.
+  const timber = { ...guest, forecast: [0, 1, 2] };
+  const next = move(timber, 1, { action: "build" });
+  assert.deepEqual(next.players[1].goods, [2, 0, 0]);
+  for (const state of [
+    { ...timber, beaconYield: undefined },
+    { ...guest, forecast: [1, 2, 0] },
+  ])
+    assert.deepEqual(move(state, 1, { action: "build" }).players[1].goods, [1, 0, 0]);
   assert.equal(next.active, 0);
   assert.equal(passages(next).get(0), 1);
   assert.equal(passages(next).get(1), null);
@@ -40,7 +49,14 @@ function opening() {
   assert.equal(move(bell, 0, { ...ferry, island: 9 }), undefined);
   assert.deepEqual(price(bell, 1), [1, 2, 1]);
   assert.deepEqual(price({ ...bell, active: 1 }, 1), [1, 3, 1]);
-  const old = { ...next, ferries: undefined, order: undefined, forecast: undefined, active: 1 };
+  const old = {
+    ...next,
+    ferries: undefined,
+    beaconYield: undefined,
+    order: undefined,
+    forecast: undefined,
+    active: 1,
+  };
   assert.equal(passages({ ...old, active: 0 }).has(0), false);
   assert.deepEqual(price(old, 1), [1, 2, 1]);
   assert.deepEqual(ferryPorts({ ...old, landed: true }), []);
@@ -70,7 +86,7 @@ function opening() {
   assert.equal(move(done, 0, accept), undefined);
   assert.equal(move(done, 0, deal), undefined);
   assert.deepEqual(move({ ...harbor, solo: true }, 0, deal).offer, countered.offer);
-  const humanBuilt = move({ ...harbor, solo: true }, 0, { action: "build" });
+  const humanBuilt = move({ ...harbor, solo: true, forecast: [1, 2, 0] }, 0, { action: "build" });
   // Keep Pip behind the builder in round one so it sails twice in a row.
   humanBuilt.players[1].goods = [0, 0, 0];
   const steps = practiceSteps(humanBuilt);

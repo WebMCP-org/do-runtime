@@ -8,7 +8,7 @@ Drag to orbit and tilt. Scroll or pinch to zoom, or select a port and press **+*
 
 Start at Juniper for two timber. Light a beacon now to score, or spend one timber on a ferry to Bell Rock. With the ferry you can reach Pinewatch next turn. From round two, anyone docking at Juniper gives you a brass from Bell Rock. A visit to Bell Rock gives you a timber. Only the final stop pays out.
 
-Watch the next bonus and the other ships. Your second and third beacons cost more local cargo. Offer a swap before building, counter an offer, or use the market at its posted rate. Next round the fewest beacons go first, then the least cargo. Tied captains reverse their order. Everyone finishes the decisive round. Most beacons wins, then most cargo.
+Watch the next bonus and the other ships. After turn order locks, each matching beacon earns one crate. If timber is next, lighting Juniper pays even if no one visits. Your second and third beacons cost more local cargo. Offer a swap before building, counter an offer, or use the market at its posted rate. Next round the fewest beacons go first, then the least cargo. Tied captains reverse their order. Everyone finishes the decisive round. Most beacons wins, then most cargo.
 
 [Practice with Pip](https://do-runtime-tabletop.alexmnahas.workers.dev/?bay&practice) to try both sides of a negotiation. Saved tables that predate ferries keep their old prices, routes and turn order until a rematch.
 

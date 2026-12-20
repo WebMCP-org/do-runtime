@@ -69,7 +69,7 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
   const controls = (
     <nav>
       <Menu {...options} initial={rules} />
-      <Guide rules={rules} />
+      <Guide rules={rules} ferries={!!game.ferries} beaconYield={!!game.beaconYield} />
       {started && shared && mine && (
         <Notebook remix={options.remix} game={game} endpoint={endpoint} host={seat === 0} />
       )}
