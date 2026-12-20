@@ -1,0 +1,16 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "do-runtime-fern-share",
+  "main": "worker.ts",
+  "compatibility_date": "2026-08-20",
+  "workers_dev": true,
+  "preview_urls": false,
+  "minify": true,
+  "assets": { "directory": "./dist", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "APPS", "class_name": "Publication" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Publication"] }],
+  "ratelimits": [
+    { "name": "LIMIT", "namespace_id": "724025", "simple": { "limit": 240, "period": 60 } },
+    { "name": "CREATE", "namespace_id": "724026", "simple": { "limit": 10, "period": 60 } }
+  ]
+}
