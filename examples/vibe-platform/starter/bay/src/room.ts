@@ -16,7 +16,7 @@ export function lastTable() {
   }
 }
 
-function sessionKey(endpoint: string) {
+export function sessionKey(endpoint: string) {
   const key = "captain:" + endpoint;
   const current = localStorage.getItem(key);
   if (current) return current;

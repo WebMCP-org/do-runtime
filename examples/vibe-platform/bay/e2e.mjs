@@ -132,10 +132,33 @@ try {
     assert.equal(await post(c, 10, "sail", { island: 9 }), 200);
     assert.equal(await post(c, 11, "offer", { give: 2, want: 0 }), 200);
     await button(host, "Accept trade").waitFor();
-    const rev = (await read()).game.revision;
+    const beforeTrade = (await read()).game;
+    const rev = beforeTrade.revision;
+    const note = "Which player gets the glass if we both accept?";
+    await button(guest, "Playtest notes").tap();
+    await guest.getByRole("textbox").fill(note);
     // Two simultaneous claims on one offer must spend exactly once.
     const responses = await Promise.all([post(a, rev, "accept"), post(b, rev, "accept")]);
     assert.deepEqual(responses.sort(), [200, 409]);
+    await button(guest, "Save note").tap();
+    await guest.getByText("Saved for the host.").waitFor();
+    await button(guest, "Close").tap();
+    assert.equal(await post(b, rev, "review"), 403);
+    assert.equal(await post("", rev, "pin"), 403);
+    assert.equal(await post(c, rev, "note", { message: note }), 409);
+    const afterTrade = await read();
+    assert.equal(afterTrade.game.revision, rev + 1);
+    assert(!JSON.stringify(afterTrade).includes(note));
+    await button(host, "Playtest notes").click();
+    await button(host, "Review crew notes").click();
+    await host.getByText(note, { exact: false }).waitFor();
+    const download = await host
+      .getByRole("link", { name: "Download notes and board states" })
+      .getAttribute("href");
+    const notes = JSON.parse(decodeURIComponent(download.split(",")[1]));
+    assert.deepEqual(notes, [{ seat: 1, message: note, snapshot: beforeTrade }]);
+    await button(host, "Close").click();
+    console.log("The host recovered the exact earlier offer. Private feedback never advanced play.");
     assert.equal(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal((await read()).game.owners[10], 1);
     console.log(

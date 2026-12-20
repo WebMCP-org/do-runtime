@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { config } from "../server/config";
+import { Notebook } from "./Notebook";
 import { Board } from "./Board";
 import { Make, Menu, Portrait, Guide, Sail, type Options } from "./Header";
 import { Cargo, Turn } from "./Turn";
@@ -53,6 +54,9 @@ function Panel({ endpoint, initial = config, ...options }: { endpoint: string } 
     <nav>
       <Menu {...options} initial={rules} />
       <Guide rules={rules} />
+      {started && shared && mine && (
+        <Notebook remix={options.remix} game={game} endpoint={endpoint} host={seat === 0} />
+      )}
     </nav>
   );
   if (!started)

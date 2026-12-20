@@ -112,14 +112,18 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
 .map{position:absolute;left:53%;top:47%;width:min(calc(100vw - var(--rail) - 20px),calc((100dvh - 162px)*1.56));transform:translate(-50%,-50%)}
 .seascape{position:absolute;left:50%;top:50%;width:112vw;height:max(145dvh,100%);transform:translate(-50%,-50%);pointer-events:none}
 .map canvas{display:block}
-.island{position:absolute;transform:translate(-50%,-50%);width:15%;height:22%;border:none;background:none;display:flex;justify-content:center;align-items:flex-end;padding:0;isolation:isolate;outline-offset:-5px}
+.island{position:absolute;transform:translate(-50%,-50%);width:15%;height:19%;border:none;background:none;display:flex;justify-content:center;align-items:center;padding:0;isolation:isolate;outline-offset:-5px}
 .island:active:enabled{transform:translate(-50%,-49%)}
-.island span{display:flex;align-items:center;gap:4px;padding:3px 8px;white-space:nowrap;border:1.5px solid #d3a661;border-radius:15px;background:#0b363cde;color:#fff3ce;box-shadow:0 2px 4px #160e0480;font:700 clamp(11px,1.02vw,16px) var(--serif)}
-.island i{width:10px;height:10px;border-radius:50%;border:1px solid #fffbee88}
-.island[data-choice=true] span,.island[aria-pressed=true] span,.island:hover span{color:#361907;text-shadow:none;background:linear-gradient(#fff3a8,#ffc042);border-color:#fff0a2;box-shadow:0 2px 3px #7b5b17,0 0 12px #fff7b8}
-.island[aria-pressed=true] span{transform:translateY(-3px) scale(1.1);outline:2px solid white}
-.island small{position:absolute;top:8%;right:0;display:flex}
-.island small i{width:16px;height:16px;border:2px solid white;box-shadow:0 2px 4px #113a4d88}
+.island span{position:relative;top:20%;left:-22%;display:flex;align-items:center;justify-content:center;padding:0 3px;min-width:clamp(19px,2vw,32px);height:clamp(19px,2vw,32px);white-space:nowrap;border:2px solid #c99445;border-radius:24px;background:linear-gradient(#fff8db,#efd29c);color:#38210e;text-shadow:none;box-shadow:0 0 0 1px #60351d,0 3px 1px #633110,0 5px 6px #170c0150;font:700 clamp(10px,1.1vw,16px) var(--serif)}
+.island span svg{height:1.25em;width:1.25em}
+.island b{display:none}
+.island:is(:hover,:focus-visible,[aria-pressed=true]) span{left:0}
+.island:is(:hover,:focus-visible,[aria-pressed=true]) b{display:block;margin:0 6px 0 3px}
+.island[data-choice=true] span,.island:is(:hover,:focus-visible,[aria-pressed=true]) span{background:#ffe382;border-color:#fffcd3;box-shadow:0 0 0 2px #c2660e,0 3px 2px #582005,0 0 16px #ffcf00}
+.island[data-choice=true] span{outline:2px solid #fff2bb;box-shadow:0 0 0 4px #cd7507,0 0 14px 7px #ffc70082}
+.island[data-owner=true] span{border-width:4px}
+.island small{position:absolute;top:55%;right:8%;display:flex}
+.island small i{width:13px;height:13px;border-radius:50%;border:2px solid white;box-shadow:0 2px 4px #113a4d88}
 .paper>canvas{position:absolute;inset:0;width:100%;height:100%;filter:drop-shadow(0 0 3px #fffbdf) drop-shadow(0 4px 15px #32e1db)}
 .paper .island{align-items:center}
 .journal{position:absolute;bottom:13px;left:15px;width:min(20vw,240px);z-index:4;font-size:13px}
@@ -305,3 +309,10 @@ dialog .primary,dialog .make{width:100%;margin:14px 0}
  .summary>small{font-size:12px}
  .commands:has(.offer)>h2{font-size:16px}
 }
+.book textarea{display:block;resize:vertical;width:100%;background:#fff8eb;font:inherit;font-size:16px;color:inherit;border:2px solid #b77938;border-radius:12px;padding:10px;margin:6px 0}
+.book h2{margin-bottom:18px}
+.book a{color:#0b555c;font-weight:800}
+.book>button:not(.close){width:100%}
+.book article{margin:16px 0;border-top:1px solid #a7764f;padding-top:15px;overflow-wrap:anywhere}
+.book summary{margin-top:8px;font-weight:bold}
+.book article p{margin:5px 0 10px}
