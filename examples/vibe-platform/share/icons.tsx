@@ -1,4 +1,9 @@
 const icons = {
+  phone: "M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M11 18h2",
+  monitor: "M4 3h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-2M12 17v4m-4 0h8",
+  mail: "M2 5h20v14H2zM2 5l10 8 10-8",
+  reset: "M3 4v6h6M3 10a9 9 0 1 1 1 7",
+  grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   right: "M4 12h16m-7-7 7 7-7 7",
   left: "M20 12H4m7 7-7-7 7-7",
   edit: "m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1zM14 6l4 4",

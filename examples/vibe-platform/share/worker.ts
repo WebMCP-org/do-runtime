@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { command, randomKey, token, type App, type Reply, type View } from "./model";
+import { coverage, retainRequests, type Pending } from "./coverage";
 
 interface Env {
   APPS: DurableObjectNamespace<Publication>;
@@ -13,6 +14,7 @@ interface Stored {
   edition: number;
   sequence: number;
   replies: (Reply & { participant: string })[];
+  requests?: Pending[];
 }
 
 const headers = { "Cache-Control": "no-store" };
@@ -81,16 +83,28 @@ export class Publication extends DurableObject<Env> {
     if (cmd.action !== "read") {
       if (state.edition !== cmd.edition) return error(409, "The live app changed. Review it and try again.");
       const manage = cmd.action === "publish" || cmd.action === "reset" || cmd.action === "disable";
-      if (manage !== owner) return error(403, "This action isn’t available.");
+      const decide = cmd.action === "assign" || cmd.action === "decline";
+      if ((manage || decide) !== owner) return error(403, "This action isn’t available.");
       if (manage) {
         if (cmd.action === "publish") {
           if (cmd.app.kind !== state.app.kind) return error(409, "Start a new app for this blueprint.");
+          if (cmd.app.kind === "week" && state.app.kind === "week" && state.requests?.length)
+            state.requests = retainRequests(state.app.shifts, cmd.app.shifts, state.requests);
           state.app = cmd.app;
           state.link ??= randomKey();
         } else {
           state.link = cmd.action === "disable" ? null : randomKey();
+          delete state.requests;
         }
         state.edition++;
+      } else if (decide || cmd.action === "request" || cmd.action === "withdraw") {
+        if (state.app.kind !== "week" || (!owner && !token.safeParse(participant).success))
+          return error(403, "This action isn’t available.");
+        const result = coverage(state.app, state.requests ?? [], cmd, participant ?? "");
+        if (typeof result === "string") return error(409, result);
+        state.app = result.app;
+        state.requests = result.requests;
+        if (cmd.action === "assign") state.edition++;
       } else {
         const identity = token.safeParse(participant);
         if (!identity.success || state.app.kind !== (cmd.action === "rsvp" ? "invite" : "signup"))
@@ -124,6 +138,10 @@ export class Publication extends DurableObject<Env> {
         .filter((r) => owner || state.app.kind === "signup" || r.participant === participant)
         .map(({ participant: _, ...reply }) => reply),
     };
+    if (state.app.kind === "week")
+      view.requests = (state.requests ?? [])
+        .filter((r) => owner || r.participant === participant)
+        .map(({ participant: _, ...request }) => request);
     if (owner) view.link = state.link;
     else if (state.app.kind === "signup") view.mine = replies.findIndex((r) => r.participant === participant);
     return Response.json(view, { headers });

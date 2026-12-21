@@ -47,21 +47,29 @@ export function exampleWeek(day: string): Shift[] {
   const start = monday(day);
   return (
     [
-      [0, "Mia", "Opening", "08:00", "12:00"],
-      [0, "Lee", "Dinner", "16:00", "20:00"],
-      [1, "Sam", "Prep", "09:00", "11:30"],
-      [1, "Nina", "Lunch", "12:00", "15:30"],
-      [2, "Jon", "Opening", "08:00", "11:00"],
-      [2, "Mia", "Dinner", "15:00", "20:00"],
-      [3, "Lee", "Prep", "10:00", "13:00"],
-      [3, "Sam", "Dinner", "16:00", "20:00"],
-      [4, "Nina", "Lunch", "11:30", "15:00"],
-      [4, "Jon", "Dinner", "15:00", "19:00"],
-      [5, "Mia", "Opening", "08:00", "12:00"],
-      [5, "Nina", "Lunch", "12:00", "16:00"],
-      [6, "Sam", "Brunch", "10:00", "14:00"],
+      [2, "Inez", "Lead", 16, 21],
+      [2, "Leo", "Server", 17, 21],
+      [2, "Noor", "Bar", 16, 22],
+      [3, "Ari", "Server", 16, 22],
+      [3, "Noor", "Bar", 16, 22],
+      [4, "Inez", "Lead", 16, 23],
+      [4, "Ari", "Server", 16, 21],
+      [4, "Noor", "Bar", 16, 23],
+      [4, "Open", "Server", 17, 22],
+      [5, "Inez", "Lead", 16, 23],
+      [5, "Leo", "Server", 17, 23],
+      [5, "Noor", "Bar", 16, 23],
+      [6, "Inez", "Lead", 16, 21],
+      [6, "Ari", "Server", 17, 21],
     ] as const
-  ).map(([n, name, role, time, end]) => ({ date: advance(start, n), name, role, time, end }));
+  ).map(([day, name, role, startHour, endHour]) => ({
+    date: advance(start, day),
+    name,
+    role,
+    time: hour(startHour),
+    end: hour(endHour),
+    ...(name === "Open" && { open: true as const }),
+  }));
 }
 
 // A start-only shift has no duration. Reserve room for its label in the week grid.

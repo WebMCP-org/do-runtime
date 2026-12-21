@@ -31,7 +31,7 @@ export function DraftTools({ app, save }: { app: App; save: (value: App) => void
         {
           name: "edit_draft",
           description:
-            "Replace this local draft’s details, preserving unchanged fields and shifts. Only the creator can publish.",
+            "Replace this local draft’s details, preserving unchanged fields and shifts. For an unassigned shift use name Open and open true. Only the creator can publish.",
           inputSchema: z.toJSONSchema(schema),
           execute(input) {
             signal.throwIfAborted();

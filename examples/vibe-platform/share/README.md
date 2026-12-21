@@ -1,32 +1,44 @@
 # Fern guest links
 
-[Open Fern](https://do-runtime-fern-share.alexmnahas.workers.dev/) in a regular browser.
-Try **Group signup** with a player limit of one. Publish, then open the guest link in
-two separate browsers. Join from both and leave from the first. The second player
-moves off the waitlist automatically.
+[Open Fern](https://do-runtime-fern-share.alexmnahas.workers.dev/) and try **Request shift**
+as Leo, then **Approve Leo** as the manager. His hours go from 10 to 15. On a
+phone the example switches roles for you. Try the waitlist in **Pickup game**
+or change your RSVP in **Event invitation**. Nothing you do in an example is
+saved or published.
 
-The gallery renders the shared apps with example data. Signups and invitations
-start with no responses. Change the cover in **Edit details**. On **Team calendar**,
-choose **Use these shifts** to keep the example week or **Start empty** to build your
-own. Move to the next empty week to copy the previous schedule and edit what changed.
-Filter by person in Week, Month or Agenda. Shift times follow the venue’s clock.
-End times are optional and must fall on the same day.
+**Make my own** creates a private draft in **My apps**. For a staff schedule,
+keep the sample shifts, start empty or paste rows from a spreadsheet. Copy
+tab-separated columns in this order.
 
-**Use my assistant** exposes only the open draft to WebMCP while the dialog is open.
-The creator reviews the result before publishing.
+| Name | Date | Start | End | Role |
+| --- | --- | --- | --- | --- |
+| Leo | 2027-04-16 | 17:00 | 22:00 | Server |
+| | 2027-04-16 | 16:00 | 21:00 | Bar |
+
+A blank name opens the shift for requests. Use venue time and a same-day end
+time or leave the end blank. You can copy last week into an empty week.
+
+**Use my assistant** exposes the open draft to WebMCP while the dialog is open.
+Review and approve the guest view before sharing. To test with another person,
+open the guest link in a second browser and request a shift. Approval assigns
+it immediately and clears competing requests. Other edits stay private until
+you publish an update.
 
 ## Who can do what
 
 - Anyone holding the [guest link](https://www.w3.org/TR/capability-urls/) can forward it.
-  They can see the signup roster, read the team calendar or send an RSVP.
-  The host sees every RSVP. Guests see only their own. Use non-sensitive data.
+  Use non-sensitive data. Guests can see the whole roster or team schedule.
+  Only the organizer and the responding browser can see a pending request or RSVP.
+  Everyone with the link sees approved assignments.
 - The browser keeps a random participant key for each app. The same person using
   a different browser can respond again. Names are unverified.
 - **My apps** uses local storage. Clearing it loses drafts and the keys needed to
   manage published apps. There is no account recovery.
-- Publishing an update preserves the link and replies. **Reset link** replaces it.
-  **Disable link** stops sharing. Both close connected guest sessions and reject
-  further reads and writes. Neither erases saved responses or copies already received.
+- Publishing an update preserves the link, signups and RSVPs. A pending request
+  carries over only if the opening keeps the same date, times and role.
+- **Reset link** replaces the guest link. **Disable link** stops sharing. Both
+  close guest sessions and clear pending shift requests. Signups, RSVPs and
+  approved assignments remain saved.
 
 The [Worker](worker.ts) serves a separate origin from Studio. Each SQLite Durable
 Object accepts [validated blueprint data](model.ts) and stores one published snapshot,

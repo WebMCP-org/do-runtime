@@ -40,9 +40,35 @@ async function control(page, action) {
   await click(page, action);
   await page.locator("dialog .caution").click();
 }
+async function tryExamples(host) {
+  const requests = [];
+  const watch = (r) => {
+    if (r.url().includes("/api/")) requests.push(r.url());
+  };
+  host.on("request", watch);
+  await click(host, "Request shift");
+  await click(host, "Approve Leo");
+  await seen(host, "15 hrs");
+  await click(host, "Reset example");
+  await seen(host, "10 hrs");
+  await click(host, "Pickup game");
+  await click(host, "Join waitlist");
+  await seen(host, "You’re on the waitlist.");
+  await click(host, "Simulate Inez cancelling");
+  await seen(host, "You’re on the team.");
+  await click(host, "Event invitation");
+  await click(host, "Maybe");
+  await seen(host, "Host’s guest list · You — Maybe");
+  assert.equal(await host.evaluate(() => localStorage.length), 0);
+  assert.deepEqual(requests, []);
+  host.off("request", watch);
+  await click(host, "Staff schedule");
+  console.log("Examples · try both roles, waitlist and RSVP without saving or publishing");
+}
 async function signup(host) {
   await shot(host, "home");
-  await click(host, "Use blueprint · Group signup");
+  await click(host, "Pickup game");
+  await click(host, "Make my own");
   await click(host, "Edit details");
   await fill(host, "Name", "Wednesday football");
   await fill(host, "Player limit", "1");
@@ -151,7 +177,8 @@ async function signup(host) {
 
 async function invitation(host) {
   await host.goto(origin);
-  await click(host, "Use blueprint · Event invitation");
+  await click(host, "Event invitation");
+  await click(host, "Make my own");
   await click(host, "Edit details");
   await host.getByLabel("Wildflowers").check();
   await click(host, "Save changes");
@@ -182,10 +209,12 @@ async function invitation(host) {
 
 async function calendar(host) {
   await host.goto(origin);
-  await click(host, "Use blueprint · Team calendar");
+  await click(host, "Staff schedule");
+  await click(host, "Make my own");
   assert(await button(host, "Review & publish").isDisabled());
   await seen(host, "Example week");
-  await host.getByLabel("Filter by team member").selectOption("Mia");
+  await click(host, "Week");
+  await host.getByLabel("Filter by team member").selectOption("Ari");
   assert.equal(await host.locator(".slot").count(), 3);
   await click(host, "Month");
   await click(host, "Next month");
@@ -204,12 +233,14 @@ async function calendar(host) {
   await click(host, "Previous week");
   assert.equal(await host.locator(".slot").count(), count);
   await host.reload();
+  await click(host, "Agenda");
   await host.locator(".slot").first().waitFor();
   assert.equal(await host.locator(".slot").count(), count);
 
   // Starting fresh must not publish the names on the example week.
   await host.goto(origin);
-  await click(host, "Use blueprint · Team calendar");
+  await click(host, "Staff schedule");
+  await click(host, "Make my own");
   await click(host, "Start empty");
   await host.reload();
   await click(host, "Use my assistant");
@@ -249,6 +280,7 @@ async function calendar(host) {
   });
   assert.equal(write.status(), 403);
   await shot(guest, "week");
+  await click(host, "Week");
   await host.locator(".slot").click();
   await fill(host, "Team member", "Leo");
   await click(host, "Save shift");
@@ -260,11 +292,98 @@ async function calendar(host) {
   console.log("Schedule · read-only guest, approved change arrives without a reload");
 }
 
+async function openShifts(host) {
+  await host.goto(origin);
+  await click(host, "Make my own");
+  await click(host, "Paste shifts");
+  const table = host.getByLabel("Spreadsheet rows");
+  await table.fill("Leo\t2027-04-16\t17:00\t13:00\tServer");
+  await host.getByRole("alert").waitFor();
+  await table.fill(
+    "Name\tDate\tStart\tEnd\tRole\nAri\t2027-04-16\t16:00\t21:00\tServer\n\t2027-04-16\t17:00\t22:00\tServer",
+  );
+  await click(host, "Add 2 shifts to draft");
+  const url = await publish(host);
+  await click(host, "Close");
+  const [a, b] = await Promise.all([open(phone, url), open(desktop, url)]);
+  async function request(page, name) {
+    await click(page, "Request shift");
+    await fill(page, "Your name", name);
+    await click(page, "Send request");
+    await seen(page, "Awaiting approval");
+    await button(host, "Approve " + name).waitFor();
+  }
+  await request(a, "Leo");
+  await click(a, "Withdraw request");
+  await button(host, "Approve Leo").waitFor({ state: "detached" });
+  await request(a, "Leo");
+  await click(host, "Decline");
+  await button(a, "Request shift").waitFor();
+  await Promise.all([request(a, "Leo"), request(b, "Inez")]);
+  await a.reload();
+  await seen(a, "Awaiting approval");
+  // Moving the opening to a new array index must preserve both requests.
+  await click(host, "Add shift");
+  await fill(host, "Team member", "Nico");
+  await fill(host, "Date", "2027-04-14");
+  await click(host, "Save shift");
+  assert.equal(await button(host, "Approve Leo").count(), 0);
+  assert.equal(await publish(host, true), url);
+  await click(host, "Close");
+  await button(host, "Approve Leo").waitFor();
+  const [, id, key] = new URL(url).hash.split("/");
+  const post = (key, body, participant = id) =>
+    host.request.post(origin + "/api/" + id, {
+      headers: { origin, authorization: "Bearer " + key, "X-Participant": participant },
+      data: body,
+    });
+  const owner = await host.evaluate((id) => JSON.parse(localStorage.getItem("fern.draft." + id)).owner, id);
+  const { requests, edition } = await (await post(owner, { action: "read" })).json();
+  assert.deepEqual(
+    requests.map((r) => r.slot),
+    [2, 2],
+  );
+  assert.deepEqual((await (await post(key, { action: "read" })).json()).requests, []);
+  const requestId = requests.find((r) => r.name === "Inez").id;
+  assert.equal((await post(key, { action: "assign", edition, id: requestId })).status(), 403);
+  assert.equal((await post(key, { action: "withdraw", edition, id: requestId })).status(), 409);
+  await shot(host, "requests");
+  await click(host, "Approve Leo");
+  await seen(a, "5 hrs");
+  await b.getByText("Awaiting approval").waitFor({ state: "detached" });
+  assert.equal(await button(b, "Request shift").count(), 0);
+  assert.equal((await post(owner, { action: "assign", edition, id: requestId })).status(), 409);
+  await host.reload();
+  await host.getByRole("button", { name: /Leo · Server · Fri.*5pm – 10pm/ }).waitFor();
+  await shot(a, "approved");
+  await click(host, "Add shift");
+  await host.getByLabel("Open for shift requests").check();
+  await fill(host, "Date", "2027-04-16");
+  await click(host, "Save shift");
+  assert.equal(await publish(host, true), url);
+  await click(host, "Close");
+  await request(b, "Inez");
+  await click(host, "Share");
+  await control(host, "Reset link");
+  await Promise.all([closed(a), closed(b)]);
+  assert.deepEqual((await (await post(owner, { action: "read" })).json()).requests, []);
+  await control(host, "Disable link");
+  console.log(
+    "Schedule · paste, withdraw, decline, competing requests, privacy, republish, stale approval, reload, reset",
+  );
+}
 const host = await open(desktop);
 try {
+  await tryExamples(host);
+  const mobile = await open(phone);
+  await click(mobile, "Request shift");
+  await click(mobile, "Approve Leo");
+  await seen(mobile, "15 hrs");
+  await mobile.close();
   await signup(host);
   await invitation(host);
   await calendar(host);
+  await openShifts(host);
   assert.deepEqual(errors, []);
 } finally {
   // A failed run must also retire any sample links it managed to create.

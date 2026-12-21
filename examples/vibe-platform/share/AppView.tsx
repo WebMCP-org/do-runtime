@@ -5,42 +5,13 @@ import { iso } from "./schedule";
 
 export const descriptions = {
   signup: "Anyone with the link can see the roster and join the game or waitlist.",
-  week: "Anyone with the link can see every shift. Only you can edit the schedule.",
+  week: "Anyone with the link can see the schedule and request open shifts. You approve who gets them.",
   invite: "Anyone with the link can RSVP. Only you can see the full guest list.",
 };
-export const blueprints: { name: string; app: App; features: string[] }[] = [
-  {
-    name: "Group signup",
-    app: {
-      kind: "signup",
-      title: "Bellevue soccer",
-      when: "Wednesdays at 6 pm",
-      where: "Downtown Park",
-      max: 4,
-    },
-    features: ["See who’s playing in real time", "Set a player limit", "Auto-fill cancelled spots"],
-  },
-  {
-    name: "Team calendar",
-    app: { kind: "week", title: "Team shifts", shifts: [] },
-    features: [
-      "Week, month and agenda views",
-      "Filter shifts by team member",
-      "Approve updates before sharing",
-    ],
-  },
-  {
-    name: "Event invitation",
-    app: { kind: "invite", title: "Sunday lunch", when: "Sunday at 12 pm", where: "The garden" },
-    features: ["Track replies as they come in", "Set the time and place", "Let guests change their RSVP"],
-  },
-];
-
-const players = ["Nina Shah", "Sam Brooks", "Lee Kim", "Jon Rossi", "Maya Hill"].map((name) => ({ name }));
-
 interface Props {
   app: App;
   samples?: boolean;
+  paste?: () => void;
   replies?: Reply[];
   mine?: number;
   edit?: () => void;
@@ -55,6 +26,7 @@ interface Props {
 export function AppView({
   app,
   samples,
+  paste,
   replies = [],
   mine = -1,
   edit,
@@ -83,6 +55,7 @@ export function AppView({
         edit={shift}
         setShifts={setShifts}
         sample={!!samples}
+        paste={paste}
       />
     );
   const lead = (
@@ -142,7 +115,7 @@ export function AppView({
     );
   }
 
-  const names = samples ? players : replies;
+  const names = replies;
   const full = names.length >= app.max;
   const joined = mine >= 0;
   return (

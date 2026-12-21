@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { randomKey, type App, type Command, type View } from "./model";
 
-export type Draft = { app: App; owner: string; started?: boolean; example?: boolean };
+export type Draft = { app: App; owner: string; started?: boolean; example?: boolean; synced?: boolean };
+export const storageError = "Fern couldn’t save this draft. Check that site storage is enabled and has space.";
 export const prefix = "fern.draft.";
 export function save(id: string, draft: Draft) {
   localStorage.setItem(prefix + id, JSON.stringify(draft));
@@ -51,7 +52,12 @@ export function useLive(id: string, key: string, guest: boolean, started: boolea
     if (!res.ok) throw new Error(res.status < 500 ? await res.text() : "Couldn’t reach Fern. Try again.");
     const next: View = await res.json();
     if (!guest) setClosed(false);
-    setView((current) => (current && current.sequence > next.sequence ? current : next));
+    setView((current) => {
+      if (current && current.sequence >= next.sequence) return current;
+      if (!current || current.edition !== next.edition) return next;
+      // New requests and replies do not replace a shift being edited.
+      return { ...next, app: current.app };
+    });
     return next;
   }
 

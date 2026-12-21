@@ -59,9 +59,23 @@ export function Details({ app, update }: { app: App; update: (next: App) => void
                 ...app,
                 ...details,
                 max: Number(data.get("max")),
-                cover: data.get("cover") === "stripes" ? "stripes" : "pitch",
+                cover:
+                  data.get("cover") === "field"
+                    ? "field"
+                    : data.get("cover") === "stripes"
+                      ? "stripes"
+                      : "pitch",
               }
-            : { ...app, ...details, cover: data.get("cover") === "flowers" ? "flowers" : "lunch" },
+            : {
+                ...app,
+                ...details,
+                cover:
+                  data.get("cover") === "night"
+                    ? "night"
+                    : data.get("cover") === "flowers"
+                      ? "flowers"
+                      : "lunch",
+              },
         );
       }}
     >
@@ -85,10 +99,12 @@ export function Details({ app, update }: { app: App; update: (next: App) => void
             ? [
                 ["pitch", "Soccer field"],
                 ["stripes", "Club stripes"],
+                ["field", "Tactics"],
               ]
             : [
                 ["lunch", "Garden table"],
                 ["flowers", "Wildflowers"],
+                ["night", "Starlight"],
               ]
           ).map(([id, label], i) => (
             <label key={id}>
@@ -112,6 +128,7 @@ export function Details({ app, update }: { app: App; update: (next: App) => void
 export type Appointment = { date: string; old?: Shift | undefined; time?: string | undefined };
 export function ShiftForm({ slot, update }: { slot: Appointment; update: (value?: Shift) => void }) {
   const { name, role } = slot.old ? details(slot.old) : { name: "", role: "" };
+  const [open, setOpen] = useState<boolean>(!!slot.old?.open);
   const [start, setStart] = useState(slot.old?.time ?? slot.time ?? "09:00");
   const [manualEnd, setEnd] = useState(slot.old ? (slot.old.end ?? "") : undefined);
   const end = manualEnd ?? defaultEnd(start);
@@ -124,7 +141,8 @@ export function ShiftForm({ slot, update }: { slot: Appointment; update: (value?
         const data = new FormData(e.currentTarget);
         const role = field(data, "role");
         update({
-          name: field(data, "name"),
+          name: open ? "Open" : field(data, "name"),
+          ...(open && { open: true }),
           ...(role && { role }),
           date: field(data, "date"),
           time: start,
@@ -132,7 +150,11 @@ export function ShiftForm({ slot, update }: { slot: Appointment; update: (value?
         });
       }}
     >
-      <Field label="Team member" name="name" value={name} />
+      <label className="open-choice">
+        <input type="checkbox" checked={open} onChange={(e) => setOpen(e.target.checked)} />
+        Open for shift requests
+      </label>
+      {!open && <Field label="Team member" name="name" value={slot.old?.open ? "" : name} />}
       <label>
         Role
         <input name="role" maxLength={55} defaultValue={role} placeholder="e.g. Dinner service" />
@@ -195,8 +217,10 @@ export function Share({ id, view, change, busy }: Manage) {
     return (
       <>
         <p>
-          Everyone using the current link will lose access, including people with the app open. Your{" "}
-          {view.app.kind === "week" ? "schedule" : "responses"} will stay saved.
+          Everyone using the current link will lose access, including people with the app open.{" "}
+          {view.app.kind === "week"
+            ? "The schedule stays saved. Pending shift requests will be cleared."
+            : "Your responses will stay saved."}
         </p>
         <p>{reset ? "You’ll get a new link to send to your group." : "You can create a new link later."}</p>
         <div className="row">

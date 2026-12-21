@@ -1,95 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AppView, blueprints, descriptions } from "./AppView";
+import { Home } from "./Gallery";
+import { Inbox, StaffWeek } from "./Team";
+import { ImportShifts } from "./ImportShifts";
+import { AppView, descriptions } from "./AppView";
 import { Details, Dialog, Field, field, Share, ShiftForm, type Appointment } from "./Dialogs";
-import { iso, openingDate } from "./schedule";
+import { iso, openingDate, localDay, range } from "./schedule";
 import { Brand, Icon } from "./icons";
-import { drafts, load, prefix, save, useLive, type Draft } from "./live";
-import { maxShifts, randomKey, type App, type Reply, type Shift } from "./model";
+import { load, prefix, save, storageError, useLive, type Draft } from "./live";
+import { maxShifts, type App, type Reply, type Shift } from "./model";
 import { DraftTools } from "./WebMCP/DraftTools";
-
-const storageError = "Fern couldn’t save this draft. Check that site storage is enabled and has space.";
-function Home() {
-  const [error, setError] = useState("");
-  const [saved] = useState(() => {
-    try {
-      return drafts().flatMap((id) => {
-        const d = load(id);
-        return d ? [{ id, title: d.app.title }] : [];
-      });
-    } catch {
-      return [];
-    }
-  });
-  function create(app: App) {
-    const id = randomKey();
-    try {
-      save(id, { owner: randomKey(), app, example: app.kind === "week" });
-      location.hash = "draft/" + id;
-    } catch {
-      setError(storageError);
-    }
-  }
-  return (
-    <div className="landing">
-      <header>
-        <Brand />
-        {!!saved.length && (
-          <a className="btn light" href="#apps">
-            My apps · {saved.length}
-          </a>
-        )}
-      </header>
-      <div className="intro">
-        <h1>Make a live app for your group.</h1>
-        <p>Choose a blueprint. Edit your private copy, then share one link.</p>
-      </div>
-      {error && <p role="alert">{error}</p>}
-      <div className="picks">
-        {blueprints.map(({ app, name, features }) => (
-          <article key={name} className={"pick " + app.kind + "Card"}>
-            <div className="stage" aria-hidden="true" inert>
-              <div className="mini">
-                <AppView app={app} samples />
-              </div>
-            </div>
-            <div className="features">
-              <h2>{name}</h2>
-              <ul>
-                {features.map((t) => (
-                  <li key={t}>
-                    <Icon name="check" />
-                    {t}
-                  </li>
-                ))}
-              </ul>
-              <button className="btn start" aria-label={"Use blueprint · " + name} onClick={() => create(app)}>
-                Use blueprint <Icon name="right" />
-              </button>
-            </div>
-          </article>
-        ))}
-      </div>
-      <p className="helper">
-        <Icon name="lock" />
-        Your draft stays in this browser until you approve it.
-      </p>
-      {!!saved.length && (
-        <section id="apps">
-          <h2>My apps</h2>
-          <div className="flex wrap">
-            {saved.map(({ id, title }) => (
-              <a key={id} className="btn light" href={"#draft/" + id}>
-                {title}
-                <Icon name="right" />
-              </a>
-            ))}
-          </div>
-        </section>
-      )}
-    </div>
-  );
-}
 
 function Message({ title, note }: { title: string; note: string }) {
   return (
@@ -104,7 +24,16 @@ function Message({ title, note }: { title: string; note: string }) {
 function Guest({ id, access }: { id: string; access: string }) {
   const live = useLive(id, access, true, true);
   const { view, busy } = live;
-  const [choice, setChoice] = useState<Reply["answer"] | "join">();
+  const [choice, setChoice] = useState<
+    Reply["answer"] | "join" | { slot: number; shift: Shift; edition: number }
+  >();
+  const [staffName, setStaffName] = useState(() => {
+    try {
+      return localStorage.getItem("fern.name." + id) ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [cursor, move] = useState<string>();
   useEffect(() => {
     document.title = !live.closed && view ? view.app.title + " · Fern" : "Fern";
@@ -115,6 +44,7 @@ function Guest({ id, access }: { id: string; access: string }) {
     );
   if (!view) return <Message title="Opening app…" note="Check your connection if this takes a while." />;
   const { app, replies, edition } = view;
+  const date = cursor ?? (app.kind === "week" ? openingDate(app.shifts) : iso(new Date()));
   const close = () => {
     setChoice(undefined);
     live.clear();
@@ -135,11 +65,23 @@ function Guest({ id, access }: { id: string; access: string }) {
         </span>
       </header>
       <div className={"manage " + app.kind + "-page"}>
+        {app.kind === "week" && (
+          <StaffWeek
+            title={app.title}
+            date={date}
+            name={staffName}
+            shifts={app.shifts}
+            requests={view.requests ?? []}
+            busy={busy}
+            request={(slot) => setChoice({ slot, edition, shift: app.shifts[slot]! })}
+            withdraw={(id) => void live.change({ action: "withdraw", id, edition })}
+          />
+        )}
         <AppView
           app={app}
           replies={replies}
           mine={mine}
-          cursor={cursor ?? (app.kind === "week" ? openingDate(app.shifts) : iso(new Date()))}
+          cursor={date}
           move={move}
           respond={respond}
           busy={busy}
@@ -147,11 +89,31 @@ function Guest({ id, access }: { id: string; access: string }) {
         {!choice && live.error && <p role="alert">{live.error}</p>}
       </div>
       {choice && (
-        <Dialog title={choice === "join" ? "Join the roster" : "Your RSVP · " + choice} close={close}>
+        <Dialog
+          title={
+            typeof choice === "object"
+              ? "Request a shift"
+              : choice === "join"
+                ? "Join the roster"
+                : "Your RSVP · " + choice
+          }
+          close={close}
+        >
           <p>
-            {choice === "join"
-              ? "Everyone with the link can see your name."
-              : "Only the host will see your reply."}{" "}
+            {typeof choice === "object" ? (
+              <>
+                <strong>
+                  {localDay(choice.shift.date).toLocaleDateString("en-US", { dateStyle: "medium" })} ·{" "}
+                  {range(choice.shift)}
+                </strong>
+                <br />
+                Only the organizer sees your request. Once approved, your name appears on the team schedule.
+              </>
+            ) : choice === "join" ? (
+              "Everyone with the link can see your name."
+            ) : (
+              "Only the host will see your reply."
+            )}{" "}
             Use this browser to change it later.
           </p>
           <form
@@ -159,16 +121,28 @@ function Guest({ id, access }: { id: string; access: string }) {
               e.preventDefault();
               const name = field(new FormData(e.currentTarget), "name");
               const result = await live.change(
-                choice === "join"
-                  ? { action: "join", name, edition }
-                  : { action: "rsvp", name, answer: choice, edition },
+                typeof choice === "object"
+                  ? { action: "request", slot: choice.slot, name, edition: choice.edition }
+                  : choice === "join"
+                    ? { action: "join", name, edition }
+                    : { action: "rsvp", name, answer: choice, edition },
               );
-              if (result) close();
+              if (result) {
+                if (typeof choice === "object") {
+                  setStaffName(name);
+                  try {
+                    localStorage.setItem("fern.name." + id, name);
+                  } catch {
+                    /* The request is already saved. */
+                  }
+                }
+                close();
+              }
             }}
           >
-            <Field name="name" label="Your name" max={32} />
+            <Field name="name" label="Your name" max={32} value={typeof choice === "object" ? staffName : ""} />
             <button className="btn green" disabled={busy}>
-              {choice === "join" ? "Join" : "Send RSVP"}
+              {typeof choice === "object" ? "Send request" : choice === "join" ? "Join" : "Send RSVP"}
             </button>
           </form>
           {live.error && <p role="alert">{live.error}</p>}
@@ -184,7 +158,7 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
     initial.app.kind === "week" ? openingDate(initial.app.shifts) : iso(new Date()),
   );
   const [review, setReview] = useState<number>();
-  const [panel, setPanel] = useState<"share" | "assistant" | "edit" | Appointment>();
+  const [panel, setPanel] = useState<"share" | "assistant" | "edit" | "import" | Appointment>();
   const [error, setError] = useState("");
   const live = useLive(id, draft.owner, false, !!draft.started);
   const { view, busy } = live;
@@ -202,7 +176,9 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
     window.addEventListener("storage", sync);
     return () => window.removeEventListener("storage", sync);
   }, [id]);
-  const { app } = draft;
+  // A live assignment can outlast the tab that approved it. Until a private
+  // edit starts, use the published schedule as the source of truth.
+  const app = draft.synced && view?.app.kind === "week" ? view.app : draft.app;
   const editing = review === undefined;
   const close = () => {
     setPanel(undefined);
@@ -212,7 +188,7 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
   const update = useCallback(
     (value: App) => {
       // Renaming a calendar keeps the example visible until the first schedule change.
-      const next = { ...draft, app: value, example: panel === "edit" && !!draft.example };
+      const next = { ...draft, synced: false, app: value, example: panel === "edit" && !!draft.example };
       if (value.kind === "week" && panel === "assistant") move(openingDate(value.shifts));
       try {
         save(id, next);
@@ -230,6 +206,8 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
     document.title = app.title + " · Fern";
   }, [app.title]);
 
+  if (draft.synced && draft.app.kind === "week" && !view && !live.closed)
+    return <Message title="Opening schedule…" note="Connecting to your latest published week." />;
   async function approve() {
     if (review === undefined) return;
     // Keep the key recoverable across reloads even if the response is lost.
@@ -241,7 +219,13 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
     }
     const result = await live.change({ action: "publish", app, edition: review });
     if (result) {
-      setDraft((current) => ({ ...current, started: true }));
+      const published = { ...next, app: result.app, synced: true };
+      setDraft(published);
+      try {
+        save(id, published);
+      } catch {
+        setError(storageError);
+      }
       setReview(undefined);
       setPanel("share");
     }
@@ -257,6 +241,8 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
         </>
       );
     if (draft.started && !live.online && !live.closed) return "Connecting to the published app…";
+    if (view?.requests?.length && draft.synced)
+      return "Approving a request immediately updates the shared schedule.";
     if (view?.link) return "Your changes stay private until you approve an update.";
     if (empty)
       return draft.example
@@ -326,20 +312,42 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
           <span>{guidance()}</span>
         </p>
         {!panel && warning && <p role="alert">{warning}</p>}
+        {editing &&
+          view?.app.kind === "week" &&
+          !!view.requests?.length &&
+          (draft.synced ? (
+            <Inbox
+              shifts={view.app.shifts}
+              requests={view.requests}
+              busy={busy}
+              decide={(action, id) => void live.change({ action, id, edition: view.edition })}
+            />
+          ) : (
+            <p className="pending-note">
+              You have pending requests. Publish your schedule changes to review them. Changing an open shift
+              clears its requests.
+            </p>
+          ))}
+        {!editing && app.kind === "week" && (
+          <StaffWeek title={app.title} date={cursor} shifts={app.shifts} name="" requests={[]} />
+        )}
         <AppView
           key={editing ? "editor" : "review"}
           app={app}
           cursor={cursor}
           move={move}
           replies={app.kind === "signup" ? (view?.replies ?? []) : []}
-          {...(editing && {
-            edit: () => setPanel("edit"),
-            shift: (date: string, old?: Appointment["old"], time?: string) => setPanel({ date, old, time }),
-          })}
+          {...(editing &&
+            !busy && {
+              edit: () => setPanel("edit"),
+              shift: (date: string, old?: Appointment["old"], time?: string) => setPanel({ date, old, time }),
+            })}
           samples={editing && empty && !!draft.example}
           {...(editing &&
+            !busy &&
             app.kind === "week" && {
               setShifts: (shifts: Shift[]) => update({ ...app, shifts }),
+              paste: () => setPanel("import"),
             })}
         />
         {editing && view && app.kind === "invite" && (
@@ -373,11 +381,13 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
               ? "Share your app"
               : panel === "assistant"
                 ? "Use your own assistant"
-                : panel === "edit"
-                  ? "Edit details"
-                  : panel.old
-                    ? "Edit shift"
-                    : "Add a shift"
+                : panel === "import"
+                  ? "Paste shifts"
+                  : panel === "edit"
+                    ? "Edit details"
+                    : panel.old
+                      ? "Edit shift"
+                      : "Add a shift"
           }
           close={close}
         >
@@ -391,11 +401,25 @@ function Editor({ id, initial }: { id: string; initial: Draft }) {
             />
           )}
           {panel === "assistant" && <DraftTools app={app} save={update} />}
+          {panel === "import" && app.kind === "week" && (
+            <ImportShifts
+              remaining={maxShifts - app.shifts.length}
+              add={(rows) => {
+                move(openingDate(rows));
+                update({
+                  ...app,
+                  shifts: app.shifts.concat(rows).sort((a, b) => a.date.localeCompare(b.date)),
+                });
+              }}
+            />
+          )}
           {panel === "edit" && <Details app={app} update={update} />}
           {typeof panel === "object" && app.kind === "week" && (
             <ShiftForm
               slot={panel}
               update={(value) => {
+                if (panel.old && !app.shifts.includes(panel.old))
+                  return setError("The schedule changed. Close this window and try again.");
                 const shifts = app.shifts.filter((s) => s !== panel.old);
                 if (value) {
                   if (shifts.length >= maxShifts)

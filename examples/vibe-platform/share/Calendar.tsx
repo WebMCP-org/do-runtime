@@ -1,4 +1,5 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
+import { TeamGrid } from "./Team";
 import { Icon } from "./icons";
 import { maxShifts, type Shift } from "./model";
 import {
@@ -18,7 +19,7 @@ import {
 } from "./schedule";
 import "./calendar.css";
 
-type View = "Week" | "Month" | "Agenda";
+type View = "Team" | "Week" | "Month" | "Agenda";
 type Edit = (date: string, old?: Shift, time?: string) => void;
 type Day = { date: string; shifts: Shift[] };
 interface Props {
@@ -29,6 +30,7 @@ interface Props {
   edit?: Edit | undefined;
   setShifts?: ((shifts: Shift[]) => void) | undefined;
   sample: boolean;
+  paste?: (() => void) | undefined;
 }
 const format = (date: string, options: Intl.DateTimeFormatOptions) =>
   localDay(date).toLocaleDateString("en-US", options);
@@ -201,14 +203,13 @@ function CopyWeek({ start, shifts, save }: { start: string; shifts: Shift[]; sav
   );
 }
 
-export function Calendar({ title, shifts, cursor, move, edit, setShifts, sample }: Props) {
-  const miniature = sample && !edit;
+export function Calendar({ title, shifts, cursor, move, edit, setShifts, sample, paste }: Props) {
   const [view, setView] = useState<View>(() =>
-    !miniature && matchMedia("(max-width: 740px)").matches ? "Agenda" : "Week",
+    matchMedia("(max-width: 740px)").matches ? "Agenda" : shifts.length || sample ? "Team" : "Week",
   );
   const [filter, setFilter] = useState("");
   const all = sample ? exampleWeek(cursor) : shifts;
-  const members = Array.from(new Set(all.map((s) => details(s).name))).sort();
+  const members = Array.from(new Set(all.filter((s) => !s.open).map((s) => details(s).name))).sort();
   const member = members.includes(filter) ? filter : "";
   const month = view === "Month";
   const start = monday(month ? monthStart(cursor) : cursor);
@@ -244,9 +245,8 @@ export function Calendar({ title, shifts, cursor, move, edit, setShifts, sample 
   return (
     <section className="sheet calendar">
       <div className="cal-head">
-        <span className="page-date" aria-hidden="true">
-          <b>{format(cursor, { month: "short" })}</b>
-          {dayNumber(cursor)}
+        <span className="alba" aria-hidden="true">
+          <i />
         </span>
         <div className="cal-name">
           <h1>{title}</h1>
@@ -276,6 +276,11 @@ export function Calendar({ title, shifts, cursor, move, edit, setShifts, sample 
             </select>
           </label>
         )}
+        {paste && (
+          <button className="btn light paste-btn" onClick={paste}>
+            Paste shifts
+          </button>
+        )}
         {edit && (
           <button className="btn green" onClick={() => editSlot?.(cursor)}>
             <Icon name="plus" />
@@ -295,7 +300,7 @@ export function Calendar({ title, shifts, cursor, move, edit, setShifts, sample 
         </button>
         <b aria-live="polite">{period}</b>
         <div className="modes">
-          {(["Week", "Month", "Agenda"] as const).map((mode) => (
+          {(["Team", "Week", "Month", "Agenda"] as const).map((mode) => (
             <button key={mode} aria-pressed={view === mode} onClick={() => setView(mode)}>
               {mode}
             </button>
@@ -328,7 +333,13 @@ export function Calendar({ title, shifts, cursor, move, edit, setShifts, sample 
           </button>
         </div>
       )}
-      {view === "Week" ? (
+      {view === "Team" ? (
+        <TeamGrid
+          dates={days.map((d) => d.date)}
+          shifts={days.flatMap((d) => d.shifts)}
+          edit={sample ? undefined : editSlot}
+        />
+      ) : view === "Week" ? (
         <Week days={days} edit={sample ? undefined : editSlot} />
       ) : month ? (
         <Month
