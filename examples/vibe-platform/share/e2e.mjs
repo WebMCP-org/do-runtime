@@ -39,6 +39,10 @@ async function publish(page, update = false) {
 async function control(page, action) {
   await click(page, action);
   await page.locator("dialog .caution").click();
+  // Wait for the owner to receive the new edition before a subsequent action
+  // or cleanup can attempt to revoke the same link.
+  if (action === "Disable link") await button(page, "Create new link").waitFor();
+  else await page.getByLabel("Guest link").waitFor();
 }
 async function tryExamples(host) {
   const requests = [];
@@ -398,11 +402,17 @@ try {
             headers: { authorization: "Bearer " + owner },
             body: JSON.stringify(data),
           });
-        const res = await send({ action: "read" });
-        if (!res.ok) continue;
-        const { link, edition } = await res.json();
-        if (link && !(await send({ action: "disable", edition })).ok)
-          throw new Error("Could not disable sample link");
+        const read = async () => {
+          const res = await send({ action: "read" });
+          if (res.status === 404) return {};
+          if (!res.ok) throw new Error("Could not check sample link (" + res.status + ")");
+          return res.json();
+        };
+        const { link, edition } = await read();
+        if (link) {
+          const res = await send({ action: "disable", edition });
+          if ((await read()).link) throw new Error("Sample link still active (" + res.status + ")");
+        }
       }
     });
   } finally {
