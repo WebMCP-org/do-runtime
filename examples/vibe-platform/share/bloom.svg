@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 106" fill="none" aria-hidden="true">
+<defs><g id="petals"><path fill="currentColor" d="M0-4C-22-43 20-43 0-4M3-2C28-40 48-6 3-2M4 2C48-2 29 39 4 2M0 4C22 43-21 43 0 4M-3 2C-31 40-48 2-3 2M-3-2C-47 1-26-40-3-2"/><circle r="9" fill="#f9bf43"/><circle r="4" fill="#7b4227"/></g></defs>
+<g stroke="#47744c" stroke-width="3" stroke-linecap="round"><path d="M148 99Q140 64 107 49M154 98Q158 77 212 56M150 100Q159 53 151 31M143 96Q104 76 62 79M158 97Q194 71 243 74"/></g>
+<path fill="#568558" d="M138 93q-49 1-54-26 39-7 54 26m5-5q-30-32-11-47 19 9 11 47m18-9q-4-34 29-47 5 33-29 47m1 14q41-34 60-15-3 19-60 15M75 77q-7-30-38-24 10 23 38 24m155-3q12-29 38-26-5 23-38 26"/>
+<use href="#petals" color="#e76144" transform="translate(151 35) rotate(-13) scale(.95)"/>
+<use href="#petals" color="#fa993c" transform="translate(96 44) rotate(9) scale(.76)"/>
+<use href="#petals" color="#e87583" transform="translate(210 48) rotate(-12) scale(.86)"/>
+<use href="#petals" color="#a88cc8" transform="translate(54 78) scale(.49)"/>
+<use href="#petals" color="#f29044" transform="translate(246 77) scale(.5)"/>
+</svg>

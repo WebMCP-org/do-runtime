@@ -5,6 +5,7 @@ Keep the code, terminal and Cloudflare controls available under Advanced.
 
 ## Verified in this branch
 
+- [x] [Share three reviewed blueprints](share/README.md) by link. Test concurrent signups, private RSVPs, read-only shifts, republishing and revocation with guests online.
 - [x] Pick a blueprint without a prompt. Save a favorite, customize a rota and export an approved week. A shared blueprint starts with fresh answers.
 - [x] Play High ground across two browsers, reload the winning position and confirm a third browser at a different table stays independent.
 - [x] Start a signup sheet, keep a reply list and run a waitlist with no account.
