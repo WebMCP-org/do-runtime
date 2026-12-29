@@ -69,7 +69,13 @@ The relay is off by default. Its origin filter limits websites. Only connect tru
 Worker on Studio’s origin, with browser storage and network capabilities. Projects share this origin.
 A connected agent can read, edit and execute project code. Keep credentials out of the workspace.
 
-The terminal and the single WebMCP tool `bash({ script, cwd? })` use the same command runner.
+For a coding agent or files on your computer, pair the [Artifact CLI](../artifact/README.md)
+under **Customize → Local CLI**. Use `artifact cp` to move source and binary files in either
+direction. **Disconnect CLI** or reload to stop access. The CLI also supports MCP over stdio.
+
+The terminal, CLI and WebMCP tool `bash({ script, cwd?, stdin? })` use the same command runner.
+Use `list_assets` to see available files. In React, import a URL with
+`import logo from "/assets/logo.png"` or read bytes with `fetch("/assets/map.bin")`.
 Run `cat AGENTS.md` in `/project`. The shell mounts a [short guide](guide/AGENTS.md) with the
 installed versions and optional UI, Agent and hosting recipes. These files never enter the app
 database or ZIP. Try this patch in the original guestbook.
@@ -140,12 +146,15 @@ to verify two players and a separate table. Set
 `VITE_GAME_HOST=http://localhost:8792/` when starting or building Fern to show it under **Share**.
 
 **Export** downloads the original files plus a built frontend, Wrangler config and SQLite migration.
+All active assets go into `public/assets/`, including unused files. Remove private files before sharing.
 Unzip, run `pnpm install` and `pnpm exec wrangler deploy --dry-run`. Check the generated Worker
 name before running `pnpm exec wrangler deploy`.
 
 **Deploy** on a configured host creates a new public Worker with a new database for every successful
 authorization. The boards seed sample entries and allow anyone with the address to add or
-remove entries. Use sample data until you add access controls. Local rows stay local. The browser stores the build in this tab for the redirect.
+remove entries. Use sample data until you add access controls. Local rows stay local. The browser
+stages the approved build in Cache Storage during authorization. Studio limits this flow to 16 MiB
+including public assets. Use Export for larger projects. Cloudflare’s plan limits still apply.
 The [publishing Worker](publish/index.ts) checks the origin, OAuth state and snapshot digest, exchanges
 the code, uploads the modules and requests revocation. The token never enters project code.
 The private client works only for members of its Cloudflare account.

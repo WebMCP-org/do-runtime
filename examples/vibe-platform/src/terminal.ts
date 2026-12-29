@@ -1,6 +1,6 @@
-import type { Invocation, Result, Script } from "./worker/terminal";
+import type { Invocation, Result } from "./worker/terminal";
+import type { Report, Script } from "../../artifact/src/contract";
 
-export type Report = Omit<Result, "changes"> & { changed: string[] };
 type Run = (input: Script, signal?: AbortSignal) => Promise<Report>;
 
 export async function runShell(input: Invocation, signal?: AbortSignal): Promise<Result> {

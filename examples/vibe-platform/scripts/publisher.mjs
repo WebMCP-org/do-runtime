@@ -6,11 +6,12 @@ import { Miniflare } from "miniflare";
 
 // Exercise the real publishing Worker. Replace only the outbound Cloudflare
 // API, then boot its actual multipart upload in a second workerd isolate.
-export async function testPublisher(page, verify = verifyGuestbook) {
+export async function testPublisher(page, verify = verifyGuestbook, assets = {}) {
   const origin = new URL(page.url()).origin;
   const root = fileURLToPath(new URL("../.wrangler/publisher", import.meta.url));
   let upload,
     challenge,
+    exchanges = 0,
     revoked = false;
   const sources = {};
   for (const name of await readdir(root)) {
@@ -23,6 +24,7 @@ export async function testPublisher(page, verify = verifyGuestbook) {
   async function cloudflare(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/oauth2/token") {
+      exchanges++;
       const params = new URLSearchParams(await request.text());
       assert.equal(createHash("sha256").update(params.get("code_verifier")).digest("base64url"), challenge);
       return Response.json({ access_token: "test-token" });
@@ -61,9 +63,10 @@ export async function testPublisher(page, verify = verifyGuestbook) {
     });
     await page.locator("#publish").click();
     await page.locator("#authorize button").waitFor();
+    if (Object.keys(assets).length) assert.match(await page.locator("#deployStatus").innerText(), /\/assets/);
     const digest = await page.locator("#authorize input").inputValue();
-    const project = await page.evaluate(() => sessionStorage.getItem("studio:deploy"));
-    await page.locator("#deployment").getByRole("button", { name: "Close" }).click();
+    const staging = await page.evaluate(() => sessionStorage.getItem("studio:deploy"));
+    assert.ok(staging && staging.length < 128, "Only the reference to the approved build belongs in tab storage");
     const start = await publisher.dispatchFetch(origin + "/publish/start", {
       method: "POST",
       redirect: "manual",
@@ -76,17 +79,61 @@ export async function testPublisher(page, verify = verifyGuestbook) {
     assert.equal(params.get("code_challenge_method"), "S256");
     challenge = params.get("code_challenge");
     const cookie = start.headers.get("set-cookie").split(";")[0];
-    const finish = (text, state = params.get("state")) =>
-      publisher.dispatchFetch(origin + "/publish/finish", {
-        method: "POST",
-        headers: { origin, cookie, "content-type": "application/json" },
-        body: JSON.stringify({ state, project: text, code: "test" }),
+    // Open the real callback without navigating the editor away from its test.
+    const opened = page.waitForEvent("popup");
+    await page.evaluate(() => {
+      window.open("about:blank");
+    });
+    const callback = await opened;
+    try {
+      const endpoint = origin + "/publish/callback";
+      await callback.route(endpoint + "**", async (route) => {
+        const html = await publisher.dispatchFetch(endpoint);
+        await route.fulfill({ headers: Object.fromEntries(html.headers), body: await html.text() });
       });
-    assert.equal((await finish(project, "wrong")).status, 403);
-    assert.equal((await finish("{}")).status, 403);
-    assert.equal(upload, undefined);
-    const result = await finish(project);
-    assert.equal(result.status, 200, await result.text());
+      const finish = origin + "/publish/finish";
+      const submit = (request, body) =>
+        publisher.dispatchFetch(finish, {
+          method: "POST",
+          headers: { origin, cookie, "content-type": request.headers()["content-type"] },
+          body,
+        });
+      await callback.route(finish, async (route) => {
+        const request = route.request();
+        const response = await submit(request, request.postDataBuffer());
+        await route.fulfill({
+          status: response.status,
+          contentType: "application/json",
+          body: await response.text(),
+        });
+      });
+      const submitted = callback.waitForResponse(finish);
+      await callback.goto(endpoint + "?code=test&state=" + params.get("state"));
+      const result = await submitted;
+      assert.equal(result.status(), 200, await result.text());
+      await callback.locator("#app").waitFor();
+      assert.equal(await callback.evaluate((path) => caches.match(path).then(Boolean), staging), false);
+
+      // Replay the same request with a single byte changed. The consent must
+      // bind every asset as well as the code before we exchange any token.
+      const request = result.request();
+      const changed = request.postDataBuffer();
+      const rejectChange = async (value) => {
+        const position = changed.indexOf(value);
+        assert.notEqual(position, -1);
+        changed[position] ^= 1;
+        assert.equal((await submit(request, changed)).status, 403);
+        changed[position] ^= 1;
+      };
+      await rejectChange(params.get("state"));
+      await rejectChange('"actor":');
+      const sample = Object.values(assets).find((bytes) => bytes.length);
+      if (sample) await rejectChange(sample);
+      assert.equal(exchanges, 1);
+    } finally {
+      await callback.close();
+      await page.locator("#deployment").getByRole("button", { name: "Close" }).click();
+    }
     assert(revoked);
   } finally {
     await publisher.dispose();
@@ -97,7 +144,9 @@ export async function testPublisher(page, verify = verifyGuestbook) {
   assert.deepEqual(metadata.migrations.new_sqlite_classes, [binding.class_name]);
   const modules = {};
   for (const [path, file] of upload) {
-    if (path !== "metadata")
+    if (file.type === "application/octet-stream") {
+      modules[path] = { type: "data", contents: new Uint8Array(await file.arrayBuffer()) };
+    } else if (path !== "metadata")
       modules[path] = { type: file.type === "text/plain" ? "text" : "esm", contents: await file.text() };
   }
   const worker = new Miniflare({
@@ -115,6 +164,13 @@ export async function testPublisher(page, verify = verifyGuestbook) {
     ],
   });
   try {
+    for (const [path, expected] of Object.entries(assets)) {
+      const resource = await worker.dispatchFetch("https://fern.example.org" + path);
+      assert.equal(resource.status, 200, path);
+      assert.equal(resource.headers.get("x-content-type-options"), "nosniff");
+      if (path.endsWith(".bin")) assert.equal(resource.headers.get("content-type"), "application/octet-stream");
+      assert.deepEqual(new Uint8Array(await resource.arrayBuffer()), new Uint8Array(expected));
+    }
     await verify(worker, "https://fern.example.org");
   } finally {
     await worker.dispose();

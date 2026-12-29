@@ -110,6 +110,14 @@ dialog input, #request { color: var(--ink); background: var(--panel); border-rad
 #agents pre { padding: 10px; max-height: 180px; }
 #agents details { border-top: 1px solid var(--rule); }
 #agents summary { cursor: pointer; padding: 11px 0; }
+#pair { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+#pair label { display: block; flex: 1; min-width: 165px; }
+#pair input { display: block; margin-top: 4px; width: 100%; font-family: var(--mono); }
+#pair button, #unpair { min-height: 41px; }
+#pairStatus:empty { display: none; }
+#connect.paired { color: var(--accent); }
+#connect.paired::before { content: ""; height: 8px; width: 8px; border-radius: 50%; background: currentColor; }
+#artifact:has(#unpair:not([hidden])) :is(pre, p:first-of-type) { display: none; }
 #agents a { color: var(--accent); text-underline-offset: 3px; }
 #agents .notice, #relayStatus { font-size: 12px; margin-bottom: 8px; }
 #request { display: block; width: 100%; margin: 6px 0 10px; max-height: 135px; }

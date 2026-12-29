@@ -69,13 +69,23 @@
     <textarea id="request" rows="3" maxlength="3000" placeholder="What would you like to change?"></textarea>
     <button class="primary" id="copyRequest">Copy request</button>
     <p id="handoff" role="status"></p>
-    <details open><summary>ChatGPT or Codex</summary>
+    <details name="assistant" open><summary>ChatGPT or Codex</summary>
       <p>Use the desktop app’s built-in browser. If this is already open there, paste the request in chat. Apps stay in the browser where you create them. Check <a href="https://learn.chatgpt.com/docs/webmcp" target="_blank" rel="noreferrer">Site tools</a> in the address bar if it can’t see the app.</p>
     </details>
-    <details><summary>Rook or a browser assistant</summary>
+    <details name="assistant"><summary>Rook or a browser assistant</summary>
       <p>Open <a href="https://chromewebstore.google.com/detail/opojeelojlkcinlhkbahpcekdolfjmhi" target="_blank" rel="noreferrer">Rook in Chrome</a> or an assistant with WebMCP support on this tab. Paste the request in its chat and allow access to this page.</p>
     </details>
-    <details id="desktop"><summary>Claude Desktop or a local MCP client</summary>
+    <details name="assistant" id="artifact"><summary>Local CLI</summary>
+      <p>Run this in a trusted terminal. Local tools can read, edit and run this draft until you disconnect or reload.</p>
+      <pre id="pairCommand"></pre>
+      <form id="pair">
+        <label>Pairing code <input type="password" required autocomplete="off" spellcheck="false"></label>
+        <button class="primary">Pair this project</button>
+      </form>
+      <button id="unpair" hidden>Disconnect CLI</button>
+      <p id="pairStatus" role="status"></p>
+    </details>
+    <details name="assistant" id="desktop"><summary>Claude Desktop or a local MCP client</summary>
       <p>Set up the local relay once. In Claude Desktop, go to Settings → Developer → Edit Config. Merge the <code>fern</code> entry into <code>mcpServers</code> and restart Claude. Then enable the relay below.</p>
       <label>Port <input id="relayPort" type="number" min="1024" max="65535" value="9333" required></label>
       <pre id="relayConfig"></pre>

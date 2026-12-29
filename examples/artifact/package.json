@@ -1,0 +1,33 @@
+{
+  "name": "@mcp-b/artifact",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Work with a local artifact in a paired browser tab",
+  "bin": {
+    "artifact": "./dist/artifact.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "pnpm build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/server": "2.5.0",
+    "@msgpack/msgpack": "3.1.3",
+    "@types/node": "26.5.1",
+    "@types/ws": "8.18.2",
+    "capnweb": "0.12.0",
+    "esbuild": "0.28.2",
+    "ws": "8.23.3",
+    "zod": "4.6.4"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

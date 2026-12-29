@@ -1,4 +1,5 @@
 import { Bash, InMemoryFs } from "just-bash/browser";
+import type { Script, Report } from "../../../artifact/src/contract";
 import { applyPatch } from "./patch";
 import instructions from "../../guide/AGENTS.md?raw";
 import agent from "../../guide/agent.md?raw";
@@ -19,23 +20,15 @@ const guides = {
   "/guide/cloud.md": cloud,
 };
 
-export type Script = { script: string; cwd?: string };
 export type Source = Record<string, string>;
 export type Invocation = Script & { files: Source; kind?: string };
-export type Result = {
-  stdout: string;
-  stderr: string;
-  exitCode: number;
-  changes: Record<string, string | null>;
-};
+export type Result = Omit<Report, "changed"> & { changes: Record<string, string | null> };
 
 const ROOT = "/project";
-const output = (text: string) =>
-  text.length > 64_000 ? text.slice(0, 64_000) + "\n[output truncated]" : text;
 
 // Fresh shell per command. No host paths, network, package installation or credentials.
 // Only successful text changes under /project can return to the workspace actor.
-export async function execute({ files, script, kind, cwd = ROOT }: Invocation): Promise<Result> {
+export async function execute({ files, script, stdin, kind, cwd = ROOT }: Invocation): Promise<Result> {
   files = { ...files, ...guides };
   if (kind === "restaurant") files["/guide/blueprint.md"] = restaurant;
   if (kind === "game")
@@ -49,7 +42,7 @@ export async function execute({ files, script, kind, cwd = ROOT }: Invocation): 
   if ((dir !== ROOT && !dir.startsWith(ROOT + "/")) || !(await fs.stat(dir)).isDirectory)
     throw new Error("Choose a directory in /project");
   const shell = new Bash({ fs, cwd: dir, customCommands: [applyPatch] });
-  const { stdout, stderr, exitCode } = await shell.exec(script, { rawScript: true });
+  const { stdout, stderr, exitCode } = await shell.exec(script, { rawScript: true, stdin });
   const changes: Result["changes"] = {};
   if (!exitCode) {
     const paths = new Set(fs.getAllPaths());
@@ -74,5 +67,5 @@ export async function execute({ files, script, kind, cwd = ROOT }: Invocation): 
   }
   if (Object.keys(changes).some((key) => key.startsWith("/guide/") || key === "/AGENTS.md"))
     throw new Error("AGENTS.md and guide/ are read-only.");
-  return { stdout: output(stdout), stderr: output(stderr), exitCode, changes };
+  return { stdout, stderr, exitCode, changes };
 }

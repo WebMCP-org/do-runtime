@@ -15,6 +15,8 @@ import { testPublisher } from "./publisher.mjs";
 import { testGallery } from "./gallery.mjs";
 import { testSchedule, testGame } from "./blueprints.mjs";
 import { testRelay } from "./relay.mjs";
+import { testArtifact } from "./artifact.mjs";
+import { testAssets } from "./assets.mjs";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -77,6 +79,7 @@ async function extractStoreZip(bytes, directory) {
 }
 
 await mkdir(path.join(root, "dist"), { recursive: true });
+await execFileAsync(process.execPath, ["build.mjs"], { cwd: path.join(root, "../artifact") });
 await execFileAsync("pnpm", ["build:publisher"], { cwd: root });
 await execFileAsync(
   "pnpm",
@@ -362,6 +365,14 @@ try {
     if (state.visits !== 1) throw new Error(`user agent state after reload is ${String(state.visits)}`);
   });
 
+  let assets;
+  if (server) await step("OPFS uploads survive reload, cancellation and concurrent writes", () =>
+    testAssets(browser, home),
+  );
+  await step("CLI, WebMCP and MCP share one revocable draft and stream binary assets", async () => {
+    assets = await testArtifact(page);
+  });
+
   await step("Export preserves server bytes and passes wrangler deploy --dry-run", async () => {
     const style = await bash(`echo '@import "tailwindcss";
 @theme static { --color-orchid: #b071c0; }
@@ -374,6 +385,9 @@ h1 { @apply text-orchid; }' > src/style.css`);
     if (archivePath === null) throw new Error("Playwright did not retain the export download");
     exportDirectory = await mkdtemp(path.join(tmpdir(), "vibe-export-"));
     await extractStoreZip(await readFile(archivePath), exportDirectory);
+    for (const [name, bytes] of Object.entries(assets)) {
+      assert(bytes.equals(await readFile(path.join(exportDirectory, "public", name))));
+    }
     assert.match(await readFile(path.join(exportDirectory, "public/app.js"), "utf8"), /--color-orchid/);
     const exportedAgent = await readFile(path.join(exportDirectory, "server/agent.ts"), "utf8");
     if (exportedAgent !== agentSourceForExport) {
@@ -504,7 +518,7 @@ PATCH`);
   });
 
   await step("the PKCE publisher validates the snapshot and uploads a runnable Worker", () =>
-    testPublisher(page),
+    testPublisher(page, undefined, assets),
   );
 
   await step("gallery starters persist independently and an assistant builds a custom app", () =>
