@@ -470,6 +470,20 @@ class MyAgent extends Agent {
 
 Serve the document at that URL. `provider.clientMetadataDocument` returns its JSON: `client_id` is the URL and `redirect_uris` holds the callback URL. The authorization server checks every redirect URI against the document, so pass a fixed `callbackPath` to `addMcpServer` rather than relying on the per-instance default.
 
+#### Pre-registered OAuth clients
+
+Some authorization servers offer neither dynamic client registration nor Client ID Metadata Documents: you register an OAuth app with them and get a client ID, and for a confidential client a secret. Pass those to `addMcpServer` as `oauthClient`, and register the callback URL as the app's redirect URI.
+
+```typescript
+await this.addMcpServer("crm", "https://mcp.crm.example/mcp", {
+  callbackHost: "https://my-app.example.com",
+  callbackPath: "/mcp-callback",
+  oauthClient: { clientId: "my-registered-app", clientSecret: secret }
+});
+```
+
+The agent authorizes as that client and never tries to register. Leave `clientSecret` out for a public client. The client is stored when the server is first added, so call `removeMcpServer()` before adding the server again with a different one.
+
 ## Using MCP Capabilities
 
 Once connected, access the server's capabilities:
@@ -767,6 +781,7 @@ async addMcpServer(
       headers?: HeadersInit;
       type?: "sse" | "streamable-http" | "auto"; // default: "auto"
     };
+    oauthClient?: { clientId: string; clientSecret?: string }; // an OAuth app registered ahead of time
     retry?: RetryOptions; // retry options for connection/reconnection
   }
 ): Promise<
@@ -836,7 +851,8 @@ type MCPServer = {
     | "connecting"
     | "connected"
     | "discovering"
-    | "failed";
+    | "failed"
+    | "not-connected"; // stored, with no connection in this wake
   error: string | null;
   instructions: string | null;
   capabilities: ServerCapabilities | null;

@@ -287,6 +287,7 @@ export class McpIntegrationAgent extends Agent {
       name?: string;
       transport?: "auto" | "streamable-http" | "sse";
       headers?: Record<string, string>;
+      oauthClient?: { clientId: string; clientSecret?: string };
       /** Quick connect attempts; one by default. */
       maxAttempts?: number;
     }
@@ -296,6 +297,7 @@ export class McpIntegrationAgent extends Agent {
         callbackHost: options.callbackHost,
         agentsPrefix: options.agentsPrefix,
         id: options.id,
+        oauthClient: options.oauthClient,
         retry: { maxAttempts: options.maxAttempts ?? 1 },
         transport: {
           type: options.transport ?? "auto",
