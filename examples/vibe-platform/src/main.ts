@@ -37,9 +37,12 @@ import {
   createIcons,
 } from "lucide";
 import { inspector, previewPicker } from "./inspect";
-import { connectTerminal, runShell, type Report } from "./terminal";
-import type { Script, Source } from "./worker/terminal";
+import { connectTerminal, runShell } from "./terminal";
+import type { Source } from "./worker/terminal";
+import { display, type Script, type Report } from "../../artifact/src/contract";
 import { registerWorkspace } from "./WebMCP";
+import { AssetStore } from "./assets";
+import { notify, setupPairing } from "./pairing";
 import { rolldown } from "@rolldown/browser";
 import { newMessagePortRpcSession, RpcTarget, type RpcStub } from "capnweb";
 import { browserStorageSummary, holdExclusiveBrowserHost } from "../../platform-shims/browser-storage";
@@ -212,6 +215,17 @@ async function listFiles(): Promise<string[]> {
   return paths;
 }
 const readProject = async (): Promise<Source> => JSON.parse(await doText("GET", "/project"));
+const assets = new AssetStore(project, doText, async (change) => {
+  notify(change);
+  // A preview failure must not turn a committed upload into a failed transfer.
+  try {
+    if (editor) await refreshFiles();
+    if (agent) await rebuild();
+  } catch (error) {
+    status.textContent = "Saved · build failed";
+    log(String(error), true);
+  }
+});
 const readFile = (path: string): Promise<string> => doText("GET", filePath(path));
 
 // ---------------------------------------------------------------------------
@@ -235,11 +249,21 @@ function resolveRelative(base: string, relative: string): string {
 
 declare const __PREVIEW_MODULES__: Record<string, string>;
 
-async function bundleWorkspace(entry: string, external: string[], iifeName?: string): Promise<string> {
+async function bundleWorkspace(
+  entry: string, external: string[], { iifeName, preview }: { iifeName?: string; preview?: boolean } = {},
+): Promise<string> {
   // Resolve modules and Tailwind classes from the same snapshot.
   const files = await readProject();
   const modules = new Map<string, string>();
   if (entry === ENTRY) {
+    // The sandbox needs object URLs owned by its opaque origin. Published
+    // apps can reference their own public files directly.
+    for (const { path } of await assets.list()) {
+      const url = JSON.stringify(path);
+      modules.set(path, preview
+        ? `export default URL.createObjectURL(await (await fetch(${url})).blob());`
+        : `export default ${url};`);
+    }
     for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
       modules.set(`/deps/${name}.cjs`, text);
     if (kind === "game") {
@@ -261,12 +285,15 @@ async function bundleWorkspace(entry: string, external: string[], iifeName?: str
           const absolute = source.startsWith("/")
             ? source
             : resolveRelative(dirname(importer ?? "/"), source);
+          if (absolute.startsWith("/assets/") && modules.has(absolute)) return absolute;
           for (const extension of RESOLVE_EXTENSIONS) {
             if (Object.hasOwn(files, absolute + extension)) return absolute + extension;
           }
           throw new Error(`cannot resolve ${source} from ${importer ?? "the entry"}`);
         },
-        load: (id: string) => modules.get(id) ?? files[id],
+        load: (id: string) => id.startsWith("/assets/")
+          ? { code: modules.get(id)!, moduleType: "js" }
+          : modules.get(id) ?? files[id],
       },
     ],
   });
@@ -340,7 +367,7 @@ async function restartAgent(initial = false): Promise<void> {
   // A normal replacement closes SQLite and pauses the VFS before termination.
   // A crashed/reloaded worker cannot acknowledge teardown, so installPool waits for its release.
   await stopAgent();
-  const source = await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS, AGENT_MODULE);
+  const source = await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS, { iifeName: AGENT_MODULE });
   const nextWorker = new Worker(new URL("./worker/agent.worker.ts", import.meta.url), {
     type: "module",
     name: project,
@@ -395,17 +422,18 @@ function renderPreview(code: string): void {
   addEventListener("error", (e) => parent.postMessage({ preview: String(e.message) }, ${parentOrigin}));
   addEventListener("unhandledrejection", (e) => parent.postMessage({ preview: String(e.reason) }, ${parentOrigin}));
 
-  // The opaque preview gets one capability: /api/* requests. A transferred
-  // MessagePort is the reply channel for exactly one request.
+  // Only app routes and read-only project assets cross this bridge.
+  // A transferred MessagePort is the reply channel for exactly one request.
   const nativeFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = async (input, init) => {
     const raw = input instanceof Request ? input.url : String(input);
-    const path = raw.startsWith("/api/")
+    const local = path => path.startsWith("/api/") || path.startsWith("/assets/");
+    const path = local(raw)
       ? raw
       : (() => {
           try {
             const url = new URL(raw);
-            return url.hostname === "preview.invalid" && url.pathname.startsWith("/api/")
+            return (url.hostname === "preview.invalid" || url.origin === ${parentOrigin}) && local(url.pathname)
               ? url.pathname + url.search
               : null;
           } catch { return null; }
@@ -482,7 +510,7 @@ function isPreviewApiRequest(value: unknown): value is PreviewApiRequest {
     typeof value.method === "string" &&
     "path" in value &&
     typeof value.path === "string" &&
-    value.path.startsWith("/api/") &&
+    (value.path.startsWith("/api/") || value.path.startsWith("/assets/")) &&
     "headers" in value &&
     Array.isArray(value.headers) &&
     value.headers.every(
@@ -499,6 +527,8 @@ function isPreviewApiRequest(value: unknown): value is PreviewApiRequest {
 async function forwardPreviewApi(value: unknown, port: MessagePort): Promise<void> {
   try {
     if (!isPreviewApiRequest(value)) throw new Error("invalid /api bridge request");
+    if (value.path.startsWith("/assets/"))
+      return port.postMessage(await assets.preview(value.method, value.path));
     if (agent === undefined) throw new Error("the user agent is not running");
     const response = await agent.request({
       method: value.method,
@@ -527,9 +557,10 @@ let selectedPath = ENTRY;
 
 async function refreshFiles() {
   const paths = await listFiles();
+  const files = new Map((await assets.list()).map((asset) => [asset.path, asset]));
   fileList.replaceChildren();
   let folder = "";
-  for (const path of paths) {
+  for (const path of [...paths, ...files.keys()]) {
     const [, name, ...parts] = path.split("/");
     if (name && folder !== name) {
       folder = name;
@@ -538,11 +569,14 @@ async function refreshFiles() {
       fileList.append(group);
     }
     const button = document.createElement("button");
-    button.append(createElement(FileCode), parts.join("/"));
-    button.title = path;
+    const asset = files.get(path);
+    button.append(createElement(asset ? Download : FileCode), parts.join("/"));
+    button.title = asset ? `Download ${path} · ${asset.size} bytes` : path;
     button.dataset.path = path;
     button.ariaCurrent = String(path === selectedPath);
     button.addEventListener("click", () => {
+      if (asset) return void withBusy("downloading", async () =>
+        download(await assets.read(asset), parts.at(-1)!));
       if (editor?.dirty && !confirm("Discard unsaved changes?")) return;
       void withBusy("opening", () => openFile(path));
     });
@@ -564,7 +598,7 @@ async function openFile(path: string): Promise<void> {
 /** Bundle, render, and report. The status line is what the e2e watches. */
 async function rebuild(): Promise<void> {
   const started = performance.now();
-  const code = await build();
+  const code = await bundleWorkspace(ENTRY, [], { preview: true });
   const elapsed = Math.round(performance.now() - started);
   renderPreview(code);
   document.body.classList.add("ready");
@@ -639,8 +673,11 @@ Use sample data until you have added access controls. Local database rows are no
     null,
     2,
   )}\n`;
+  const binary = await Promise.all((await assets.snapshot()).map(async ({ path, file }): Promise<ZipEntry> =>
+    ["public" + path, new Uint8Array(await file.arrayBuffer())]));
   const bytes = storeZip([
     ...sources,
+    ...binary,
     ["worker.ts", exportedWorker(agentClassName)],
     ["public/index.html", publicHtml],
     ["public/app.js", app],
@@ -648,14 +685,18 @@ Use sample data until you have added access controls. Local database rows are no
     ["package.json", packageJson],
     ["README.md", readme],
   ]);
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/zip" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "vibe-platform.zip";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  download(new Blob([bytes], { type: "application/zip" }), "vibe-platform.zip");
   status.textContent = "exported vibe-platform.zip";
   log(`exported ${bytes.length} bytes; server sources unchanged`);
+}
+
+function download(file: Blob, name: string) {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 let busy = true;
@@ -745,6 +786,7 @@ publish.onclick = () =>
         server: await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS),
         app: await build(),
         html: publicHtml,
+        assets: await assets.snapshot(),
       };
     }),
   );
@@ -779,6 +821,7 @@ async function withBusy(what: string, run: () => Promise<void>): Promise<void> {
 
 async function save(changes: Record<string, string | null>, report?: Report) {
   await doText("PATCH", "/project", JSON.stringify(changes));
+  notify({ type: "saved", paths: Object.keys(changes) });
   // A build may fail after SQLite commits. Tell the caller what actually persisted.
   if (report) report.changed = Object.keys(changes);
   if (editor) {
@@ -792,6 +835,12 @@ async function save(changes: Record<string, string | null>, report?: Report) {
   document.body.classList.remove("ready");
   if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/"))) await restartAgent();
   await rebuild();
+}
+
+function checkEditable() {
+  if (document.querySelector("dialog[open]:not(#agents)")) throw new Error("Close the open dialog first.");
+  if (busy) throw new Error("Workspace busy. Retry when the current operation finishes.");
+  checkSaved();
 }
 
 function checkSaved() {
@@ -820,9 +869,7 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
   const previous = status.textContent;
   try {
     signal?.throwIfAborted();
-    if (document.querySelector("dialog[open]:not(#agents)")) throw new Error("Close the open dialog first.");
-    if (wasBusy) throw new Error("Workspace busy. Retry when the current operation finishes.");
-    checkSaved();
+    checkEditable();
     setBusy(true);
     status.textContent = "Running…";
     if (script === "help") report.stdout = help;
@@ -840,7 +887,7 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
       if (!agent) throw new Error("Agent is offline");
       const path = script.slice("project test ".length);
       const response = await agent.request({ method: "GET", url: AGENT_ORIGIN + path, headers: [] });
-      report.stdout = `${response.status} ${decoder.decode(response.body).slice(0, 64000)}`;
+      report.stdout = `${response.status} ${decoder.decode(response.body)}`;
       if (response.status >= 400) report.exitCode = 1;
     } else {
       const files = await readProject();
@@ -870,8 +917,8 @@ async function run(input: Script, signal?: AbortSignal): Promise<Report> {
       setBusy(false);
     }
   }
-  if (report.stdout) print(report.stdout.trimEnd());
-  if (report.stderr) print(report.stderr.trimEnd());
+  if (report.stdout) print(display(report.stdout).trimEnd());
+  if (report.stderr) print(display(report.stderr).trimEnd());
   if (report.changed.length) print(`Saved ${report.changed.join(", ")}`);
   if (report.exitCode) print(`Exit ${report.exitCode}`);
   return report;
@@ -904,8 +951,17 @@ async function boot(): Promise<void> {
   setBusy(false);
   connectTerminal(run);
   setupAssistant(project);
+  setupPairing(assets, run, async (commit) => {
+    checkEditable();
+    setBusy(true);
+    try {
+      return await commit();
+    } finally {
+      setBusy(false);
+    }
+  });
   const agentStatus = $("#agentStatus");
-  void registerWorkspace(run)
+  void registerWorkspace(run, assets)
     .then((ready) => {
       agentStatus.textContent = ready ? "WebMCP · bash" : "WebMCP unavailable";
     })

@@ -1,5 +1,6 @@
 import agents from "../.wrangler/agents.txt";
-import { deploy, isSnapshot, type Snapshot } from "./worker";
+import { hash, maxSnapshotBytes, snapshotDigest } from "./snapshot";
+import { deploy, readSnapshot } from "./worker";
 
 type Env = { CLIENT_ID: string; ACCOUNT_ID: string; SUBDOMAIN: string };
 const oauth = "https://dash.cloudflare.com/oauth2/";
@@ -12,13 +13,6 @@ const headers = {
 };
 function session(value = "") {
   return `${cookie}=${value}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=${value ? 600 : 0}`;
-}
-async function hash(value: string) {
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "");
 }
 
 async function start(request: Request, client_id: string, redirect_uri: string) {
@@ -58,19 +52,27 @@ async function finish(request: Request, env: Env, redirect_uri: string) {
     ?.split(/;\s*/)
     .find((c) => c.startsWith(cookie + "="));
   const [state, verifier, digest] = stored?.slice(cookie.length + 1).split(".") ?? [];
-  if (!state || !verifier || !digest || request.headers.get("content-type") !== "application/json")
+  const multipart = request.headers.get("content-type")?.startsWith("multipart/form-data;");
+  if (!state || !verifier || !digest || !multipart)
     return reply({ error: "Deployment expired. Return to Studio and retry." }, 403);
-  const body = await request.json<{ state: string; code: string; project: string }>();
+  if (Number(request.headers.get("content-length")) > maxSnapshotBytes + 1024 * 1024)
+    return reply({ error: "Build too large for this publisher. Use Export instead." }, 413);
+  const body = await request.formData();
+  const code = body.get("code");
+  const manifest = body.get("project");
+  const parts = body.getAll("asset");
+  const files = parts.filter((part) => typeof part !== "string");
   if (
-    body.state !== state ||
-    typeof body.code !== "string" ||
-    typeof body.project !== "string" ||
-    body.project.length > 2_000_000 ||
-    (await hash(body.project)) !== digest
+    body.get("state") !== state ||
+    typeof code !== "string" ||
+    !code ||
+    typeof manifest !== "string" ||
+    files.length !== parts.length ||
+    (await snapshotDigest(manifest, files)) !== digest
   )
     return reply({ error: "The deployment no longer matches the approved project." }, 403);
-  const project = JSON.parse(body.project) as Partial<Snapshot>;
-  if (!isSnapshot(project)) return reply({ error: "Invalid build." }, 400);
+  const project = readSnapshot(manifest, files);
+  if (!project) return reply({ error: "Invalid build." }, 400);
 
   const client_id = env.CLIENT_ID;
   const exchange = await fetch(oauth + "token", {
@@ -78,7 +80,7 @@ async function finish(request: Request, env: Env, redirect_uri: string) {
     body: new URLSearchParams({
       client_id,
       redirect_uri,
-      code: body.code,
+      code,
       code_verifier: verifier,
       grant_type: "authorization_code",
     }),
@@ -140,7 +142,7 @@ export default {
       if (pathname === "/publish/finish") return await finish(request, env, redirect);
       return new Response(null, { status: 404 });
     } catch {
-      return new Response("Deployment request failed.", { status: 400, headers });
+      return Response.json({ error: "Deployment request failed." }, { status: 400, headers });
     }
   },
 } satisfies ExportedHandler<Env>;

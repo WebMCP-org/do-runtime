@@ -6,13 +6,20 @@ const projectName = sessionStorage.getItem("studio:return");
 if (projectName)
   document.querySelector('a[href="/"]').href = "/?project=" + encodeURIComponent(projectName);
 async function finish() {
-  const project = sessionStorage.getItem("studio:deploy");
-  sessionStorage.removeItem("studio:deploy");
-  if (!query.get("code") || !project) throw new Error("Deployment cancelled or expired.");
+  const key = "studio:deploy";
+  const path = sessionStorage.getItem(key);
+  sessionStorage.removeItem(key);
+  if (!path) throw new Error("Deployment cancelled or expired.");
+  const cache = await caches.open(key);
+  const staged = await cache.match(path);
+  await cache.delete(path);
+  if (!query.get("code") || !staged) throw new Error("Deployment cancelled or expired.");
+  const body = await staged.formData();
+  body.set("code", query.get("code"));
+  body.set("state", query.get("state"));
   const response = await fetch("/publish/finish", {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ code: query.get("code"), state: query.get("state"), project }),
+    body,
   });
   const result = await response.json();
   if (result.revoked === false) {

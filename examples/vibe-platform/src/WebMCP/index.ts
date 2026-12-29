@@ -1,25 +1,24 @@
 import { devDependencies } from "../../package.json";
 import { installWebMCP } from "@w3c/webmcp-polyfill";
-import type { Script } from "../worker/terminal";
-import type { Report } from "../terminal";
+import { bash, listAssets, toolReport, type Report, type Script } from "../../../artifact/src/contract";
+import type { AssetStore } from "../assets";
 
-export async function registerWorkspace(run: (input: Script, signal: AbortSignal) => Promise<Report>) {
+export async function registerWorkspace(run: (input: Script, signal: AbortSignal) => Promise<Report>, assets: AssetStore) {
   installWebMCP();
   if (!document.modelContext) return false;
   await document.modelContext.registerTool({
-    name: "bash",
-    description:
-      "Run just-bash in /project. Start with cat AGENTS.md for versioned React, Tailwind and Agent guidance. " +
-      "Use heredocs or apply_patch via stdin. Exit 0 saves src/ and server/ together and runs the app in this browser. " +
-      "No shell network, installs or deploy. Run project logs, project inspect or project test /api/path separately. Returns stdout, stderr, exitCode, changed.",
-    inputSchema: {
-      type: "object",
-      properties: { script: { type: "string", minLength: 1 }, cwd: { type: "string" } },
-      required: ["script"],
-      additionalProperties: false,
-    },
+    name: bash.name,
+    description: bash.description,
+    inputSchema: bash.inputSchema.toJSONSchema(),
     annotations: { readOnlyHint: false, untrustedContentHint: true },
-    execute: (input, { signal }) => run(input, signal),
+    execute: async (input, { signal }) => toolReport(await run(bash.inputSchema.parse(input), signal)),
+  });
+  await document.modelContext.registerTool({
+    name: listAssets.name,
+    description: listAssets.description,
+    inputSchema: listAssets.inputSchema.toJSONSchema(),
+    annotations: { readOnlyHint: true },
+    execute: () => assets.list(),
   });
   return true;
 }

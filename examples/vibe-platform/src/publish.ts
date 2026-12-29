@@ -1,10 +1,25 @@
-import type { Snapshot } from "../publish/worker";
+import { stage, type Snapshot } from "../publish/snapshot";
+
+const key = "studio:deploy";
+
+// An abandoned authorization can close the tab without a callback. Discard
+// those leftover snapshots on the next deployment, well past the 10 min cookie.
+async function store(form: FormData) {
+  const cache = await caches.open(key);
+  const now = Date.now();
+  for (const entry of await cache.keys()) {
+    if (Number(entry.url.split("/").at(-1)) < now) await cache.delete(entry);
+  }
+  const expires = now + 60 * 60 * 1000;
+  const path = `/publish/pending/${crypto.randomUUID()}/${expires}`;
+  await cache.put(path, new Response(form));
+  return { cache, path };
+}
 
 export async function reviewDeployment(name: string, snapshot: () => Promise<Snapshot>) {
   const dialog = document.querySelector<HTMLDialogElement>("#deployment")!;
   const status = dialog.querySelector("#deployStatus")!;
   const form = dialog.querySelector<HTMLFormElement>("#authorize")!;
-  const key = "studio:deploy";
   form.hidden = true;
   status.textContent = "Preparing a snapshot…";
   dialog.showModal();
@@ -16,19 +31,23 @@ export async function reviewDeployment(name: string, snapshot: () => Promise<Sna
       return;
     }
     const { subdomain } = await response.json();
-    const project = JSON.stringify(await snapshot());
-    if (project.length > 2_000_000)
-      throw new Error("Build too large for this publisher. Use Export instead.");
-    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(project));
+    const build = await snapshot();
+    const { digest, form: project } = await stage(build);
     if (!dialog.open) return;
-    form.querySelector("input")!.value = btoa(String.fromCharCode(...new Uint8Array(hash)))
-      .replaceAll("+", "-")
-      .replaceAll("/", "_")
-      .replaceAll("=", "");
-    sessionStorage.setItem(key, project);
+    const { cache, path } = await store(project);
+    if (!dialog.open) return void cache.delete(path);
+    dialog.onclose = () => {
+      if (sessionStorage.getItem(key) === path) sessionStorage.removeItem(key);
+      void cache.delete(path);
+    };
+    sessionStorage.setItem(key, path);
     sessionStorage.setItem("studio:return", name);
-    dialog.onclose = () => sessionStorage.removeItem(key);
-    status.textContent = `This private client requests Workers Admin access to create a new Worker under *.${subdomain}.workers.dev. Only members of the configured account can authorize. Review your saved code before continuing. Studio requests token revocation after each attempt.`;
+    form.querySelector("input")!.value = digest;
+    const count = build.assets.length;
+    const notice = count ? `This makes ${count} asset${count === 1 ? "" : "s"} in /assets public. ` : "";
+    status.textContent =
+      notice +
+      `Review your saved code before continuing. This private client requests Workers Admin access to create a new Worker under *.${subdomain}.workers.dev. Only account members can authorize. Studio requests token revocation after each attempt.`;
     form.hidden = false;
   } catch (error) {
     status.textContent = String(error);
