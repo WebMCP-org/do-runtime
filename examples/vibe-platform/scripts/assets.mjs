@@ -28,8 +28,9 @@ async function open(page, project = "asset-test", setup = null) {
       return text;
     };
     window.assets = new AssetStore(project, requestText);
+    return true;
   };
-  await page.evaluate(boot, { project, setup });
+  await page.waitForFunction(boot, { project, setup }, { timeout: 30_000 });
 }
 
 async function testUpgrade(page, home) {
@@ -52,16 +53,11 @@ async function testUpgrade(page, home) {
   ]);
   const url = new URL("/scripts/fixtures/legacy-uploads.ts", home).href;
   async function legacy(setup) {
-    await page.route(
-      "**/src/worker/workspace.ts*",
-      async (route) => {
-        const response = await page.request.get(url);
-        assert.equal(response.status(), 200);
-        await route.fulfill({ response });
-      },
-      { times: 1 },
-    );
+    // Disabling routing mid-import can strand parallel requests in Chromium.
+    const module = "**/src/worker/workspace.ts*";
+    await page.route(module, (route) => route.continue({ url }));
     await open(page, project, setup);
+    await page.unroute(module);
   }
   await legacy(JSON.stringify(rows));
   assert.deepEqual(await page.evaluate(() => assets.list()), [active]);
