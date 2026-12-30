@@ -422,7 +422,9 @@ await this.addMcpServer("crm", "https://mcp.crm.example/mcp", {
 });
 ```
 
-The agent authorizes as that client instead of registering one. Leave `clientSecret` out for a public client. If the server later rejects the client, the stored copy is dropped: remove the server and add it again.
+The agent authorizes as that client instead of registering one, and stays that client if its credentials are rejected. Leave `clientSecret` out for a public client. The secret goes to the authorization server the MCP server names, so pass one only for a server you trust.
+
+To change the secret, call `this.mcp.closeConnection(id)` and add the server again, which keeps its tokens: a server with an open connection keeps the credentials it was opened with.
 
 ### Custom OAuth Provider
 

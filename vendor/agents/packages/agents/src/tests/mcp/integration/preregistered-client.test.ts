@@ -1,7 +1,9 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import type { AddServerOutcome } from "../../agents/mcp-integration";
 import {
   connectAuthorized,
+  followCallback,
   newAgent,
   restartAgent,
   useOAuthMcpServer
@@ -10,6 +12,11 @@ import { CLIENT_ORIGIN, MCP_URL } from "./oauth-mcp-server";
 
 const server = useOAuthMcpServer();
 const clientId = "registered-ahead";
+
+function waiting(outcome: AddServerOutcome) {
+  if (outcome.state === "authenticating") return outcome;
+  throw new Error(`expected a link, got ${JSON.stringify(outcome)}`);
+}
 
 describe("An MCP server added with an OAuth client registered ahead of time", () => {
   it("authorizes as that client without registering one", async () => {
@@ -29,26 +36,60 @@ describe("An MCP server added with an OAuth client registered ahead of time", ()
     });
   });
 
-  it("asks the user as that client after a restart", async () => {
+  it("authorizes as that client, with its secret, after a restart", async () => {
     server.options.registrationStatus = 404;
+    server.options.tokenEndpointAuthMethods = ["client_secret_post"];
     server.options.up = false;
     const agent = await newAgent();
     await agent.connectServer(MCP_URL, {
       callbackHost: CLIENT_ORIGIN,
-      oauthClient: { clientId }
+      oauthClient: { clientId, clientSecret: "its-secret" }
     });
     const [id] = await agent.serverIds();
 
     const woken = await restartAgent(agent);
     server.options.up = true;
-    const reconnected = await woken.reconnect(id);
+    const { authUrl } = waiting(await woken.reconnect(id));
 
-    if (reconnected.state !== "authenticating") {
-      throw new Error(`expected a link, got ${JSON.stringify(reconnected)}`);
-    }
-    expect(new URL(reconnected.authUrl).searchParams.get("client_id")).toBe(
-      clientId
+    expect(await followCallback(server.authorize(authUrl))).toEqual({
+      authorized: true
+    });
+    expect(server.tokenRequests[0].get("client_id")).toBe(clientId);
+    expect(server.tokenRequests[0].get("client_secret")).toBe("its-secret");
+    expect(server.registrationAttempts()).toBe(0);
+  });
+
+  it("stays that client when its credentials are rejected, and says so", async () => {
+    // Registration is open here, and a rejected client must not turn to it.
+    const agent = await newAgent();
+    const added = waiting(
+      await agent.connectServer(MCP_URL, {
+        callbackHost: CLIENT_ORIGIN,
+        oauthClient: { clientId, clientSecret: "wrong" }
+      })
     );
+
+    server.options.tokenError = "invalid_client";
+    expect(await followCallback(server.authorize(added.authUrl))).toEqual({
+      authorized: false,
+      error: expect.stringContaining("invalid_client")
+    });
+
+    // A rejection while renewing a token asks the user again, as that client.
+    server.options.tokenError = undefined;
+    const again = waiting(await agent.reconnect(added.id));
+    expect(await followCallback(server.authorize(again.authUrl))).toEqual({
+      authorized: true
+    });
+    await agent.settle();
+    server.revokeAccessTokens();
+    server.options.tokenError = "invalid_client";
+    const called = await agent.callServerTool(added.id, "read");
+
+    expect(called).toMatchObject({
+      authorizationRequired: true,
+      authUrl: expect.stringContaining(`client_id=${clientId}&`)
+    });
     expect(server.registrationAttempts()).toBe(0);
   });
 
