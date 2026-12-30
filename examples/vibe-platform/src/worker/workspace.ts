@@ -3,8 +3,8 @@
  *
  * Nothing in this file knows that it is running in a browser. It imports
  * `DurableObject` from `cloudflare:workers` (aliased in `vite.config.ts` to the
- * runtime's own copy of that module), it reaches storage through
- * `ctx.storage.sql`, and it answers `fetch()`. The same class would run on
+ * runtime's own copy of that module), it uses SQLite for source files and
+ * asset metadata, and it answers `fetch()`. The same class would run on
  * Cloudflare unchanged.
  *
  * What the runtime is doing underneath, and why the code below is allowed to be
@@ -30,7 +30,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { upload } from "../../../artifact/src/contract";
-import { assetType } from "../asset-path";
+import { assetIndex } from "./asset-index";
 import agent from "../../starter/server/agent.ts?raw";
 import entry from "../../starter/src/main.tsx?raw";
 import app from "../../starter/src/App.tsx?raw";
@@ -43,8 +43,8 @@ import ideaAgent from "../../starter/idea-agent.ts?raw";
 import idea from "../../starter/idea.tsx?raw";
 import style from "../../starter/style.css?raw";
 
-// Blueprint folders mirror the editable project. Only source files go into
-// SQLite. Each guide stays outside the project and is mounted by the shell.
+// Blueprint folders mirror the editable project. Each guide stays outside
+// the project and is mounted by the shell.
 const sources = import.meta.glob<string>("../../starter/*/{src,server}/**/*.{ts,tsx,css}", {
   query: "?raw",
   import: "default",
@@ -90,6 +90,8 @@ export type WorkspaceEnv = { project: string; setup: string | null };
 type FileRow = { path: string; content: string };
 
 export class Workspace extends DurableObject<WorkspaceEnv> {
+  readonly #index;
+
   constructor(ctx: DurableObjectState, env: WorkspaceEnv) {
     super(ctx, env);
 
@@ -98,12 +100,7 @@ export class Workspace extends DurableObject<WorkspaceEnv> {
     this.ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content TEXT NOT NULL)",
     );
-    // Keep receipts even after removal. A recreated path must never reuse a revision.
-    this.ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS uploads (path TEXT NOT NULL, size INTEGER NOT NULL, type TEXT NOT NULL, " +
-        "operation TEXT UNIQUE NOT NULL, base INTEGER NOT NULL, revision INTEGER NOT NULL, " +
-        "active INTEGER NOT NULL, PRIMARY KEY(path, revision))",
-    );
+    this.#index = assetIndex(ctx.storage);
 
     // First boot only: an empty workspace gets the starter app. On every later
     // boot — including the one after a page reload, which is a fresh worker over
@@ -196,36 +193,23 @@ export class Workspace extends DurableObject<WorkspaceEnv> {
   }
 
   async #assets(request: Request, query: URLSearchParams) {
-    const sql = this.ctx.storage.sql;
-    const select = "SELECT path, size, type, operation, base, revision FROM uploads";
     const operation = query.get("operation");
     if (request.method === "GET") {
       const path = query.get("path");
-      if (operation !== null)
-        return Response.json(sql.exec(select + " WHERE operation = ?", operation).toArray()[0] ?? null);
-      if (path !== null)
-        return Response.json(sql.exec(select + " WHERE active AND path = ?", path).toArray()[0] ?? null);
-      return Response.json(sql.exec(select + " WHERE active ORDER BY path").toArray());
+      if (operation !== null) return Response.json(this.#index.receipt(operation) ?? null);
+      if (path !== null) return Response.json(this.#index.current(path) ?? null);
+      return Response.json(this.#index.list());
     }
     if (request.method === "DELETE") {
-      const result = sql.exec("UPDATE uploads SET active = 0 WHERE active AND operation = ?", operation);
-      return result.rowsWritten ? new Response(null, { status: 204 }) : refuse(409, "Stale asset revision");
+      return operation && this.#index.remove(operation)
+        ? new Response(null, { status: 204 })
+        : refuse(409, "Stale asset revision");
     }
     if (request.method !== "POST") return refuse(405, "GET, POST or DELETE only");
     const input = upload.safeParse(await request.json());
     if (!input.success) return refuse(400, "Invalid upload");
-    const { path, size, operation: id, revision: base } = input.data;
-    const type = assetType(path);
-    return this.ctx.storage.transactionSync(() => {
-      const [last] = sql.exec<{ active: number; revision: number }>(
-        "SELECT active, revision FROM uploads WHERE path = ? ORDER BY revision DESC LIMIT 1", path,
-      ).toArray();
-      if ((last?.active ? last.revision : 0) !== base) return refuse(409, "Stale asset revision");
-      const revision = (last?.revision ?? 0) + 1;
-      sql.exec("UPDATE uploads SET active = 0 WHERE active AND path = ?", path);
-      sql.exec("INSERT INTO uploads VALUES (?, ?, ?, ?, ?, ?, 1)", path, size, type, id, base, revision);
-      return Response.json({ path, size, type, operation: id, base, revision });
-    });
+    const asset = this.#index.commit(input.data);
+    return asset ? Response.json(asset) : refuse(409, "Stale asset revision");
   }
 
   /** Upsert. Called from the constructor's boot slice and from `PATCH /project`. */

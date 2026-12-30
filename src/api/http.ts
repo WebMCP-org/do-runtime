@@ -34,6 +34,8 @@
  * docs/decisions.md.
  */
 
+import type { ObjectBody, ObjectBucket } from "../util/object-bucket";
+
 /**
  * The `Body` mixin's consuming methods (`http.h`'s `Body` resource type). Each
  * one reads the whole stream, so each one is an await that has to resume gated.
@@ -104,7 +106,7 @@ function gateBlob(ctx: IoAwaiter, blob: Blob): Blob {
  * `clone()` is wrapped too. It returns a second body owner over a tee of the
  * same stream, and an unwrapped one would be the same hole one call further out.
  */
-function gateBody<T extends Request | Response>(ctx: IoAwaiter, value: T): T {
+function gateBody<T extends Request | Response | ObjectBody>(ctx: IoAwaiter, value: T): T {
   const bound = new Map<string | symbol, unknown>();
 
   return new Proxy(value, {
@@ -120,16 +122,16 @@ function gateBody<T extends Request | Response>(ctx: IoAwaiter, value: T): T {
         return gated;
       }
 
-      if (property === "clone") {
+      if (property === "clone" && "clone" in subject) {
         const clone = (): T => gateBody(ctx, subject.clone() as T);
         bound.set(property, clone);
         return clone;
       }
 
-      if ((BODY_CONSUMERS as readonly (string | symbol)[]).includes(property)) {
+      if (property in subject && (BODY_CONSUMERS as readonly (string | symbol)[]).includes(property)) {
         const consume = (...args: unknown[]): Promise<unknown> => {
           const result = (
-            subject[property as (typeof BODY_CONSUMERS)[number]] as (
+            Reflect.get(subject, property, subject) as (
               ...a: unknown[]
             ) => Promise<unknown>
           ).apply(subject, args);
@@ -163,6 +165,18 @@ export function gateRequestBody(ctx: IoAwaiter, request: Request): Request {
 /** Wrap an outbound response so consuming or streaming its body resumes gated. */
 export function gateResponseBody(ctx: IoAwaiter, response: Response): Response {
   return gateBody(ctx, response);
+}
+
+/** Bind host storage to an actor. Its reads include a second await for the object body. */
+export function gateObjectBucket(ctx: IoAwaiter, bucket: ObjectBucket): ObjectBucket {
+  return {
+    head: (...args) => ctx.awaitIo(bucket.head(...args)),
+    get: (...args) =>
+      ctx.awaitIo(bucket.get(...args).then((object) => object && gateBody(ctx, object))),
+    put: (...args) => ctx.awaitIo(bucket.put(...args)),
+    delete: (...args) => ctx.awaitIo(bucket.delete(...args)),
+    list: (...args) => ctx.awaitIo(bucket.list(...args)),
+  };
 }
 
 /**

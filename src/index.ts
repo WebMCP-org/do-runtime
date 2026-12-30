@@ -219,7 +219,7 @@ export {
 export { platformFetch, platformTimer, platformWebSocket } from "./api/platform";
 export type { AcceptedWebSocket, RawWebSocket, RehydratedWebSocket } from "./api/web-socket";
 export { ALREADY_ACCEPTED_MESSAGE, WebSocketRequestResponsePair } from "./api/web-socket";
-export { BYOB_READER_UNGATABLE_MESSAGE, gateRequestBody } from "./api/http";
+export { BYOB_READER_UNGATABLE_MESSAGE, gateObjectBucket, gateRequestBody } from "./api/http";
 /**
  * The transport, for the same reason the loader binding and the scheduler are
  * here: the hops a host owns are not something `createActorContainer` could

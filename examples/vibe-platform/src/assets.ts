@@ -1,3 +1,4 @@
+import { OpfsBucket } from "@mcp-b/do-runtime/backends/opfs-bucket";
 import { upload, type Upload, type Asset, type AssetChange } from "../../artifact/src/contract";
 import { assetType } from "./asset-path";
 import { projectSuffix } from "./wire";
@@ -7,7 +8,7 @@ type RequestText = (method: string, path: string, body?: string) => Promise<stri
 export class AssetStore {
   readonly #name: string;
   readonly #snapshots = new Set<string>();
-  #directory?: Promise<FileSystemDirectoryHandle>;
+  #bucket?: Promise<OpfsBucket>;
 
   constructor(
     project: string,
@@ -24,9 +25,21 @@ export class AssetStore {
     const dir = await root.getDirectoryHandle(this.#name, { create: true });
     const current = new Set((await this.list()).map((asset) => asset.operation));
     for await (const key of dir.keys()) {
-      if (!current.has(key)) await discard(dir, key);
+      if (!current.has(key)) await dir.removeEntry(key).catch(retryCleanup);
     }
-    return dir;
+    return new OpfsBucket(dir);
+  }
+
+  #objects() {
+    return (this.#bucket ??= this.#open());
+  }
+
+  // Unlinking an OPFS file invalidates open streams. Keep versions handed to
+  // previews, exports and downloads until the next exclusive project open.
+  async #discard(operation: string) {
+    if (this.#snapshots.has(operation)) return;
+    const bucket = await this.#objects();
+    await bucket.delete(operation).catch(retryCleanup);
   }
 
   async list(): Promise<Asset[]> {
@@ -70,23 +83,20 @@ export class AssetStore {
   async remove(path: string, revision: number, signal: AbortSignal) {
     const current = await this.stat(path);
     if (!current || current.revision !== revision) throw new Error("Stale asset revision");
-    const dir = await (this.#directory ??= this.#open());
+    await this.#objects();
     signal.throwIfAborted();
     await this.request("DELETE", "/assets?operation=" + current.operation);
-    if (!this.#snapshots.has(current.operation)) await discard(dir, current.operation);
+    await this.#discard(current.operation);
     await this.committed?.({ type: "removed", asset: current });
   }
 
   async read(asset: Asset): Promise<File> {
     const current = await this.stat(asset.path);
     if (!current || current.operation !== asset.operation) throw new Error("Stale asset revision");
-    // OPFS invalidates live File streams on unlink. Retain versions handed
-    // to a preview, export or download until the next exclusive project open.
     this.#snapshots.add(current.operation);
-    const dir = await (this.#directory ??= this.#open());
-    const entry = await dir.getFileHandle(current.operation);
-    const file = await entry.getFile();
-    if (file.size !== current.size) throw new Error("Unexpected asset size");
+    const bucket = await this.#objects();
+    const file = await bucket.getNativeFile(current.operation);
+    if (file?.size !== current.size) throw new Error("Missing or incomplete asset");
     return new File([file], current.path, { type: current.type });
   }
 
@@ -98,10 +108,10 @@ export class AssetStore {
     const parsed = upload.safeParse(input);
     if (!parsed.success) throw new Error("Invalid asset upload");
     const { operation, path, revision, size } = parsed.data;
-    const dir = await (this.#directory ??= this.#open());
+    const bucket = await this.#objects();
     // A retry must never open a committed file for writing, even when the first
     // stream and its retry arrive together. Different operations stream independently.
-    return navigator.locks.request(dir.name + ":" + operation, { signal }, async () => {
+    return navigator.locks.request(this.#name + ":" + operation, { signal }, async () => {
       const receipt = await this.receipt(operation);
       if (receipt) {
         await body.cancel();
@@ -112,11 +122,9 @@ export class AssetStore {
       const previous = await this.stat(path);
       if ((previous?.revision ?? 0) !== revision) throw new Error("Stale asset revision");
       signal?.throwIfAborted();
-      const entry = await dir.getFileHandle(operation, { create: true });
       let saved: Asset;
       try {
-        const sink = await entry.createWritable();
-        await body.pipeThrough(exactSize(size)).pipeTo(sink, { signal });
+        await bucket.put(operation, body.pipeThrough(exactSize(size), { signal }));
         signal?.throwIfAborted();
         // A commit is final even if its response is lost. Only delete a staged
         // file after the actor confirms it has no receipt.
@@ -124,13 +132,12 @@ export class AssetStore {
       } catch (error) {
         const receipt = await this.receipt(operation);
         if (!receipt) {
-          await discard(dir, operation);
+          await this.#discard(operation);
           throw error;
         }
         saved = receipt;
       }
-      if (previous && !this.#snapshots.has(previous.operation))
-        await discard(dir, previous.operation);
+      if (previous) await this.#discard(previous.operation);
       await this.committed?.({ type: "asset", asset: saved });
       return saved;
     });
@@ -140,8 +147,6 @@ export class AssetStore {
 function exactSize(remaining: number) {
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
-      // OPFS also accepts seek, truncate and write commands. Only stream bytes.
-      if (!(chunk instanceof Uint8Array)) throw new Error("Expected asset bytes");
       remaining -= chunk.byteLength;
       if (remaining < 0) throw new Error("Asset exceeds declared size");
       controller.enqueue(chunk);
@@ -152,10 +157,6 @@ function exactSize(remaining: number) {
   });
 }
 
-async function discard(dir: FileSystemDirectoryHandle, key: string) {
-  try {
-    await dir.removeEntry(key);
-  } catch (error) {
-    console.warn("Will retry asset cleanup next time the project opens", error);
-  }
+function retryCleanup(error: unknown) {
+  console.warn("Will retry asset cleanup next time the project opens", error);
 }

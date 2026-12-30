@@ -60,10 +60,12 @@ export interface WorkspaceRpc {
   request(wire: WireRequest): Promise<WireResponse>;
 }
 
+/** Export the same bindings that the currently running module requested. */
+export type AgentConfig = { className: string; useR2: boolean };
+
 /** What the dedicated user-actor worker exposes to the page. */
 export interface AgentRpc {
-  /** Compile/import/place the authored class and return its exported name. */
-  ready(): Promise<string>;
+  ready(): Promise<AgentConfig>;
   /** One `fetch()` event on the authored Durable Object. */
   request(wire: WireRequest): Promise<WireResponse>;
   /** Finish requests, close SQLite, and release the OPFS pool before replacement. */

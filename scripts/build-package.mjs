@@ -38,6 +38,7 @@ await build({
           root,
         ).pathname,
         "browser/async-hooks": new URL("src/browser/async-hooks.ts", root).pathname,
+        "backends/opfs-bucket": new URL("backends/opfs-bucket.ts", root).pathname,
         "backends/sqlite-wasm": new URL("backends/sqlite-wasm.ts", root).pathname,
         "backends/node-sqlite": new URL("backends/node-sqlite.ts", root).pathname,
         "cloudflare-workers": new URL("src/api/cloudflare-workers.ts", root).pathname,

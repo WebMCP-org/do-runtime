@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { browserHost } from "@mcp-b/do-runtime/vite";
@@ -34,21 +33,25 @@ const browserGlobals = {
   Buffer: [nodeStdlib.buffer, "Buffer"] as [string, string],
 };
 
-// Read the pinned production graph once at Vite startup. Rolldown in the tab
-// bundles these same modules into the preview, ZIP and deployed Worker.
-const resolve = createRequire(import.meta.url).resolve;
-const reactDOM = resolve("react-dom/package.json");
-function production(pkg: string, entry = pkg) {
-  const manifest = resolve(pkg + "/package.json", { paths: [reactDOM] });
-  return readFileSync(manifest.replace(/package\.json$/, `cjs/${entry}.production.js`), "utf8");
+// Bundle public entry points for the in-tab filesystem. Keep sibling
+// imports external so the app and both renderers share a single React.
+const ui = ["react", "react/jsx-runtime", "react-dom", "react-dom/client", "scheduler"];
+const game = ["three", "@react-three/fiber"];
+function previewModules(names: string[]) {
+  const modules: Record<string, string> = {};
+  for (const name of names) {
+    modules[name] = buildSync({
+      absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+      entryPoints: [name],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      minify: true,
+      external: [...ui, ...game],
+    }).outputFiles[0]!.text;
+  }
+  return modules;
 }
-const previewModules = {
-  react: production("react"),
-  "react/jsx-runtime": production("react", "react-jsx-runtime"),
-  "react-dom": production("react-dom"),
-  "react-dom/client": production("react-dom", "react-dom-client"),
-  scheduler: production("scheduler"),
-};
 
 const relayAssets = ["embed.js", "widget.html"].map(
   (name) =>
@@ -62,7 +65,7 @@ const relayAssets = ["embed.js", "widget.html"].map(
 
 export default defineConfig({
   define: {
-    __PREVIEW_MODULES__: JSON.stringify(previewModules),
+    __PREVIEW_MODULES__: JSON.stringify(previewModules(ui)),
     global: "globalThis",
     "process.env": "{}",
   },
@@ -70,30 +73,14 @@ export default defineConfig({
   // Both dev and production must carry its async context across awaits.
   plugins: [
     {
-      // Keep 3D out of the gallery and every non-game app. Share React with
-      // the preview renderer to avoid loading a second copy of its hooks.
+      // Keep 3D out of the gallery and every non-game app.
       name: "fern-3d",
       resolveId(id) {
         if (id === "virtual:fern-3d") return "\0" + id;
       },
       load(id) {
         if (id !== "\0virtual:fern-3d") return;
-        const modules: Record<string, string> = {};
-        for (const name of ["three", "@react-three/fiber"]) {
-          modules[name] = buildSync({
-            stdin: {
-              contents: `export * from "${name}"`,
-              resolveDir: fileURLToPath(new URL(".", import.meta.url)),
-            },
-            bundle: true,
-            write: false,
-            platform: "browser",
-            format: "cjs",
-            minify: true,
-            external: ["react", "react-dom", "scheduler", ...(name === "three" ? [] : ["three"])],
-          }).outputFiles[0]!.text;
-        }
-        return "export default " + JSON.stringify(modules);
+        return "export default " + JSON.stringify(previewModules(game));
       },
     },
     ...browserHost({
@@ -128,10 +115,12 @@ export default defineConfig({
       ]),
       { find: "node:diagnostics_channel", replacement: "unenv/node/diagnostics_channel" },
       { find: "node:os", replacement: "unenv/node/os" },
+      { find: "node:path", replacement: "unenv/node/path" },
       { find: "path", replacement: "unenv/node/path" },
     ],
   },
   optimizeDeps: {
+    include: ["@babel/core", "@babel/plugin-proposal-decorators"],
     rolldownOptions: { transform: { inject: browserGlobals } },
     // Both of these locate a `.wasm` with `new URL("…", import.meta.url)`.
     // Pre-bundling rewrites the module into `.vite/deps`, the relative URL

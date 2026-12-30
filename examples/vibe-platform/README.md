@@ -128,11 +128,27 @@ reads complete [Tailwind classes](https://tailwindcss.com/docs/detecting-classes
 from JS and TS sources. Use `"text-red-700"`, avoiding dynamic fragments like `"text-" + color`.
 Preview, export and publish embed the same compiled style in `app.js`.
 
-Export exactly one named Agent or Durable Object from `server/agent.ts`. Server imports support
-`agents`, `cloudflare:workers` and local modules. Studio exercises HTTP and SQLite state. The
-[extension example](../extension/README.md) covers sockets, alarms and broader SDK behavior.
+Export one named Agent or Durable Object from `server/agent.ts`. Server imports support
+`agents`, `cloudflare:workers` and local modules. Studio compiles edits in the tab using the
+same standard decorator transform as [agents/vite](https://developers.cloudflare.com/agents/agent-class/callable-methods/#set-up-decorators).
+Preview uses HTTP. Test live subscriptions in the exported Worker with `pnpm exec wrangler dev`.
 Authored modules load outside Vite's await transform. Development builds can warn about an input
 lock after `await request.json()`. The guestbook tests check the resulting state across restarts.
+
+## Files uploaded by app users
+
+Add `export const useR2 = true;` to `server/agent.ts` to get `this.env.BUCKET` in an Agent or Durable Object.
+Use a [local OPFS bucket](../../docs/browser-hosting.md#object-storage) for photos and attachments.
+Store permissions and object keys in the actor. Check access on every read and write.
+
+**Export** includes a Wrangler binding named `BUCKET`. The ZIP omits local bucket contents.
+On deployment, Wrangler can [provision a new R2 bucket](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning).
+Storage and requests can incur [R2 charges](https://developers.cloudflare.com/r2/pricing/).
+One-click Deploy supports apps without the bucket. Public files under `/assets/` ship in either flow.
+
+For live updates, publish a small revision through [Agent state](https://developers.cloudflare.com/agents/agent-class/state/)
+after the upload commits. A connected client can fetch the file through an authorized route.
+Preview supports HTTP. The exported Worker also accepts Agent WebSockets under `/api/`.
 
 ## Publish
 

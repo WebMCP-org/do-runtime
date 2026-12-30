@@ -43,16 +43,15 @@ import { display, type Script, type Report } from "../../artifact/src/contract";
 import { registerWorkspace } from "./WebMCP";
 import { AssetStore } from "./assets";
 import { notify, setupPairing } from "./pairing";
-import { rolldown } from "@rolldown/browser";
+import { bundleAgent, bundleApp, ENTRY } from "./bundle";
 import { newMessagePortRpcSession, RpcTarget, type RpcStub } from "capnweb";
 import { browserStorageSummary, holdExclusiveBrowserHost } from "../../platform-shims/browser-storage";
 import {
   projectSuffix,
   AGENT_ORIGIN,
-  AGENTS_GLOBAL,
-  CLOUDFLARE_WORKERS_GLOBAL,
   WORKSPACE_ORIGIN,
   type AgentBoot,
+  type AgentConfig,
   type AgentRpc,
   type PageRpc,
   type WireRequest,
@@ -229,121 +228,20 @@ const assets = new AssetStore(project, doText, async (change) => {
 const readFile = (path: string): Promise<string> => doText("GET", filePath(path));
 
 // ---------------------------------------------------------------------------
-// Build: rolldown over the actor's filesystem
-
-const ENTRY = "/src/main.tsx";
-/** What a relative import may leave off, in the order rolldown should try them. */
-const RESOLVE_EXTENSIONS = ["", ".tsx", ".ts", ".jsx", ".js"];
-
-const dirname = (path: string): string => path.slice(0, path.lastIndexOf("/")) || "/";
-
-function resolveRelative(base: string, relative: string): string {
-  const parts = base.split("/").filter(Boolean);
-  for (const segment of relative.split("/")) {
-    if (segment === "" || segment === ".") continue;
-    if (segment === "..") parts.pop();
-    else parts.push(segment);
-  }
-  return `/${parts.join("/")}`;
-}
-
-declare const __PREVIEW_MODULES__: Record<string, string>;
-
-async function bundleWorkspace(
-  entry: string, external: string[], { iifeName, preview }: { iifeName?: string; preview?: boolean } = {},
-): Promise<string> {
-  // Resolve modules and Tailwind classes from the same snapshot.
-  const files = await readProject();
-  const modules = new Map<string, string>();
-  if (entry === ENTRY) {
-    // The sandbox needs object URLs owned by its opaque origin. Published
-    // apps can reference their own public files directly.
-    for (const { path } of await assets.list()) {
-      const url = JSON.stringify(path);
-      modules.set(path, preview
-        ? `export default URL.createObjectURL(await (await fetch(${url})).blob());`
-        : `export default ${url};`);
-    }
-    for (const [name, text] of Object.entries(__PREVIEW_MODULES__))
-      modules.set(`/deps/${name}.cjs`, text);
-    if (kind === "game") {
-      const extras = await import("virtual:fern-3d");
-      for (const [name, text] of Object.entries(extras.default)) modules.set(`/deps/${name}.cjs`, text);
-    }
-  }
-
-  const bundle = await rolldown({
-    input: entry,
-    cwd: "/",
-    external,
-    plugins: [
-      {
-        name: "durable-object-fs",
-        resolveId(source: string, importer: string | undefined) {
-          const dependency = `/deps/${source}.cjs`;
-          if (modules.has(dependency)) return dependency;
-          const absolute = source.startsWith("/")
-            ? source
-            : resolveRelative(dirname(importer ?? "/"), source);
-          if (absolute.startsWith("/assets/") && modules.has(absolute)) return absolute;
-          for (const extension of RESOLVE_EXTENSIONS) {
-            if (Object.hasOwn(files, absolute + extension)) return absolute + extension;
-          }
-          throw new Error(`cannot resolve ${source} from ${importer ?? "the entry"}`);
-        },
-        load: (id: string) => id.startsWith("/assets/")
-          ? { code: modules.get(id)!, moduleType: "js" }
-          : modules.get(id) ?? files[id],
-      },
-    ],
-  });
-  try {
-    const { output } = await bundle.generate(
-      iifeName === undefined
-        ? { format: "esm", minify: entry === ENTRY && kind === "game" }
-        : {
-            format: "iife",
-            name: iifeName,
-            globals: {
-              "cloudflare:workers": CLOUDFLARE_WORKERS_GLOBAL,
-              agents: AGENTS_GLOBAL,
-            },
-          },
-    );
-    if (output.length !== 1) throw new Error("Use static imports. This workspace expects one output module.");
-    const first = output[0];
-    if (first === undefined) throw new Error("rolldown produced no output chunk");
-    if (entry === ENTRY && files["/src/style.css"]) {
-      const { stylesheet } = await import("./styles");
-      const css = await stylesheet(files["/src/style.css"], Object.entries(files)
-        .filter(([path]) => /\.[jt]sx?$/.test(path)).map(([, text]) => text));
-      return `document.head.appendChild(document.createElement("style")).textContent = ${JSON.stringify(css)};\n${first.code}`;
-    }
-    return iifeName === undefined ? first.code : `${first.code}\nexport default ${iifeName};\n`;
-  } finally {
-    await bundle.close();
-  }
-}
-
-const build = (): Promise<string> => bundleWorkspace(ENTRY, []);
-
-// ---------------------------------------------------------------------------
 // The authored Durable Object, in its own worker and persistent pool
 
-const AGENT_ENTRY = "/server/agent.ts";
-const AGENT_IMPORTS = ["cloudflare:workers", "agents"];
-const AGENT_MODULE = "__vibeAuthoredModule";
 const AGENT_STOP_TIMEOUT_MS = 1_000;
 let agentWorker: Worker | undefined;
 let agent: RpcStub<AgentRpc> | undefined;
-let agentClassName: string | undefined;
+let agentConfig: AgentConfig | undefined;
+let agentInputs = new Set<string>();
 
 async function stopAgent(): Promise<void> {
   const currentWorker = agentWorker;
   const currentAgent = agent;
   agentWorker = undefined;
   agent = undefined;
-  agentClassName = undefined;
+  agentConfig = undefined;
   if (currentWorker === undefined) return;
   try {
     await Promise.race([
@@ -367,7 +265,8 @@ async function restartAgent(initial = false): Promise<void> {
   // A normal replacement closes SQLite and pauses the VFS before termination.
   // A crashed/reloaded worker cannot acknowledge teardown, so installPool waits for its release.
   await stopAgent();
-  const source = await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS, { iifeName: AGENT_MODULE });
+  const { code: source, moduleIds } = await bundleAgent(await readProject(), "preview");
+  agentInputs = new Set(moduleIds);
   const nextWorker = new Worker(new URL("./worker/agent.worker.ts", import.meta.url), {
     type: "module",
     name: project,
@@ -383,11 +282,10 @@ async function restartAgent(initial = false): Promise<void> {
   nextWorker.postMessage({ port: nextChannel.port2, source } satisfies AgentBoot, [nextChannel.port2]);
   const nextAgent = newMessagePortRpcSession<AgentRpc>(nextChannel.port1, new PageTarget());
   try {
-    const className = await nextAgent.ready();
+    agentConfig = await nextAgent.ready();
     agentWorker = nextWorker;
     agent = nextAgent;
-    agentClassName = className;
-    log(initial ? `user agent placed: ${className}` : "agent restarted; storage intact");
+    log(initial ? `user agent placed: ${agentConfig.className}` : "agent restarted; storage intact");
   } catch (error) {
     nextWorker.terminate();
     throw error;
@@ -598,7 +496,7 @@ async function openFile(path: string): Promise<void> {
 /** Bundle, render, and report. The status line is what the e2e watches. */
 async function rebuild(): Promise<void> {
   const started = performance.now();
-  const code = await bundleWorkspace(ENTRY, [], { preview: true });
+  const code = await bundleApp(await readProject(), await assets.list(), "preview", kind === "game");
   const elapsed = Math.round(performance.now() - started);
   renderPreview(code);
   document.body.classList.add("ready");
@@ -629,10 +527,18 @@ const publicHtml = `<!doctype html>
 <title>My Durable Object app</title>
 </head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>\n`;
 
+async function deploymentSnapshot() {
+  const files = await readProject();
+  const uploads = await assets.snapshot();
+  const app = await bundleApp(files, uploads, "deploy", kind === "game");
+  return { files, uploads, app };
+}
+
 async function exportProject(): Promise<void> {
-  if (agentClassName === undefined) throw new Error("the user agent is not running");
-  const sources = Object.entries(await readProject()).map(([path, text]): ZipEntry => [path.slice(1), text]);
-  const app = await build();
+  if (!agentConfig) throw new Error("the user agent is not running");
+  const { className: agentClassName, useR2 } = agentConfig;
+  const { files, uploads, app } = await deploymentSnapshot();
+  const sources = Object.entries(files).map(([path, text]): ZipEntry => [path.slice(1), text]);
   const wrangler = `${JSON.stringify(
     {
       $schema: "node_modules/wrangler/config-schema.json",
@@ -644,6 +550,7 @@ async function exportProject(): Promise<void> {
         bindings: [{ name: "AGENT", class_name: agentClassName }],
       },
       migrations: [{ tag: "v1", new_sqlite_classes: [agentClassName] }],
+      ...(useR2 && { r2_buckets: [{ binding: "BUCKET" }] }),
       assets: { directory: "./public", binding: "ASSETS", run_worker_first: true },
     },
     null,
@@ -660,7 +567,11 @@ It does not create Cloudflare resources, upload anything, or prove production cr
 Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec wrangler deploy\`.
 Setup answers, including any names in source files, may be visible to everyone who opens the app.
 Use sample data until you have added access controls. Local database rows are not part of this ZIP.
-`;
+${useR2 ? `
+This app uses \`env.BUCKET\`. On first deploy Wrangler can provision a new R2 bucket.
+Cloudflare may charge for storage and operations. Local development objects stay in
+your browser and are never exported.
+` : ""}`;
   const packageJson = `${JSON.stringify(
     {
       name: "vibe-platform-export",
@@ -673,7 +584,7 @@ Use sample data until you have added access controls. Local database rows are no
     null,
     2,
   )}\n`;
-  const binary = await Promise.all((await assets.snapshot()).map(async ({ path, file }): Promise<ZipEntry> =>
+  const binary = await Promise.all(uploads.map(async ({ path, file }): Promise<ZipEntry> =>
     ["public" + path, new Uint8Array(await file.arrayBuffer())]));
   const bytes = storeZip([
     ...sources,
@@ -778,15 +689,16 @@ advanced.onclick = () => {
 };
 publish.onclick = () =>
   void withBusy("preparing deployment", () =>
-    reviewDeployment(project, async () => {
+    reviewDeployment(project, agentConfig?.useR2 === true, async () => {
       checkSaved();
-      if (!agentClassName) throw new Error("Rebuild the Agent before publishing.");
+      if (!agentConfig) throw new Error("Rebuild the Agent before publishing.");
+      const { files, uploads, app } = await deploymentSnapshot();
       return {
-        actor: agentClassName,
-        server: await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS),
-        app: await build(),
+        actor: agentConfig.className,
+        server: (await bundleAgent(files, "deploy")).code,
+        app,
         html: publicHtml,
-        assets: await assets.snapshot(),
+        assets: uploads,
       };
     }),
   );
@@ -833,7 +745,10 @@ async function save(changes: Record<string, string | null>, report?: Report) {
     await refreshFiles();
   }
   document.body.classList.remove("ready");
-  if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/"))) await restartAgent();
+  // A shared module in src/ can change the Agent's exported bindings too.
+  if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/") || agentInputs.has(path))) {
+    await restartAgent();
+  }
   await rebuild();
 }
 

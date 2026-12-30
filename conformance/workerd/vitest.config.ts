@@ -35,6 +35,6 @@ export default defineConfig({
   test: {
     name: "workerd",
     root: packageRoot,
-    include: ["conformance/suite/**/*.spec.ts"],
+    include: ["conformance/suite/**/*.spec.ts", "conformance/workerd/*.spec.ts"],
   },
 });

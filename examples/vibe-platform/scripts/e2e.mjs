@@ -17,6 +17,7 @@ import { testSchedule, testGame } from "./blueprints.mjs";
 import { testRelay } from "./relay.mjs";
 import { testArtifact } from "./artifact.mjs";
 import { testAssets } from "./assets.mjs";
+import { testBucket } from "./bucket.mjs";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -385,6 +386,8 @@ h1 { @apply text-orchid; }' > src/style.css`);
     if (archivePath === null) throw new Error("Playwright did not retain the export download");
     exportDirectory = await mkdtemp(path.join(tmpdir(), "vibe-export-"));
     await extractStoreZip(await readFile(archivePath), exportDirectory);
+    const config = JSON.parse(await readFile(path.join(exportDirectory, "wrangler.jsonc"), "utf8"));
+    assert.equal(config.r2_buckets, undefined);
     for (const [name, bytes] of Object.entries(assets)) {
       assert(bytes.equals(await readFile(path.join(exportDirectory, "public", name))));
     }
@@ -529,6 +532,9 @@ PATCH`);
   );
   await step("a game rejects stale moves and syncs two players on workerd", () =>
     testGame(page, home, bash),
+  );
+  await step("local uploads stay local and the exported Agent syncs R2 changes over WebSockets", () =>
+    testBucket(page, home, bash, extractStoreZip),
   );
 
   await step("the page raised no errors beyond the ones the steps cause on purpose", async () => {

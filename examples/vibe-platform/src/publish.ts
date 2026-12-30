@@ -16,13 +16,18 @@ async function store(form: FormData) {
   return { cache, path };
 }
 
-export async function reviewDeployment(name: string, snapshot: () => Promise<Snapshot>) {
+export async function reviewDeployment(name: string, useR2: boolean, snapshot: () => Promise<Snapshot>) {
   const dialog = document.querySelector<HTMLDialogElement>("#deployment")!;
   const status = dialog.querySelector("#deployStatus")!;
   const form = dialog.querySelector<HTMLFormElement>("#authorize")!;
   form.hidden = true;
   status.textContent = "Preparing a snapshot…";
   dialog.showModal();
+  if (useR2) {
+    status.textContent =
+      "This app needs an R2 bucket. Choose Export and follow the README to deploy with Wrangler. Bucket data stays in this browser.";
+    return;
+  }
   try {
     const response = await fetch("/publish/config");
     if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
