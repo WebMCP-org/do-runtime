@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 
 // Point a fresh, exclusive project at Studio's actual Worker and SQLite storage.
-async function open(page) {
-  await page.evaluate(async () => {
+async function open(page, project = "asset-test", setup = null) {
+  const boot = async ({ project, setup }) => {
     const { newMessagePortRpcSession, RpcTarget } =
       await import("/node_modules/capnweb/dist/index.js");
     const { default: Host } = await import("/src/worker/host.worker.ts?worker");
     const { AssetStore } = await import("/src/assets.ts");
-    const project = "asset-test";
     const worker = new Host({ name: project });
     const { port1, port2 } = new MessageChannel();
-    worker.postMessage({ port: port2, setup: null }, [port2]);
+    worker.postMessage({ port: port2, setup }, [port2]);
     class Page extends RpcTarget {
       log() {}
     }
     const workspace = newMessagePortRpcSession(port1, new Page());
     await workspace.ready();
-    window.assets = new AssetStore(project, async (method, path, body) => {
+    window.requestText = async (method, path, body) => {
       const response = await workspace.request({
         url: "http://workspace.invalid" + path,
         method,
@@ -26,14 +26,105 @@ async function open(page) {
       const text = new TextDecoder().decode(response.body);
       if (response.status >= 400) throw new Error(text);
       return text;
-    });
-  });
+    };
+    window.assets = new AssetStore(project, requestText);
+  };
+  await page.evaluate(boot, { project, setup });
+}
+
+async function testUpgrade(page, home) {
+  const project = "asset-upgrade";
+  const path = "/assets/model.bin";
+  const type = "application/octet-stream";
+  const first = { path, size: 3, type, operation: randomUUID(), base: 0, revision: 1 };
+  const active = { ...first, operation: randomUUID(), base: 1, revision: 2 };
+  const hidden = { ...first, path: "/assets/deleted.bin", operation: randomUUID() };
+  const removed = { ...hidden, operation: randomUUID(), revision: 2 };
+  const history = [first, active, hidden, removed];
+  const rows = history.map((a) => [
+    a.path,
+    a.size,
+    a.type,
+    a.operation,
+    a.base,
+    a.revision,
+    Number(a === active),
+  ]);
+  const url = new URL("/scripts/fixtures/legacy-uploads.ts", home).href;
+  async function legacy(setup) {
+    await page.route(
+      "**/src/worker/workspace.ts*",
+      async (route) => {
+        const response = await page.request.get(url);
+        assert.equal(response.status(), 200);
+        await route.fulfill({ response });
+      },
+      { times: 1 },
+    );
+    await open(page, project, setup);
+  }
+  await legacy(JSON.stringify(rows));
+  assert.deepEqual(await page.evaluate(() => assets.list()), [active]);
+  await page.evaluate(
+    async ({ project, operation }) => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle(".rook-assets-" + project, { create: true });
+      const file = await dir.getFileHandle(operation, { create: true });
+      const writer = await file.createWritable();
+      await writer.write("old");
+      await writer.close();
+    },
+    { project, operation: active.operation },
+  );
+  await page.reload();
+  await open(page, project);
+  assert.deepEqual(await page.evaluate(() => assets.list()), [active]);
+  await assert.rejects(
+    page.evaluate((id) => requestText("DELETE", "/assets?operation=" + id), first.operation),
+    /Stale asset revision/,
+  );
+  assert.equal(
+    await page.evaluate(async (asset) => (await assets.read(asset)).text(), active),
+    "old",
+  );
+  assert.equal(
+    await page.evaluate(() => requestText("GET", "/file?path=/src/App.tsx")),
+    "legacy source",
+  );
+  await page.evaluate(
+    (a) => assets.remove(a.path, a.revision, new AbortController().signal),
+    active,
+  );
+  const next = await page.evaluate((path) => {
+    const input = { path, size: 3, operation: crypto.randomUUID(), revision: 0 };
+    return assets.write(input, new Blob(["new"]).stream());
+  }, removed.path);
+  assert.equal(next.revision, 3);
+  assert.equal(next.base, 0);
+  // A cached older host must fail before it can sweep files using an empty index.
+  await page.reload();
+  await legacy();
+  await assert.rejects(
+    page.evaluate(() => assets.list()),
+    /no such column/,
+  );
+  await page.reload();
+  await open(page, project);
+  assert.deepEqual(await page.evaluate(() => assets.list()), [next]);
+  assert.equal(
+    await page.evaluate(async (asset) => (await assets.read(asset)).text(), next),
+    "new",
+  );
+  for (const asset of history) {
+    assert.deepEqual(await page.evaluate((id) => assets.receipt(id), asset.operation), asset);
+  }
 }
 
 export async function testAssets(browser, home) {
   const page = await browser.newPage();
   try {
     await page.goto(home);
+    await testUpgrade(page, home);
     await open(page);
     for (const path of [
       "/assets/../a.glb",
@@ -81,6 +172,14 @@ export async function testAssets(browser, home) {
     await open(page);
     assert.deepEqual(await page.evaluate(() => assets.list()), [saved]);
     assert.deepEqual(await page.evaluate((id) => assets.receipt(id), saved.operation), saved);
+    // Two paths cannot share one immutable upload receipt, even at the actor boundary.
+    await assert.rejects(
+      page.evaluate(({ operation, size }) => {
+        const upload = { path: "/assets/new.bin", revision: 0, operation, size };
+        return requestText("POST", "/assets", JSON.stringify(upload));
+      }, saved),
+      /Stale asset revision/,
+    );
 
     // A competing writer loses, an open reader keeps its original immutable file.
     const result = await page.evaluate(async (asset) => {
