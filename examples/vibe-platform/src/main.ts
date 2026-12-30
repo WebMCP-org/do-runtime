@@ -53,6 +53,7 @@ import {
   CLOUDFLARE_WORKERS_GLOBAL,
   WORKSPACE_ORIGIN,
   type AgentBoot,
+  type AgentConfig,
   type AgentRpc,
   type PageRpc,
   type WireRequest,
@@ -313,6 +314,7 @@ async function bundleWorkspace(
     if (output.length !== 1) throw new Error("Use static imports. This workspace expects one output module.");
     const first = output[0];
     if (first === undefined) throw new Error("rolldown produced no output chunk");
+    if (iifeName === AGENT_MODULE) agentInputs = new Set(first.moduleIds);
     if (entry === ENTRY && files["/src/style.css"]) {
       const { stylesheet } = await import("./styles");
       const css = await stylesheet(files["/src/style.css"], Object.entries(files)
@@ -336,14 +338,15 @@ const AGENT_MODULE = "__vibeAuthoredModule";
 const AGENT_STOP_TIMEOUT_MS = 1_000;
 let agentWorker: Worker | undefined;
 let agent: RpcStub<AgentRpc> | undefined;
-let agentClassName: string | undefined;
+let agentConfig: AgentConfig | undefined;
+let agentInputs = new Set<string>();
 
 async function stopAgent(): Promise<void> {
   const currentWorker = agentWorker;
   const currentAgent = agent;
   agentWorker = undefined;
   agent = undefined;
-  agentClassName = undefined;
+  agentConfig = undefined;
   if (currentWorker === undefined) return;
   try {
     await Promise.race([
@@ -383,11 +386,10 @@ async function restartAgent(initial = false): Promise<void> {
   nextWorker.postMessage({ port: nextChannel.port2, source } satisfies AgentBoot, [nextChannel.port2]);
   const nextAgent = newMessagePortRpcSession<AgentRpc>(nextChannel.port1, new PageTarget());
   try {
-    const className = await nextAgent.ready();
+    agentConfig = await nextAgent.ready();
     agentWorker = nextWorker;
     agent = nextAgent;
-    agentClassName = className;
-    log(initial ? `user agent placed: ${className}` : "agent restarted; storage intact");
+    log(initial ? `user agent placed: ${agentConfig.className}` : "agent restarted; storage intact");
   } catch (error) {
     nextWorker.terminate();
     throw error;
@@ -630,7 +632,8 @@ const publicHtml = `<!doctype html>
 </head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>\n`;
 
 async function exportProject(): Promise<void> {
-  if (agentClassName === undefined) throw new Error("the user agent is not running");
+  if (!agentConfig) throw new Error("the user agent is not running");
+  const { className: agentClassName, useR2 } = agentConfig;
   const sources = Object.entries(await readProject()).map(([path, text]): ZipEntry => [path.slice(1), text]);
   const app = await build();
   const wrangler = `${JSON.stringify(
@@ -644,6 +647,7 @@ async function exportProject(): Promise<void> {
         bindings: [{ name: "AGENT", class_name: agentClassName }],
       },
       migrations: [{ tag: "v1", new_sqlite_classes: [agentClassName] }],
+      ...(useR2 && { r2_buckets: [{ binding: "BUCKET" }] }),
       assets: { directory: "./public", binding: "ASSETS", run_worker_first: true },
     },
     null,
@@ -660,7 +664,11 @@ It does not create Cloudflare resources, upload anything, or prove production cr
 Check the generated Worker name in \`wrangler.jsonc\` before running \`pnpm exec wrangler deploy\`.
 Setup answers, including any names in source files, may be visible to everyone who opens the app.
 Use sample data until you have added access controls. Local database rows are not part of this ZIP.
-`;
+${useR2 ? `
+This app uses \`env.BUCKET\`. On first deploy Wrangler can provision a new R2 bucket.
+Cloudflare may charge for storage and operations. Local development objects stay in
+your browser and are never exported.
+` : ""}`;
   const packageJson = `${JSON.stringify(
     {
       name: "vibe-platform-export",
@@ -778,11 +786,11 @@ advanced.onclick = () => {
 };
 publish.onclick = () =>
   void withBusy("preparing deployment", () =>
-    reviewDeployment(project, async () => {
+    reviewDeployment(project, agentConfig?.useR2 === true, async () => {
       checkSaved();
-      if (!agentClassName) throw new Error("Rebuild the Agent before publishing.");
+      if (!agentConfig) throw new Error("Rebuild the Agent before publishing.");
       return {
-        actor: agentClassName,
+        actor: agentConfig.className,
         server: await bundleWorkspace(AGENT_ENTRY, AGENT_IMPORTS),
         app: await build(),
         html: publicHtml,
@@ -833,7 +841,10 @@ async function save(changes: Record<string, string | null>, report?: Report) {
     await refreshFiles();
   }
   document.body.classList.remove("ready");
-  if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/"))) await restartAgent();
+  // A shared module in src/ can change the Agent's exported bindings too.
+  if (!agent || Object.keys(changes).some((path) => path.startsWith("/server/") || agentInputs.has(path))) {
+    await restartAgent();
+  }
   await rebuild();
 }
 

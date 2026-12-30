@@ -134,6 +134,17 @@ Export exactly one named Agent or Durable Object from `server/agent.ts`. Server 
 Authored modules load outside Vite's await transform. Development builds can warn about an input
 lock after `await request.json()`. The guestbook tests check the resulting state across restarts.
 
+## Files uploaded by app users
+
+Add `export const useR2 = true;` to `server/agent.ts` to get `this.env.BUCKET` in an Agent or Durable Object.
+Use a [local OPFS bucket](../../docs/browser-hosting.md#object-storage) for photos and attachments.
+Store permissions and object keys in the actor. Check access on every read and write.
+
+**Export** includes a Wrangler binding named `BUCKET`. The ZIP omits local bucket contents.
+On deployment, Wrangler can [provision a new R2 bucket](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning).
+Storage and requests can incur [R2 charges](https://developers.cloudflare.com/r2/pricing/).
+One-click Deploy supports apps without the bucket. Public files under `/assets/` ship in either flow.
+
 ## Publish
 
 The optional [hosted game](rooms/index.ts) has its own origin, per-table SQLite Agent and

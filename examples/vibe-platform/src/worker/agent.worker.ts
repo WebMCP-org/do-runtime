@@ -1,4 +1,5 @@
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+import { OpfsBucket, type ObjectBucket } from "@mcp-b/do-runtime/backends/opfs-bucket";
 import {
   createActorContainer,
   DEFAULT_ALARM_OUTLET,
@@ -22,6 +23,7 @@ import {
   AGENTS_GLOBAL,
   CLOUDFLARE_WORKERS_GLOBAL,
   type AgentBoot,
+  type AgentConfig,
   type AgentRpc,
   projectSuffix,
   type PageRpc,
@@ -34,6 +36,7 @@ const UNIQUE_KEY = "do-runtime-example-vibe-user-agent";
 const POOL_NAME = "vibe-user-agent";
 const STORAGE_PREFIX = "/agent";
 const ACTOR_ID = "default";
+const suffix = projectSuffix((self as DedicatedWorkerGlobalScope).name);
 
 Object.defineProperty(globalThis, CLOUDFLARE_WORKERS_GLOBAL, { value: cloudflareWorkers });
 Object.defineProperty(globalThis, AGENTS_GLOBAL, { value: agents });
@@ -51,7 +54,7 @@ async function installPool(): Promise<ReleasableSqliteWasmHost> {
   try {
     // Waits up to 10 s for a terminated predecessor to release the pool.
     return await installSqliteWasmHost(sqlite3, {
-      name: POOL_NAME + projectSuffix((self as DedicatedWorkerGlobalScope).name),
+      name: POOL_NAME + suffix,
       clearOnInit: false,
       initialCapacity: 8,
     });
@@ -67,10 +70,8 @@ type AuthoredActor = {
   fetch(request: Request): Promise<Response> | Response;
 };
 
-type AuthoredActorConstructor = new (
-  ctx: DurableObjectState,
-  env: Record<string, never>,
-) => object;
+type AuthoredEnv = { BUCKET?: ObjectBucket };
+type AuthoredActorConstructor = new (ctx: DurableObjectState, env: AuthoredEnv) => object;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -91,7 +92,7 @@ let live:
   | {
       container: ActorContainer;
       entry: ActorEntry<AuthoredActor>;
-      className: string;
+      config: AgentConfig;
       storage: SqliteWasmActorStorage;
     }
   | undefined;
@@ -161,8 +162,14 @@ async function place(): Promise<NonNullable<typeof live>> {
   const host = await pooled;
   installScope();
   const evaluated = await evaluateActor();
+  const useR2 = evaluated.exports.useR2 === true;
+  const env: AuthoredEnv = {};
+  if (useR2) {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle(".rook-bucket" + suffix, { create: true });
+    env.BUCKET = await OpfsBucket.openExclusive(directory);
+  }
   const storage = new SqliteWasmActorStorage(host, STORAGE_PREFIX);
-  const env: Record<string, never> = {};
   const container = await createActorContainer({
     id: ACTOR_ID,
     uniqueKey: UNIQUE_KEY,
@@ -198,7 +205,7 @@ async function place(): Promise<NonNullable<typeof live>> {
   live = {
     container,
     entry: container.entry(instance),
-    className: evaluated.className,
+    config: { className: evaluated.className, useR2 },
     storage,
   };
   return live;
@@ -214,9 +221,9 @@ async function placed(): Promise<NonNullable<typeof live>> {
 }
 
 class AgentTarget extends RpcTarget implements AgentRpc {
-  async ready(): Promise<string> {
+  async ready(): Promise<AgentConfig> {
     try {
-      return (await placed()).className;
+      return (await placed()).config;
     } catch (error) {
       report(`agent failed: ${describe(error)}`, true);
       throw error;

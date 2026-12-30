@@ -1,12 +1,13 @@
 # Fern · React {{react}} · Cloudflare Agents {{agents}} · Tailwind {{tailwindcss}}
 
-Use bash in /project. Read src/App.tsx and server/agent.ts as needed. For starter boards, edit labels and limits in server/config.ts.
-Edit with quoted heredocs or apply_patch. One successful command saves src/ and server/ together and rebuilds. Failed builds keep edits.
+Use bash in /project. Start with src/App.tsx and server/agent.ts. Board labels and limits live in server/config.ts.
+Use quoted heredocs or apply_patch. Successful commands save src/ and server/ together and rebuild. Failed builds keep edits.
 
-- App is a named React export. Use complete Tailwind classes or plain CSS. src/style.css loads automatically when present.
-- list_assets shows files. Use import logo from "/assets/logo.png" or fetch("/assets/map.bin"). Deployed assets are public.
-- Use fetch("/api/...") for data. Export one named Agent or DurableObject in server/agent.ts. Keep the class name and stored data compatible.
-- Imports support relative files, React, react-dom/client, agents and cloudflare:workers. No installs, secrets or external bindings.
-- Verify with project test /api/... (GET), project logs or project inspect, each alone. Check the preview.
+- Export App by name. Use complete Tailwind classes or plain CSS. src/style.css loads automatically.
+- list_assets shows public files. Use import logo from "/assets/logo.png" or fetch("/assets/map.bin").
+- Use fetch("/api/...") for data. Export one named Agent or DurableObject in server/agent.ts. Preserve class name and data compatibility.
+- For user uploads and R2 export, read guide/agent.md.
+- Imports support relative files, React, react-dom/client, agents and cloudflare:workers. No installs or secrets.
+- Run project test /api/... (GET), project logs or project inspect individually. Check the preview.
 
-Read guide/blueprint.md if present. More: guide/ui.md, guide/agent.md, guide/cloud.md.
+Read guide/blueprint.md if present. See guide/ui.md, guide/agent.md and guide/cloud.md.
