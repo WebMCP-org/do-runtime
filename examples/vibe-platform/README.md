@@ -145,6 +145,10 @@ On deployment, Wrangler can [provision a new R2 bucket](https://developers.cloud
 Storage and requests can incur [R2 charges](https://developers.cloudflare.com/r2/pricing/).
 One-click Deploy supports apps without the bucket. Public files under `/assets/` ship in either flow.
 
+For live updates, publish a small revision through [Agent state](https://developers.cloudflare.com/agents/agent-class/state/)
+after the upload commits. A connected client can fetch the file through an authorized route.
+Preview supports HTTP. The exported Worker also accepts Agent WebSockets under `/api/`.
+
 ## Publish
 
 The optional [hosted game](rooms/index.ts) has its own origin, per-table SQLite Agent and

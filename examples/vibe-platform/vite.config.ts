@@ -132,6 +132,7 @@ export default defineConfig({
     ],
   },
   optimizeDeps: {
+    include: ["typescript"],
     rolldownOptions: { transform: { inject: browserGlobals } },
     // Both of these locate a `.wasm` with `new URL("…", import.meta.url)`.
     // Pre-bundling rewrites the module into `.vite/deps`, the relative URL

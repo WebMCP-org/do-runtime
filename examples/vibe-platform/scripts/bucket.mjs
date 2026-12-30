@@ -1,19 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestHarness } from "wrangler";
+import { AgentClient } from "agents/client";
 
-const source = `import { DurableObject } from "cloudflare:workers";
+const source = `import { Agent, callable } from "agents";
 export { useR2 } from "../src/storage";
-export class Album extends DurableObject {
-  async fetch(request) {
+export class Album extends Agent {
+  initialState = { revision: 0 };
+  validateStateChange(next, source) {
+    if (source !== "server") throw new Error("Server writes only");
+  }
+  @callable()
+  revision() { return this.state.revision; }
+  async onRequest(request) {
     const bucket = this.env.BUCKET;
     if (!bucket) return new Response("No binding", { status: 503 });
     const kv = this.ctx.storage.kv;
     if (request.method === "PUT") {
       const saved = await bucket.put("photos/photo", request.body);
       kv.put("photo", saved.key);
+      this.setState({ revision: (this.state.revision ?? 0) + 1 });
     }
     const key = kv.get("photo");
     const photo = key && await bucket.get(key);
@@ -72,16 +82,43 @@ echo 'export function App() { return <p>Album</p> }' > src/App.tsx`);
   const directory = await mkdtemp(join(tmpdir(), "studio-bucket-"));
   try {
     await extractStoreZip(zip, directory);
+    await symlink(
+      fileURLToPath(new URL("../node_modules", import.meta.url)),
+      join(directory, "node_modules"),
+    );
     const configPath = join(directory, "wrangler.jsonc");
     const config = JSON.parse(await readFile(configPath, "utf8"));
     assert.deepEqual(config.r2_buckets, [{ binding: "BUCKET" }]);
     const worker = createTestHarness({ workers: [{ configPath }] });
     try {
-      await worker.listen();
+      const { url } = await worker.listen();
       assert.equal((await worker.fetch("/api/photo")).status, 404);
-      const saved = await worker.fetch("/api/photo", { method: "PUT", body: "workerd" });
-      assert.equal(await saved.text(), "workerd");
-      assert.equal(await (await worker.fetch("/api/photo")).text(), "workerd");
+      const changed = Promise.withResolvers();
+      const client = new AgentClient({
+        host: url.host,
+        protocol: "ws",
+        agent: "Album",
+        name: "default",
+        basePath: "api/photo",
+        onStateUpdate(state) {
+          if (state.revision === 1) changed.resolve();
+        },
+      });
+      try {
+        const signal = AbortSignal.timeout(15000);
+        await once(client, "open", { signal });
+        assert.equal(await client.call("revision"), 0);
+        const saved = await worker.fetch("/api/photo", { method: "PUT", body: "workerd" });
+        assert.equal(await saved.text(), "workerd");
+        await Promise.race([
+          changed.promise,
+          once(signal, "abort").then(() => signal.throwIfAborted()),
+        ]);
+        assert.equal(await client.call("revision"), 1);
+        assert.equal(await (await worker.fetch("/api/photo")).text(), "workerd");
+      } finally {
+        client.close();
+      }
     } finally {
       await worker.close();
     }

@@ -533,7 +533,7 @@ PATCH`);
   await step("a game rejects stale moves and syncs two players on workerd", () =>
     testGame(page, home, bash),
   );
-  await step("an app can opt into a private local bucket and export an empty R2 binding", () =>
+  await step("local uploads stay local and the exported Agent syncs R2 changes over WebSockets", () =>
     testBucket(page, home, bash, extractStoreZip),
   );
 
