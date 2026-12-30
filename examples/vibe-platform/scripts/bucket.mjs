@@ -10,9 +10,17 @@ export class Album extends DurableObject {
   async fetch(request) {
     const bucket = this.env.BUCKET;
     if (!bucket) return new Response("No binding", { status: 503 });
-    if (request.method === "PUT") await bucket.put("photos/photo", request.body);
-    const photo = await bucket.get("photos/photo");
-    return photo ? new Response(photo.body) : new Response(null, { status: 404 });
+    const kv = this.ctx.storage.kv;
+    if (request.method === "PUT") {
+      const saved = await bucket.put("photos/photo", request.body);
+      kv.put("photo", saved.key);
+    }
+    const key = kv.get("photo");
+    const photo = key && await bucket.get(key);
+    if (!photo) return new Response(null, { status: 404 });
+    const bytes = await photo.arrayBuffer();
+    kv.put("read", bytes.byteLength);
+    return new Response(bytes);
   }
 }`;
 

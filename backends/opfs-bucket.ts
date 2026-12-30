@@ -1,34 +1,6 @@
-type StoredObject = { readonly key: string; readonly size: number };
-type ObjectBody = StoredObject & {
-  readonly body: ReadableStream<Uint8Array>;
-  blob(): Promise<Blob>;
-  text(): Promise<string>;
-  arrayBuffer(): Promise<ArrayBuffer>;
-};
-type ObjectValue =
-  | string
-  | Blob
-  | ArrayBuffer
-  | Uint8Array<ArrayBuffer>
-  | ReadableStream<Uint8Array>;
-type ListOptions = { prefix?: string; limit?: number; cursor?: string };
-type ObjectPage = { objects: StoredObject[] } & (
-  | { truncated: true; cursor: string }
-  | { truncated: false }
-);
+import type { ListOptions, ObjectBucket, ObjectPage, ObjectValue } from "../src/util/object-bucket";
 
-/**
- * Operations shared by a Workers R2 binding and a local OPFS directory.
- * Browser clients need no Workers globals or R2 credentials.
- * https://developers.cloudflare.com/r2/api/workers/workers-api-reference/
- */
-export interface ObjectBucket {
-  head(key: string): Promise<StoredObject | null>;
-  get(key: string): Promise<ObjectBody | null>;
-  put(key: string, value: ObjectValue): Promise<StoredObject>;
-  delete(key: string): Promise<void>;
-  list(options?: ListOptions): Promise<ObjectPage>;
-}
+export type { ObjectBucket } from "../src/util/object-bucket";
 
 // One opaque filename, even for keys containing /, % or relative path segments.
 // Existing Studio upload UUIDs stay at their original locations.

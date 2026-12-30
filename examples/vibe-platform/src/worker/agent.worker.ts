@@ -3,6 +3,7 @@ import { OpfsBucket, type ObjectBucket } from "@mcp-b/do-runtime/backends/opfs-b
 import {
   createActorContainer,
   DEFAULT_ALARM_OUTLET,
+  gateObjectBucket,
   gateRequestBody,
   installActorScope,
   newRpcSession,
@@ -182,6 +183,7 @@ async function place(): Promise<NonNullable<typeof live>> {
       timer: platformTimer,
     },
   });
+  if (env.BUCKET) env.BUCKET = gateObjectBucket(container, env.BUCKET);
   scopeContainer = container;
   void container.onBroken.catch((error: unknown) => {
     if (scopeContainer === container) scopeContainer = undefined;

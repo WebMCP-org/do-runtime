@@ -13,10 +13,13 @@ satisfies the same `ObjectBucket` interface.
 
 ```ts
 import { OpfsBucket, type ObjectBucket } from "@mcp-b/do-runtime/backends/opfs-bucket";
+import { gateObjectBucket } from "@mcp-b/do-runtime";
 
 const root = await navigator.storage.getDirectory();
 const files = await root.getDirectoryHandle("photos", { create: true });
-const env = { BUCKET: new OpfsBucket(files) };
+// Bind to the owning actor before starting its class. Code after an upload
+// or a body read can then access the actor's storage again.
+const env = { BUCKET: gateObjectBucket(container, new OpfsBucket(files)) };
 
 async function photo(bucket: ObjectBucket, key: string) {
   const object = await bucket.get(key);
