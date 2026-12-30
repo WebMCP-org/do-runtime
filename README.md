@@ -396,6 +396,8 @@ re-enters the owning input gate.
 
 `SqlDatabaseProvider.open(name)` is the runtime execution seam. The runtime owns database names, tables, transactions, reset behaviour, facet metadata, and streaming `sql.ingest()` statement boundaries; the host chooses the physical provider and prefix. Stored KV values use structured-clone semantics across workerd, Node, and the browser; existing JSON rows remain readable. `_cf_` names are reserved to the runtime.
 
+For files outside SQLite, inject an [OPFS object bucket](docs/browser-hosting.md#object-storage) through the actor environment. The same five storage operations work with an R2 binding after deployment.
+
 ### Migrations
 
 Wrangler class declarations, application SQL migrations, persisted `Agent.state`,

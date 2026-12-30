@@ -5,6 +5,35 @@ containers. Its page or MV3 offscreen document owns worker placement, RPC
 sessions, and client transports. These lifetimes are different: an idle worker
 can terminate while its clients stay connected.
 
+## Object storage
+
+Use a dedicated OPFS directory for each local bucket. Pass the binding into the actor's
+environment. A deployed [R2 binding](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)
+satisfies the same `ObjectBucket` interface.
+
+```ts
+import { OpfsBucket, type ObjectBucket } from "@mcp-b/do-runtime/backends/opfs-bucket";
+
+const root = await navigator.storage.getDirectory();
+const files = await root.getDirectoryHandle("photos", { create: true });
+const env = { BUCKET: new OpfsBucket(files) };
+
+async function photo(bucket: ObjectBucket, key: string) {
+  const object = await bucket.get(key);
+  return object ? new Response(object.body) : new Response(null, { status: 404 });
+}
+```
+
+Use `get`, `head`, `put`, single-key `delete` and `list({prefix, limit, cursor})`.
+Writes require Chromium's atomic OPFS move. Use short keys (1–255 URI-encoded characters,
+excluding `.` and `..`). Use a Blob, string, ArrayBuffer, Uint8Array or a byte stream.
+R2 requires a known stream length. Conditions, metadata options and multipart uploads are unsupported.
+
+Local `get` snapshots a Blob before returning so overwrites cannot invalidate an open read.
+For immutable keys, `getNativeFile` skips that copy. Keep the file alive until readers finish.
+Hosts that already hold exclusive access can use `await OpfsBucket.openExclusive(files)`
+at startup to remove writes interrupted by worker termination.
+
 ## Worker supervisor
 
 Import `BrowserWorkerSupervisor` and `serveBrowserWorker` from

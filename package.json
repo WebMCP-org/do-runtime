@@ -73,6 +73,10 @@
       "types": "./dist/src/browser/offscreen-document.d.ts",
       "import": "./dist/browser/offscreen-document.js"
     },
+    "./backends/opfs-bucket": {
+      "types": "./dist/backends/opfs-bucket.d.ts",
+      "import": "./dist/backends/opfs-bucket.js"
+    },
     "./backends/sqlite-wasm": {
       "types": "./dist/backends/sqlite-wasm.d.ts",
       "import": "./dist/backends/sqlite-wasm.js"
