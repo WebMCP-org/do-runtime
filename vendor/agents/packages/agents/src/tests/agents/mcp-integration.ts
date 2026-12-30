@@ -1,4 +1,5 @@
 import { Agent, type Connection, type ConnectionContext } from "../../index.ts";
+import type { AddMcpServerOptions } from "../../mcp/client/agent-servers";
 import {
   type AgentMcpOAuthProvider,
   DurableObjectOAuthClientProvider
@@ -287,7 +288,7 @@ export class McpIntegrationAgent extends Agent {
       name?: string;
       transport?: "auto" | "streamable-http" | "sse";
       headers?: Record<string, string>;
-      oauthClient?: { clientId: string; clientSecret?: string };
+      oauthClient?: AddMcpServerOptions["oauthClient"];
       /** Quick connect attempts; one by default. */
       maxAttempts?: number;
     }

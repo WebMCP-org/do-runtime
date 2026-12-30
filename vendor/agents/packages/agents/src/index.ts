@@ -4194,8 +4194,9 @@ export class Agent<
    * Create the OAuth provider used when connecting to MCP servers that require authentication.
    *
    * Override this method in a subclass to supply a custom OAuth provider implementation,
-   * for example to use pre-registered client credentials, mTLS-based authentication,
-   * or any other OAuth flow beyond dynamic client registration.
+   * for example to use mTLS-based authentication or any other OAuth flow beyond
+   * dynamic client registration. For an OAuth app registered ahead of time, pass
+   * `oauthClient` to {@link addMcpServer} instead.
    *
    * @example
    * // Custom OAuth provider

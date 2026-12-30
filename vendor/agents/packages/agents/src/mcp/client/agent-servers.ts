@@ -93,8 +93,8 @@ export type AddMcpServerOptions = {
    * An OAuth client registered with the authorization server ahead of time,
    * for a server without dynamic client registration. Its redirect URI is the
    * callback URL, so `callbackHost` must be known. Like `transport.headers`,
-   * it is stored when the server is first added: remove the server to change
-   * it.
+   * it is read when the connection is made: a server that already has a
+   * connection keeps the client it has.
    */
   oauthClient?: {
     clientId: string;
@@ -355,22 +355,11 @@ export async function addMcpServer<T extends McpRpcAgent>(
   }
 
   const oauthClient = resolved?.oauthClient;
-  if (oauthClient) {
-    if (!authProvider?.saveClientInformation) {
-      throw new Error(
-        "oauthClient needs an OAuth callback URL and a provider that stores client information. " +
-          "Provide callbackHost in addMcpServer options."
-      );
-    }
-    // Only the credentials: the MCP client chooses how to present a secret
-    // from what the authorization server supports, and stamps the record
-    // with that server's issuer on first use.
-    await authProvider.saveClientInformation({
-      client_id: oauthClient.clientId,
-      ...(oauthClient.clientSecret && {
-        client_secret: oauthClient.clientSecret
-      })
-    });
+  if (oauthClient && !authProvider?.saveClientInformation) {
+    throw new Error(
+      "oauthClient needs an OAuth callback URL (callbackHost) and a provider " +
+        "that implements saveClientInformation()."
+    );
   }
 
   const url = normalizedUrl ?? urlOrBinding;
@@ -392,6 +381,15 @@ export async function addMcpServer<T extends McpRpcAgent>(
     },
     retry: resolved?.retry
   });
+  if (oauthClient) {
+    // Only the credentials: the MCP client chooses how to present a secret
+    // from what the authorization server supports, and stamps the record
+    // with that server's issuer on first use.
+    await authProvider?.saveClientInformation?.({
+      client_id: oauthClient.clientId,
+      client_secret: oauthClient.clientSecret
+    });
+  }
 
   // The server stays in storage on failure so the caller can retry.
   return mcpServerResult(id, await manager.connectAndDiscover(id), {

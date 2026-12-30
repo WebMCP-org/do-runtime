@@ -410,9 +410,23 @@ this.mcp.configureOAuthCallback({
 });
 ```
 
+### Pre-registered OAuth clients
+
+Some authorization servers offer neither dynamic client registration nor Client ID Metadata Documents: you register an OAuth app with them and get a client ID, and for a confidential client a secret. Pass those to `addMcpServer` as `oauthClient`, and register the callback URL as the app's redirect URI.
+
+```typescript
+await this.addMcpServer("crm", "https://mcp.crm.example/mcp", {
+  callbackHost: "https://my-app.example.com",
+  callbackPath: "/mcp-callback",
+  oauthClient: { clientId: "my-registered-app", clientSecret: secret }
+});
+```
+
+The agent authorizes as that client instead of registering one. Leave `clientSecret` out for a public client. If the server later rejects the client, the stored copy is dropped: remove the server and add it again.
+
 ### Custom OAuth Provider
 
-By default, agents use dynamic client registration to authenticate with MCP servers. If you need to use a different OAuth strategy — such as pre-registered client credentials, mTLS-based authentication, or other mechanisms — override the `createMcpOAuthProvider` method in your agent subclass:
+By default, agents use dynamic client registration to authenticate with MCP servers. If you need to use a different OAuth strategy — such as mTLS-based authentication or another mechanism — override the `createMcpOAuthProvider` method in your agent subclass:
 
 ```typescript
 import { Agent } from "agents";
@@ -469,20 +483,6 @@ class MyAgent extends Agent {
 ```
 
 Serve the document at that URL. `provider.clientMetadataDocument` returns its JSON: `client_id` is the URL and `redirect_uris` holds the callback URL. The authorization server checks every redirect URI against the document, so pass a fixed `callbackPath` to `addMcpServer` rather than relying on the per-instance default.
-
-#### Pre-registered OAuth clients
-
-Some authorization servers offer neither dynamic client registration nor Client ID Metadata Documents: you register an OAuth app with them and get a client ID, and for a confidential client a secret. Pass those to `addMcpServer` as `oauthClient`, and register the callback URL as the app's redirect URI.
-
-```typescript
-await this.addMcpServer("crm", "https://mcp.crm.example/mcp", {
-  callbackHost: "https://my-app.example.com",
-  callbackPath: "/mcp-callback",
-  oauthClient: { clientId: "my-registered-app", clientSecret: secret }
-});
-```
-
-The agent authorizes as that client and never tries to register. Leave `clientSecret` out for a public client. The client is stored when the server is first added, so call `removeMcpServer()` before adding the server again with a different one.
 
 ## Using MCP Capabilities
 

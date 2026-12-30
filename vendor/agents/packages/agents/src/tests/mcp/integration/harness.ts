@@ -2,6 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, expect } from "vitest";
 import { getAgentByName } from "../../../index";
+import type { AddMcpServerOptions } from "../../../mcp/client/agent-servers";
 import {
   OAUTH_ERROR_PATH,
   OAUTH_SUCCESS_PATH
@@ -159,6 +160,7 @@ export async function connectAuthorized(
     name?: string;
     url?: string;
     transport?: "auto" | "streamable-http" | "sse";
+    oauthClient?: AddMcpServerOptions["oauthClient"];
     maxAttempts?: number;
   } = {}
 ): Promise<string> {

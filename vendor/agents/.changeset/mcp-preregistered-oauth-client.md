@@ -1,8 +1,5 @@
 ---
-"agents": patch
+"agents": minor
 ---
 
-`addMcpServer` accepts an `oauthClient` registered ahead of time, for MCP
-servers whose authorization server has no dynamic client registration. The
-client is stored when the server is first added, so remove the server to change
-it. `MCPServer["state"]` declares the `not-connected` value it already sends.
+Add `oauthClient` to `addMcpServer()` for OAuth apps registered ahead of time, and declare the `not-connected` state in `MCPServer`. See [Pre-registered OAuth clients](../docs/agents/mcp-client.md#pre-registered-oauth-clients).
