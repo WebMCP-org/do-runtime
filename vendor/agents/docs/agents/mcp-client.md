@@ -410,9 +410,25 @@ this.mcp.configureOAuthCallback({
 });
 ```
 
+### Pre-registered OAuth clients
+
+Some authorization servers offer neither dynamic client registration nor Client ID Metadata Documents: you register an OAuth app with them and get a client ID, and for a confidential client a secret. Pass those to `addMcpServer` as `oauthClient`, and register the callback URL as the app's redirect URI.
+
+```typescript
+await this.addMcpServer("crm", "https://mcp.crm.example/mcp", {
+  callbackHost: "https://my-app.example.com",
+  callbackPath: "/mcp-callback",
+  oauthClient: { clientId: "my-registered-app", clientSecret: secret }
+});
+```
+
+The agent authorizes as that client instead of registering one, and stays that client if its credentials are rejected. Leave `clientSecret` out for a public client. The secret goes to the authorization server the MCP server names, so pass one only for a server you trust.
+
+To change the secret, call `this.mcp.closeConnection(id)` and add the server again, which keeps its tokens: a server with an open connection keeps the credentials it was opened with.
+
 ### Custom OAuth Provider
 
-By default, agents use dynamic client registration to authenticate with MCP servers. If you need to use a different OAuth strategy — such as pre-registered client credentials, mTLS-based authentication, or other mechanisms — override the `createMcpOAuthProvider` method in your agent subclass:
+By default, agents use dynamic client registration to authenticate with MCP servers. If you need to use a different OAuth strategy — such as mTLS-based authentication or another mechanism — override the `createMcpOAuthProvider` method in your agent subclass:
 
 ```typescript
 import { Agent } from "agents";
@@ -767,6 +783,7 @@ async addMcpServer(
       headers?: HeadersInit;
       type?: "sse" | "streamable-http" | "auto"; // default: "auto"
     };
+    oauthClient?: { clientId: string; clientSecret?: string }; // an OAuth app registered ahead of time
     retry?: RetryOptions; // retry options for connection/reconnection
   }
 ): Promise<
@@ -836,7 +853,8 @@ type MCPServer = {
     | "connecting"
     | "connected"
     | "discovering"
-    | "failed";
+    | "failed"
+    | "not-connected"; // stored, with no connection in this wake
   error: string | null;
   instructions: string | null;
   capabilities: ServerCapabilities | null;

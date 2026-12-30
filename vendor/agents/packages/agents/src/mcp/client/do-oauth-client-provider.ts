@@ -410,6 +410,17 @@ export class DurableObjectOAuthClientProvider implements AgentMcpOAuthProvider {
     await this.storage.delete(challengeKey);
   }
 
+  /**
+   * Whether the stored client can be registered anew once a server rejects
+   * it. One registered ahead of time stays: without it, the SDK would hide the
+   * rejection behind a registration and go on as another client. A server's
+   * registration response always lists `redirect_uris`.
+   */
+  private async isDynamicallyRegistered(): Promise<boolean> {
+    const client = await this.clientInformation();
+    return client !== undefined && "redirect_uris" in client;
+  }
+
   async invalidateCredentials(
     scope: "all" | "client" | "tokens" | "verifier" | "discovery"
   ): Promise<void> {
@@ -428,7 +439,10 @@ export class DurableObjectOAuthClientProvider implements AgentMcpOAuthProvider {
 
     if (this._clientId_) {
       const clientId = this.clientId;
-      if (scope === "all" || scope === "client") {
+      if (
+        scope === "all" ||
+        (scope === "client" && (await this.isDynamicallyRegistered()))
+      ) {
         deleteKeys.push(this.clientInfoKey(clientId));
       }
       if (scope === "all" || scope === "tokens") {

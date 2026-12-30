@@ -100,6 +100,16 @@ obsolete entries. Check the built exports as well as the TypeScript source.
   distinguish delivery from a subsequent bookkeeping error. Recheck
   `messengers.test.ts` and Rook's Slack and Discord contracts when upstream
   supports these routes and a completed-reply callback.
+- **MCP OAuth clients.** `addMcpServer` takes an `oauthClient` registered
+  ahead of time, for authorization servers without dynamic registration.
+  Rook connects such servers from an exact URL, and storing the client
+  belongs beside the provider and server row that `addMcpServer` already
+  owns; Rook used to repeat that sequence against the manager. The provider
+  keeps such a client when a server rejects it, where a dynamically registered
+  one is dropped and registered anew. `MCPServer` also declares the
+  `not-connected` state it already sends. `preregistered-client.test.ts`
+  covers the flow, a restart, the secret and a rejection.
+  Drop both when upstream accepts a pre-registered client and types the state.
 - **React clients.** The published Rook UI loads history before mounting
   chat and expects a stable connection key and a delegated-run collection.
   Retain the latest transcript during hydration and signal the end of

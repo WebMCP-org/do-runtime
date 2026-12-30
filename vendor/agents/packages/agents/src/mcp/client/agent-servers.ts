@@ -40,7 +40,8 @@ export type MCPServer = {
   // This state is specifically about the temporary process of getting a token (if needed).
   // Scope outside of that can't be relied upon because when the DO sleeps, there's no way
   // to communicate a change to a non-ready state.
-  state: MCPConnectionState;
+  // "not-connected": the server is stored but has no connection in this wake.
+  state: MCPConnectionState | "not-connected";
   /** May contain untrusted content from external OAuth providers. Escape appropriately for your output context. */
   error: string | null;
   instructions: string | null;
@@ -87,6 +88,18 @@ export type AddMcpServerOptions = {
      * Security-weakening; leave false unless the server is explicitly known.
      */
     skipIssuerMetadataValidation?: boolean;
+  };
+  /**
+   * An OAuth client registered with the authorization server ahead of time,
+   * for a server without dynamic client registration. Its redirect URI is the
+   * callback URL, so `callbackHost` must be known. Like `transport.headers`,
+   * it is read when the connection is made: a server that already has a
+   * connection keeps the client it has.
+   */
+  oauthClient?: {
+    clientId: string;
+    /** Leave out for a public client, which authorizes with PKCE alone. */
+    clientSecret?: string;
   };
   /** Retry options for connection and reconnection attempts */
   retry?: RetryOptions;
@@ -283,7 +296,10 @@ export async function addMcpServer<T extends McpRpcAgent>(
   let callbackPath: string | undefined;
   let prefix: string;
   let resolved:
-    | Pick<AddMcpServerOptions, "client" | "transport" | "retry">
+    | Pick<
+        AddMcpServerOptions,
+        "client" | "transport" | "oauthClient" | "retry"
+      >
     | undefined;
   if (typeof httpOptions === "object" && httpOptions !== null) {
     callbackHost = httpOptions.callbackHost;
@@ -292,6 +308,7 @@ export async function addMcpServer<T extends McpRpcAgent>(
     resolved = {
       client: httpOptions.client,
       transport: httpOptions.transport,
+      oauthClient: httpOptions.oauthClient,
       retry: httpOptions.retry
     };
   } else {
@@ -337,11 +354,21 @@ export async function addMcpServer<T extends McpRpcAgent>(
     authProvider.serverId = id;
   }
 
+  const oauthClient = resolved?.oauthClient;
+  if (oauthClient && !authProvider?.saveClientInformation) {
+    throw new Error(
+      "oauthClient needs an OAuth callback URL (callbackHost) and a provider " +
+        "that implements saveClientInformation()."
+    );
+  }
+
   const url = normalizedUrl ?? urlOrBinding;
   await manager.registerServer(id, {
     url,
     name: serverName,
     callbackUrl,
+    // Restores the provider as this client after the Agent wakes.
+    clientId: oauthClient?.clientId,
     client: resolved?.client,
     transport: {
       // Static credentials for servers without OAuth (an API key, or a
@@ -354,6 +381,15 @@ export async function addMcpServer<T extends McpRpcAgent>(
     },
     retry: resolved?.retry
   });
+  if (oauthClient) {
+    // Only the credentials: the MCP client chooses how to present a secret
+    // from what the authorization server supports, and stamps the record
+    // with that server's issuer on first use.
+    await authProvider?.saveClientInformation?.({
+      client_id: oauthClient.clientId,
+      client_secret: oauthClient.clientSecret
+    });
+  }
 
   // The server stays in storage on failure so the caller can retry.
   return mcpServerResult(id, await manager.connectAndDiscover(id), {

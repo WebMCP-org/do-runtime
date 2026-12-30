@@ -156,6 +156,8 @@ export function createOAuthMcpServer({
     staticToken: undefined as string | undefined,
     /** An HTTP status dynamic client registration answers with instead. */
     registrationStatus: undefined as number | undefined,
+    /** How the token endpoint says a client may authenticate. */
+    tokenEndpointAuthMethods: ["none"],
     /**
      * Answer every MCP request with 401, even with a token this server's
      * authorization server issued, as a server with the wrong audience does.
@@ -470,7 +472,7 @@ export function createOAuthMcpServer({
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["none"],
+        token_endpoint_auth_methods_supported: options.tokenEndpointAuthMethods,
         scopes_supported: [READ_SCOPE, WRITE_SCOPE, ADMIN_SCOPE]
       });
     }
@@ -688,6 +690,7 @@ export function createOAuthMcpServer({
       options.tokenError = undefined;
       options.staticToken = undefined;
       options.registrationStatus = undefined;
+      options.tokenEndpointAuthMethods = ["none"];
       options.rejectEveryToken = false;
       options.failNext = undefined;
       forbiddenResponses = 0;
