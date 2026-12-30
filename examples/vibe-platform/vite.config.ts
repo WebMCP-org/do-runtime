@@ -128,11 +128,12 @@ export default defineConfig({
       ]),
       { find: "node:diagnostics_channel", replacement: "unenv/node/diagnostics_channel" },
       { find: "node:os", replacement: "unenv/node/os" },
+      { find: "node:path", replacement: "unenv/node/path" },
       { find: "path", replacement: "unenv/node/path" },
     ],
   },
   optimizeDeps: {
-    include: ["typescript"],
+    include: ["@babel/core", "@babel/plugin-proposal-decorators"],
     rolldownOptions: { transform: { inject: browserGlobals } },
     // Both of these locate a `.wasm` with `new URL("…", import.meta.url)`.
     // Pre-bundling rewrites the module into `.vite/deps`, the relative URL

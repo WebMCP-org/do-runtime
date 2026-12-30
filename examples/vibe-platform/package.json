@@ -27,6 +27,8 @@
     "zod": "4.6.4"
   },
   "devDependencies": {
+    "@babel/core": "8.0.1",
+    "@babel/plugin-proposal-decorators": "8.0.2",
     "@cloudflare/workers-types": "5.20261217.1",
     "@fontsource-variable/dm-sans": "5.3.1",
     "@mcp-b/design-tokens": "0.84.0",
@@ -42,7 +44,6 @@
     "react": "19.2.7",
     "react-dom": "19.2.7",
     "three": "0.187.0",
-    "typescript": "^6.0.3",
     "vite": "^8.3.0"
   }
 }

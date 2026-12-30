@@ -128,9 +128,10 @@ reads complete [Tailwind classes](https://tailwindcss.com/docs/detecting-classes
 from JS and TS sources. Use `"text-red-700"`, avoiding dynamic fragments like `"text-" + color`.
 Preview, export and publish embed the same compiled style in `app.js`.
 
-Export exactly one named Agent or Durable Object from `server/agent.ts`. Server imports support
-`agents`, `cloudflare:workers` and local modules. Studio exercises HTTP and SQLite state. The
-[extension example](../extension/README.md) covers sockets, alarms and broader SDK behavior.
+Export one named Agent or Durable Object from `server/agent.ts`. Server imports support
+`agents`, `cloudflare:workers` and local modules. Studio compiles edits in the tab using the
+same standard decorator transform as [agents/vite](https://developers.cloudflare.com/agents/agent-class/callable-methods/#set-up-decorators).
+Preview uses HTTP. Test live subscriptions in the exported Worker with `pnpm exec wrangler dev`.
 Authored modules load outside Vite's await transform. Development builds can warn about an input
 lock after `await request.json()`. The guestbook tests check the resulting state across restarts.
 

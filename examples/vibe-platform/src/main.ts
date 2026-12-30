@@ -295,14 +295,12 @@ async function bundleWorkspace(
         load: (id: string) => id.startsWith("/assets/")
           ? { code: modules.get(id)!, moduleType: "js" }
           : modules.get(id) ?? files[id],
-        // Rolldown preserves standard decorators. Chromium and workerd need
-        // executable JS, and the SDK's @callable() expects stage-3 semantics.
+      },
+      entry === AGENT_ENTRY && {
+        name: "agent-decorators",
         async renderChunk(code) {
-          if (entry !== AGENT_ENTRY || !code.includes("@")) return null;
-          const ts = await import("typescript");
-          return ts.transpileModule(code, {
-            compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-          }).outputText;
+          if (!code.includes("@")) return null;
+          return (await import("./decorators")).lowerDecorators(code);
         },
       },
     ],

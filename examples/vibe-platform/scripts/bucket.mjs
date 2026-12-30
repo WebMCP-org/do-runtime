@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestHarness } from "wrangler";
 import { AgentClient } from "agents/client";
+import { testPublisher } from "./publisher.mjs";
 
 const source = `import { Agent, callable } from "agents";
 export { useR2 } from "../src/storage";
@@ -18,7 +19,7 @@ export class Album extends Agent {
   revision() { return this.state.revision; }
   async onRequest(request) {
     const bucket = this.env.BUCKET;
-    if (!bucket) return new Response("No binding", { status: 503 });
+    if (!bucket) return Response.json([...this.getCallableMethods().keys()]);
     const kv = this.ctx.storage.kv;
     if (request.method === "PUT") {
       const saved = await bucket.put("photos/photo", request.body);
@@ -59,7 +60,12 @@ echo 'export function App() { return <p>Album</p> }' > src/App.tsx`);
 
   await open("album");
   await install(false);
-  assert.deepEqual(await photo(), [503, "No binding"]);
+  // The preview and publisher compile different module formats. Both must
+  // register the decorated method with the SDK, even without a bucket.
+  assert.deepEqual(await photo(), [200, '["revision"]']);
+  await testPublisher(page, async (worker, url) => {
+    assert.deepEqual(await (await worker.dispatchFetch(url + "/api/photo")).json(), ["revision"]);
+  });
   // The server re-exports a shared flag. Only the imported file changes.
   await bash("echo 'export const useR2 = true;' > src/storage.ts");
   const local = crypto.randomUUID();
